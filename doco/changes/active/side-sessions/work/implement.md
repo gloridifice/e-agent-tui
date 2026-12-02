@@ -40,7 +40,7 @@ Busy close confirms cancellation of only its captured target. Esc/cancel in a qu
 
 ### Preparation implementation
 
-The Pi companion captures a source checkpoint and fixed fork choices without invoking source replacement or waiting for source idle. Native session reads and branch materialization run in a Node Worker with a timeout and heap limit; worker ownership ends with the source session. The adapter correlates internal control results to operation and source identity, with a bounded preparation deadline but no timeout while waiting for a user's fork choice. Internal commands are omitted from discovery.
+The Pi companion captures a source checkpoint and fixed fork choices without invoking source replacement or waiting for source idle. Bare creation uses the same fork preparation and selects the last user entry of the active branch without a chooser. Native session reads and branch materialization run in a Node Worker with a timeout and heap limit; worker ownership ends with the source session. The adapter correlates internal control results to operation and source identity, with a bounded preparation deadline but no timeout while waiting for a user's fork choice. Internal commands are omitted from discovery.
 
 Prepared results use provider-neutral `SideSessionSeed` values. An existing saved branch supplies an opaque attachment identity. Native empty branches are not persisted yet and return no attachment identity; target initialization must preserve the supplied parent, workspace and route before accepting input, rather than opening a nonexistent provisional path. The source editor is never changed by a fork choice.
 

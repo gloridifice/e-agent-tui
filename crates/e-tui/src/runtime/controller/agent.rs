@@ -362,9 +362,25 @@ pub(super) fn apply_session(
             app.update_extension_status(&key, text);
             Vec::new()
         }
-        SessionEvent::Delegation(delegation) => {
-            state.lock().unwrap().session.delegation = Some(delegation);
-            Vec::new()
+        SessionEvent::Delegation {
+            state: delegation,
+            changed,
+        } => {
+            let mut app = state.lock().unwrap();
+            let enabled = delegation.enabled;
+            app.session.delegation = Some(delegation);
+            if changed {
+                let key = if enabled {
+                    "command.subagent.enabled"
+                } else {
+                    "command.subagent.disabled"
+                };
+                let message = crate::i18n::tr(app.config.language, key);
+                app.push_dim_message(message);
+                vec![UiAction::RequestDraw(DrawPriority::Interactive)]
+            } else {
+                Vec::new()
+            }
         }
         SessionEvent::FastMode(enabled) => {
             state.lock().unwrap().session.extension_fast = enabled;

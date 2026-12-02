@@ -210,6 +210,10 @@ impl RuntimeState {
         self.push_local_block(text.into(), DisplayTone::Info, "system");
     }
 
+    pub(crate) fn push_dim_message(&mut self, text: String) {
+        self.push_local_block(text, DisplayTone::Dim, "system");
+    }
+
     /// Append complete frontend-only Markdown without creating an agent event.
     pub fn push_local_markdown(&mut self, text: impl Into<String>) {
         let text = text.into();

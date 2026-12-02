@@ -7,6 +7,7 @@ import {
 import registerBtw from "./pie-btw-companion.mjs";
 import registerMcpControls from "./pie-mcp-companion.mjs";
 import registerSideControls from "./pie-side-companion.mjs";
+import { createDelegation } from "./pie-subagents.mjs";
 
 const STATUS_KEY = "pie-native-auth-v1";
 const CONTEXT_COMMAND = "__pie_native_auth_context_v1";
@@ -16,17 +17,18 @@ function publish(ctx, value) {
   ctx.ui.setStatus(STATUS_KEY, JSON.stringify({ protocol: 1, ...value }));
 }
 
-// Only the switch is installed at startup. Do not register the tool or add
-// model-facing instructions until the user explicitly enables delegation.
 function registerDelegationSwitch(pi) {
-  let runtime;
   let retired = false;
   let serial = Promise.resolve();
-  const publish = (ctx) => ctx.ui.setStatus("pie-subagents-v1", JSON.stringify({
-    sessionId: ctx.sessionManager.getSessionId(), enabled: !!runtime?.enabled,
-    entries: runtime?.entries() ?? [],
+  const publish = (ctx, changed = false) => ctx.ui.setStatus("pie-subagents-v1", JSON.stringify({
+    sessionId: ctx.sessionManager.getSessionId(), enabled: runtime.enabled,
+    entries: runtime.entries(), changed,
   }));
-  pi.on("session_start", (_event, ctx) => publish(ctx));
+  const runtime = createDelegation(pi, publish, getPackageDir());
+  pi.on("session_start", (_event, ctx) => {
+    runtime.enable();
+    publish(ctx);
+  });
   pi.registerCommand("subagent", {
     description: "Toggle background agents, or set /subagent on|off",
     handler: (args, ctx) => {
@@ -37,15 +39,11 @@ function registerDelegationSwitch(pi) {
           ctx.ui.notify("Usage: /subagent [on|off]", "error");
           return;
         }
-        const enable = arg === "on" || (!arg && !runtime?.enabled);
-        if (enable && !runtime) {
-          const { createDelegation } = await import("./pie-subagents.mjs");
-          if (retired) return;
-          runtime = createDelegation(pi, publish, getPackageDir());
-        }
+        const enable = arg === "on" || (!arg && !runtime.enabled);
+        if (enable === runtime.enabled) return;
         if (enable) runtime.enable();
-        else if (runtime?.enabled) await runtime.disable(ctx);
-        if (!retired) publish(ctx);
+        else await runtime.disable(ctx);
+        if (!retired) publish(ctx, true);
       };
       serial = serial.then(change).catch((e) => ctx.ui.notify(`Subagent switch failed: ${e.message}`, "error"));
       return serial;
@@ -53,7 +51,7 @@ function registerDelegationSwitch(pi) {
   });
   pi.on("session_shutdown", async () => {
     retired = true;
-    await runtime?.shutdown();
+    await runtime.shutdown();
   });
   return { publish };
 }

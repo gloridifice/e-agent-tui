@@ -1,9 +1,13 @@
 import { spawn, execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 
 const TOOL = "spawn_agent";
+const ALIAS_TOOL = "resolve_model_alias";
+const GUIDANCE = `Use ${TOOL} for independent tasks. Include the context the child needs; its result returns automatically.
+If the user names a model letter, call ${ALIAS_TOOL} and pass the returned provider/model to ${TOOL}. Use the user's requested thinking level, then the saved default; otherwise choose a level for the task and pass it explicitly.`;
 const MAX_ACTIVE = 3;
 const SLOTS = 6;
 const SETTLED_DISPLAY_MS = 5000;
@@ -96,6 +100,30 @@ export function createDelegation(pi, publish, root) {
     for (const t of tasks.values()) if (t.status !== "running") { remove(t); changed = true; }
     if (changed) publish(ctx);
   });
+  pi.on("before_agent_start", (event) => {
+    if (enabled) return { systemPrompt: `${event.systemPrompt}\n\n${GUIDANCE}` };
+  });
+  const lookup = {
+    name: ALIAS_TOOL, label: "Resolve model alias",
+    description: "Look up a frontend model letter and its saved default thinking level.",
+    parameters: {
+      type: "object", additionalProperties: false, required: ["letter"],
+      properties: { letter: { type: "string", pattern: "^[a-z]$" } },
+    },
+    async execute(_call, { letter }, signal, _update, ctx) {
+      if (!enabled || signal?.aborted) throw new Error("Delegation is disabled or interrupted.");
+      const path = process.env.PIE_MODEL_ALIASES_FILE;
+      if (!path) throw new Error("Model aliases are unavailable.");
+      const aliases = JSON.parse(await readFile(path, { encoding: "utf8", signal }));
+      const alias = aliases.find((entry) => entry.letter === letter);
+      if (!alias) throw new Error(`No model is marked '${letter}'.`);
+      const model = `${alias.provider}/${alias.model}`;
+      if (!ctx.modelRegistry.getAvailable().some((m) => m.provider === alias.provider && m.id === alias.model)) {
+        throw new Error(`The model marked '${letter}' (${model}) is unavailable.`);
+      }
+      return { content: [{ type: "text", text: JSON.stringify({ model, thinking: alias.thinking }) }] };
+    },
+  };
   const definition = {
     name: TOOL, label: "Delegate", parameters,
     description: "Delegate an independent task to a background Pi agent in the same workspace. Returns an ID immediately. The result arrives automatically; do not poll or assign conflicting writes.",
@@ -134,22 +162,27 @@ export function createDelegation(pi, publish, root) {
       return { content: [{ type: "text", text: `Started ${label}: ${id}. Its result will arrive automatically.` }], details: { id } };
     },
   };
+  const definitions = [definition, lookup];
+  const names = definitions.map((tool) => tool.name);
   return {
     get enabled() { return enabled; },
     entries: () => [...tasks.values()].map(({ slot, label, status }) => ({ slot, label, status })),
     enable() {
       if (enabled) return;
-      if (!registered && pi.getAllTools().some((t) => t.name === TOOL)) throw new Error(`${TOOL} is already registered.`);
-      pi.registerTool({ ...definition, exposure: "direct" });
-      if (!pi.getActiveTools().includes(TOOL)) pi.setActiveTools([...pi.getActiveTools(), TOOL]);
+      const conflict = !registered && pi.getAllTools().find((tool) => names.includes(tool.name));
+      if (conflict) throw new Error(`${conflict.name} is already registered.`);
+      for (const tool of definitions) pi.registerTool({ ...tool, exposure: "direct" });
+      const active = pi.getActiveTools();
+      const missing = names.filter((name) => !active.includes(name));
+      if (missing.length) pi.setActiveTools([...active, ...missing]);
       registered = enabled = true;
     },
     async disable(ctx) {
       enabled = false;
       const cleaned = retire();
       try {
-        pi.registerTool({ ...definition, exposure: "hidden" });
-        pi.setActiveTools(pi.getActiveTools().filter((n) => n !== TOOL));
+        for (const tool of definitions) pi.registerTool({ ...tool, exposure: "hidden" });
+        pi.setActiveTools(pi.getActiveTools().filter((name) => !names.includes(name)));
       } finally {
         publish(ctx);
         await cleaned;

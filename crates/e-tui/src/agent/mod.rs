@@ -75,7 +75,10 @@ pub enum SessionEvent {
     },
     /// A normalized service-tier preference reported by a Pi extension.
     FastMode(bool),
-    Delegation(Delegation),
+    Delegation {
+        state: Delegation,
+        changed: bool,
+    },
     List {
         sessions: Vec<SessionSummary>,
         titles_pending: bool,

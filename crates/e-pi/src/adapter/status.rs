@@ -21,9 +21,7 @@ pub(super) fn update(
         return text
             .as_deref()
             .and_then(|json| delegation(json, adapter.native_session_id()))
-            .map(|state| {
-                AdapterOutput::event(e_tui::AgentEvent::Session(SessionEvent::Delegation(state)))
-            })
+            .map(|event| AdapterOutput::event(e_tui::AgentEvent::Session(event)))
             .unwrap_or_default();
     }
     if key == FAST_STATUS_KEY {
@@ -35,13 +33,15 @@ pub(super) fn update(
     AdapterOutput::default()
 }
 
-fn delegation(json: &str, session: &str) -> Option<Delegation> {
+fn delegation(json: &str, session: &str) -> Option<SessionEvent> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Snapshot {
         session_id: String,
         enabled: bool,
         entries: Vec<Entry>,
+        #[serde(default)]
+        changed: bool,
     }
     #[derive(Deserialize)]
     struct Entry {
@@ -86,8 +86,11 @@ fn delegation(json: &str, session: &str) -> Option<Delegation> {
             })
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(Delegation {
-        enabled: snap.enabled,
-        entries,
+    Some(SessionEvent::Delegation {
+        state: Delegation {
+            enabled: snap.enabled,
+            entries,
+        },
+        changed: snap.changed,
     })
 }

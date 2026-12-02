@@ -27,6 +27,10 @@
   - Dependencies: 3.1, 3.2
   - Acceptance: Relevant existing tests, workspace formatting/Clippy and isolated manual Pi/TUI checks pass or have explicit limitations; current documentation describes delivered behavior; no test edits or README edits; change remains active.
 
+- [x] 4.2 Make bare <code>/side</code> fork at the latest user message without a chooser.
+  - Acceptance: Keep only the history before the selected message, restore its text without sending, reject an empty user history, and retain the explicit modes and focus switching.
+  - Verification: Native Pi 1.6.0 in an offline Windows PTY forked completed and unanswered histories without sending or showing a chooser. The unanswered source file was unchanged during side creation. Focus switching preserved the restored draft; explicit fork still opened its chooser and explicit clone still used an empty composer. An empty conversation rejected bare creation without opening a pane. Companion syntax check, locked pie build and Pi architecture checks passed. Live streaming was not exercised in this follow-up.
+
 ## Verification
 
 ### Build and existing checks

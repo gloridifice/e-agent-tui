@@ -16,6 +16,7 @@ pub enum SideSessionKind {
     Clone,
     New,
     Fork,
+    ForkLatest,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

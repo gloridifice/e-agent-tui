@@ -1,6 +1,9 @@
 //! Filesystem persistence for `pie` frontend-only configuration.
 
-use std::path::PathBuf;
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -77,6 +80,67 @@ fn save_to(path: &std::path::Path, config: &Config) -> Result<(), String> {
     }
     let text = toml::to_string_pretty(&config).map_err(|error| error.to_string())?;
     std::fs::write(path, text).map_err(|error| error.to_string())
+}
+
+pub struct ModelAliasSnapshot {
+    directory: tempfile::TempDir,
+    path: PathBuf,
+    current: Vec<u8>,
+}
+
+impl ModelAliasSnapshot {
+    pub async fn new(config: &Config) -> anyhow::Result<Self> {
+        let directory = tokio::task::spawn_blocking(tempfile::tempdir).await??;
+        let path = directory.path().join("model-aliases.json");
+        let mut snapshot = Self {
+            directory,
+            path,
+            current: Vec::new(),
+        };
+        snapshot.update(config).await?;
+        Ok(snapshot)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub async fn update(&mut self, config: &Config) -> anyhow::Result<()> {
+        #[derive(Serialize)]
+        struct Alias<'a> {
+            letter: char,
+            provider: &'a str,
+            model: &'a str,
+            thinking: Option<&'a str>,
+        }
+
+        let entries: Vec<_> = ('a'..='z')
+            .filter_map(|letter| {
+                let mark = config.model_marks.get(letter)?;
+                Some(Alias {
+                    letter,
+                    provider: &mark.provider,
+                    model: &mark.model,
+                    thinking: config
+                        .model_default_efforts
+                        .get(&mark.provider, &mark.model),
+                })
+            })
+            .collect();
+        let data = serde_json::to_vec(&entries)?;
+        if data != self.current {
+            let directory = self.directory.path().to_owned();
+            let path = self.path.clone();
+            self.current = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let mut file = tempfile::NamedTempFile::new_in(directory)?;
+                file.write_all(&data)?;
+                file.persist(path)?;
+                Ok(data)
+            })
+            .await??;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]

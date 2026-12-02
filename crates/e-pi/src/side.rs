@@ -87,6 +87,7 @@ impl SideSessionControl {
             SideSessionKind::Clone => "clone",
             SideSessionKind::New => "new",
             SideSessionKind::Fork => "fork",
+            SideSessionKind::ForkLatest => "fork-latest",
         };
         let message = format!(
             "/{COMMAND} {}",

@@ -72,7 +72,7 @@ export default function registerSideControls(pi) {
           await discard(request.target);
           return;
         }
-        if (typeof id !== "string" || id.length > 128 || !["new", "clone", "fork"].includes(request.kind)) {
+        if (typeof id !== "string" || id.length > 128 || !["new", "clone", "fork", "fork-latest"].includes(request.kind)) {
           throw new Error("Invalid side session request");
         }
         if (pending) throw new Error("A side session is already being prepared");
@@ -92,20 +92,28 @@ export default function registerSideControls(pi) {
           if (request.kind !== "new") {
             const branch = manager.getBranch();
             if (branch.length > 100000) throw new Error("Session is too large to prepare a side snapshot");
-            // Only a completed assistant response or a completed compaction is a continuation checkpoint.
-            for (const entry of branch) {
-              if (entry.type === "compaction" || (entry.type === "message" && entry.message.role === "assistant" &&
-                  entry.message.stopReason === "stop" && !entry.message.content.some((part) => part.type === "toolCall"))) leaf = entry.id;
-            }
-            if (request.kind === "fork") {
-              const choices = branch.filter((entry) => entry.type === "message" && entry.message.role === "user").slice(-MAX_CHOICES).reverse();
-              if (!choices.length) throw new Error("No user messages are available to fork");
-              const labels = choices.map((entry) => `${entry.id}  ${text(entry.message).replace(/\s+/g, " ").slice(0, 120)}`);
-              publish({ outcome: "selecting" });
-              const selected = await ctx.ui.select("Fork into side session", labels, { signal: operation.controller.signal });
-              if (selected === undefined) { publish({ outcome: "cancelled" }); return; }
-              const entry = choices[labels.indexOf(selected)];
-              if (!entry) throw new Error("Invalid fork selection");
+            if (request.kind === "clone") {
+              // Only a completed assistant response or compaction is a continuation checkpoint.
+              for (const entry of branch) {
+                if (entry.type === "compaction" || (entry.type === "message" && entry.message.role === "assistant" &&
+                    entry.message.stopReason === "stop" && !entry.message.content.some((part) => part.type === "toolCall"))) leaf = entry.id;
+              }
+            } else {
+              const isUser = (entry) => entry.type === "message" && entry.message.role === "user";
+              let entry;
+              if (request.kind === "fork-latest") {
+                entry = branch.findLast(isUser);
+                if (!entry) throw new Error("No user messages are available to fork");
+              } else {
+                const choices = branch.filter(isUser).slice(-MAX_CHOICES).reverse();
+                if (!choices.length) throw new Error("No user messages are available to fork");
+                const labels = choices.map((entry) => `${entry.id}  ${text(entry.message).replace(/\s+/g, " ").slice(0, 120)}`);
+                publish({ outcome: "selecting" });
+                const selected = await ctx.ui.select("Fork into side session", labels, { signal: operation.controller.signal });
+                if (selected === undefined) { publish({ outcome: "cancelled" }); return; }
+                entry = choices[labels.indexOf(selected)];
+                if (!entry) throw new Error("Invalid fork selection");
+              }
               leaf = entry.parentId;
               editor = text(entry.message);
               if (Buffer.byteLength(editor) > 256 * 1024) throw new Error("Selected user message is too large for the side editor");

@@ -394,6 +394,10 @@ pub(super) async fn run_frontend(
     if launch.session.is_none() && config.remember_last_session {
         launch.session = e_pi::config::StateFile::load().last_session_path;
     }
+    let mut model_aliases = e_pi::config::ModelAliasSnapshot::new(&config)
+        .await
+        .context("prepare subagent model aliases")?;
+    launch.model_aliases_file = Some(model_aliases.path().to_owned());
     let template = launch.clone();
     let sync_output = std::env::var("DSHE_DISABLE_SYNC_OUTPUT").as_deref() != Ok("1");
     #[cfg(windows)]
@@ -650,6 +654,14 @@ pub(super) async fn run_frontend(
             }
         }
         if config_changed {
+            if let Err(error) = model_aliases.update(&config).await {
+                if let Some(slot) = conversations
+                    .iter()
+                    .find(|slot| slot.id == workspace.focused())
+                {
+                    slot.error(format!("Could not update subagent model aliases: {error}"));
+                }
+            }
             for slot in &mut conversations {
                 let mut interaction = std::mem::take(&mut slot.state.lock().unwrap().interaction);
                 RuntimeController::synchronize_config(
@@ -719,7 +731,7 @@ pub(super) async fn run_frontend(
                     None
                 }
                 SideSessionCommand::Toggle => {
-                    Some(SideSessionCommand::Create(SideSessionKind::Clone))
+                    Some(SideSessionCommand::Create(SideSessionKind::ForkLatest))
                 }
                 other => Some(other),
             };

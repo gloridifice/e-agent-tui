@@ -39,6 +39,7 @@ pub struct PiLaunchOptions {
     pub executable_args: Vec<String>,
     /// Explicit Pi extension assets owned by this host process.
     pub extension_paths: Vec<PathBuf>,
+    pub model_aliases_file: Option<PathBuf>,
 }
 
 impl PiLaunchOptions {
@@ -50,6 +51,7 @@ impl PiLaunchOptions {
             executable: std::env::var("PIE_PI_COMMAND").unwrap_or_else(|_| "pi".into()),
             executable_args: Vec::new(),
             extension_paths: Vec::new(),
+            model_aliases_file: None,
         }
     }
 
@@ -99,6 +101,9 @@ impl PiProcess {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        if let Some(path) = &options.model_aliases_file {
+            command.env("PIE_MODEL_ALIASES_FILE", path);
+        }
         #[cfg(unix)]
         command.process_group(0);
         let mut child = command.spawn().map_err(|error| {

@@ -30,9 +30,7 @@ fn submit_prompt(
         if app.frontend.has_legacy_controls() {
             (super::model::prefixed_prompt(&app, &prompt), delivery)
         } else {
-            let reason = if app.frontend == crate::FrontendKind::Antigravity {
-                Some("Antigravity prompts are not qualified in this frontend")
-            } else if app.session.session_id.is_none() {
+            let reason = if app.session.session_id.is_none() {
                 Some("Wait for native initialization")
             } else if prompt
                 .plain_text()

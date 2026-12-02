@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use e_runtime::{
     agent::{InteractionEvent, Question, QuestionOption, ToolCapability},
+    ApprovalAction, ApprovalDecision, ApprovalField, ApprovalKey, ApprovalReview, ApprovalScope,
     QuestionAnswer, RuntimeError,
     RuntimeErrorKind::Rejected,
 };
@@ -13,12 +14,13 @@ use crate::wire::{Id, Wire};
 pub(crate) struct Pending {
     pub wire_id: Id,
     pub local_id: String,
+    pub item_id: String,
     pub kind: Kind,
     pub answered: bool,
 }
 
 pub(crate) enum Kind {
-    Approval,
+    Approval(Option<Value>),
     Questions(Vec<NativeQuestion>),
 }
 
@@ -46,54 +48,105 @@ pub(crate) fn present(
     params: &Value,
     local_id: &str,
     thread: &str,
+    key: ApprovalKey,
+    file_fields: Option<&[ApprovalField]>,
 ) -> Option<(Kind, InteractionEvent)> {
     match method {
-        "item/commandExecution/requestApproval" => {
-            let command = params.get("command")?.as_str()?;
-            let cwd = params.get("cwd")?.as_str()?;
-            let kind = params.get("kind").map_or(Some("command"), Value::as_str)?;
-            if kind != "command"
-                || [
-                    "approvalId",
-                    "environmentId",
-                    "networkApprovalContext",
-                    "additionalPermissions",
-                    "proposedExecpolicyAmendment",
-                    "proposedNetworkPolicyAmendments",
-                ]
-                .iter()
-                .any(|field| params.get(field).is_some_and(|value| !value.is_null()))
-                || params.get("availableDecisions").is_some_and(|value| {
-                    !value.is_null()
-                        && !value.as_array().is_some_and(|choices| {
-                            choices
-                                .iter()
-                                .any(|choice| choice.as_str() == Some("accept"))
-                        })
-                })
-                || command.trim().is_empty()
-                || !std::path::Path::new(cwd).is_absolute()
-                || !reviewable(command)
-                || !reviewable(cwd)
-            {
+        "item/commandExecution/requestApproval"
+        | "item/fileChange/requestApproval"
+        | "item/permissions/requestApproval" => {
+            let reason = optional_text(params, "reason")?.map(str::to_owned);
+            let present = |field: &str| params.get(field).is_some_and(|value| !value.is_null());
+            if present("environmentId") {
                 return None;
             }
-            let reason = match params.get("reason") {
-                None | Some(Value::Null) => String::new(),
-                Some(Value::String(reason)) if reviewable(reason) => {
-                    format!("\nNative reason: {reason}")
+            let mut grant = None;
+            let (action, capability, scope, label, fields) = match method {
+                "item/commandExecution/requestApproval" => {
+                    let command = params.get("command")?.as_str()?;
+                    let cwd = params.get("cwd")?.as_str()?;
+                    if optional_text(params, "kind")?.unwrap_or("command") != "command"
+                        || [
+                            "approvalId",
+                            "networkApprovalContext",
+                            "additionalPermissions",
+                            "proposedExecpolicyAmendment",
+                            "proposedNetworkPolicyAmendments",
+                        ]
+                        .into_iter()
+                        .any(present)
+                        || (present("availableDecisions")
+                            && !params
+                                .get("availableDecisions")?
+                                .as_array()?
+                                .iter()
+                                .any(|v| v.as_str() == Some("accept")))
+                        || command.trim().is_empty()
+                        || !std::path::Path::new(cwd).is_absolute()
+                    {
+                        return None;
+                    }
+                    (
+                        ApprovalAction::Command,
+                        ToolCapability::Command,
+                        ApprovalScope::Once,
+                        "Codex command execution",
+                        vec![
+                            field("Command line", command),
+                            field("Working directory", cwd),
+                        ],
+                    )
                 }
-                _ => return None,
+                "item/fileChange/requestApproval" => {
+                    if present("grantRoot") {
+                        return None;
+                    }
+                    (
+                        ApprovalAction::FileChange,
+                        ToolCapability::Edit,
+                        ApprovalScope::Once,
+                        "Codex patch",
+                        file_fields?.to_vec(),
+                    )
+                }
+                _ => {
+                    let cwd = params.get("cwd")?.as_str()?;
+                    if !std::path::Path::new(cwd).is_absolute() {
+                        return None;
+                    }
+                    let permissions = params.get("permissions")?;
+                    let mut fields = vec![field("Working directory", cwd)];
+                    permission_fields(permissions, &mut fields)?;
+                    grant = Some(permissions.clone());
+                    (
+                        ApprovalAction::Permission,
+                        ToolCapability::Generic,
+                        ApprovalScope::Turn,
+                        "Codex additional permissions",
+                        fields,
+                    )
+                }
             };
-            Some((
-                Kind::Approval,
-                InteractionEvent::Approval {
-                    id: local_id.into(),
-                    capability: ToolCapability::Command,
-                    label: command.into(),
-                    reason: format!("Codex requests one-time command approval in {cwd}{reason}"),
-                },
-            ))
+            let review = ApprovalReview {
+                key,
+                action,
+                scope,
+                fields,
+                reason,
+                child_task: None,
+            };
+            review.is_reviewable(label).then(|| {
+                (
+                    Kind::Approval(grant),
+                    InteractionEvent::Approval {
+                        id: local_id.into(),
+                        capability,
+                        label: label.into(),
+                        reason: String::new(),
+                        review: Some(review),
+                    },
+                )
+            })
         }
         "item/tool/requestUserInput" => {
             let questions: Vec<NativeQuestion> =
@@ -155,11 +208,157 @@ pub(crate) fn present(
     }
 }
 
-fn reviewable(text: &str) -> bool {
-    text.len() <= 4096
-        && !text.chars().any(|ch| {
-            ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
+fn field(label: &str, value: &str) -> ApprovalField {
+    ApprovalField {
+        label: label.into(),
+        value: value.into(),
+    }
+}
+
+fn optional_text<'a>(value: &'a Value, name: &str) -> Option<Option<&'a str>> {
+    match value.get(name) {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(text)) => Some(Some(text)),
+        _ => None,
+    }
+}
+
+pub(crate) fn file_fields(item: &Value) -> Option<Vec<ApprovalField>> {
+    if item.get("type")?.as_str()? != "fileChange" {
+        return None;
+    }
+    let changes = item.get("changes")?.as_array()?;
+    if changes.is_empty() || changes.len() > 128 {
+        return None;
+    }
+    let mut fields = Vec::new();
+    let mut bytes = 0;
+    for change in changes {
+        let path = change.get("path")?.as_str()?;
+        let kind = change.get("kind")?;
+        let operation = match kind.get("type")?.as_str()? {
+            "add" => "Add file",
+            "delete" => "Delete file",
+            "update" => "Update file",
+            _ => return None,
+        };
+        let diff = change.get("diff")?.as_str()?;
+        let to = optional_text(kind, "move_path")?;
+        if path.trim().is_empty() || (diff.is_empty() && to.is_none()) {
+            return None;
+        }
+        bytes += path.len() + diff.len() + to.map_or(0, str::len);
+        if bytes > 64 * 1024 {
+            return None;
+        }
+        fields.push(field(operation, path));
+        if let Some(to) = to {
+            fields.push(field("Move to", to));
+        }
+        if !diff.is_empty() {
+            fields.push(field("Diff", diff));
+        }
+    }
+    Some(fields)
+}
+
+fn permission_fields(permissions: &Value, fields: &mut Vec<ApprovalField>) -> Option<()> {
+    let initial = fields.len();
+    for (key, value) in permissions.as_object()? {
+        if value.is_null() {
+            continue;
+        }
+        match key.as_str() {
+            "network" if value.as_object()?.len() == 1 && value.get("enabled")?.as_bool()? => {
+                fields.push(field("Network", "Enable network access"))
+            }
+            "fileSystem" => {
+                for (key, value) in value.as_object()? {
+                    if value.is_null() {
+                        continue;
+                    }
+                    match key.as_str() {
+                        "read" | "write" => {
+                            let label = if key == "read" {
+                                "Read path"
+                            } else {
+                                "Write path"
+                            };
+                            for path in value.as_array()? {
+                                let path = path.as_str()?;
+                                if path.trim().is_empty() || fields.len() >= 128 {
+                                    return None;
+                                }
+                                fields.push(field(label, path));
+                            }
+                        }
+                        "entries" => {
+                            for entry in value.as_array()? {
+                                if fields.len() >= 128 || entry.as_object()?.len() != 2 {
+                                    return None;
+                                }
+                                let access = match entry.get("access")?.as_str()? {
+                                    "read" => "Read",
+                                    "write" => "Write",
+                                    "deny" => "Deny",
+                                    _ => return None,
+                                };
+                                let (kind, path) = describe_path(entry.get("path")?)?;
+                                fields.push(field(&format!("{access} {kind}"), &path));
+                            }
+                        }
+                        "globScanMaxDepth" => fields.push(field(
+                            "Glob scan depth",
+                            &value.as_u64().filter(|d| *d != 0)?.to_string(),
+                        )),
+                        _ => return None,
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    (fields.len() > initial).then_some(())
+}
+
+fn describe_path(path: &Value) -> Option<(&'static str, String)> {
+    if path.as_object()?.len() != 2 {
+        return None;
+    }
+    match path.get("type")?.as_str()? {
+        "path" => Some(("path", path.get("path")?.as_str()?.into())),
+        "glob_pattern" => Some(("glob", path.get("pattern")?.as_str()?.into())),
+        "special" => {
+            let value = path.get("value")?;
+            let keys = value.as_object()?.len();
+            let label = match value.get("kind")?.as_str()? {
+                "root" if keys == 1 => "Filesystem root",
+                "minimal" if keys == 1 => "Native minimal roots",
+                "tmpdir" if keys == 1 => "Native temp directory",
+                "slash_tmp" if keys == 1 => "/tmp",
+                "project_roots" if keys == 1 || (keys == 2 && value.get("subpath").is_some()) => {
+                    "Project roots"
+                }
+                _ => return None,
+            };
+            let target = match optional_text(value, "subpath")? {
+                Some(subpath) => format!("{label} (subpath: {subpath})"),
+                None => label.into(),
+            };
+            Some(("special path", target))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn approval_response(grant: &Option<Value>, decision: ApprovalDecision) -> Value {
+    let allow = decision == ApprovalDecision::Approve;
+    match grant {
+        Some(permissions) => {
+            json!({"permissions": if allow { permissions.clone() } else { json!({}) }, "scope":"turn"})
+        }
+        None => json!({"decision":if allow {"accept"} else {"decline"}}),
+    }
 }
 
 pub(crate) async fn decline(wire: &mut Wire, id: Id, method: &str) -> Result<(), RuntimeError> {

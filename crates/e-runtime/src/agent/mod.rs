@@ -333,6 +333,10 @@ pub enum InteractionEvent {
         capability: ToolCapability,
         label: String,
         reason: String,
+        review: Option<crate::ApprovalReview>,
+    },
+    ApprovalWithdrawn {
+        key: crate::ApprovalKey,
     },
     Question {
         request_id: String,

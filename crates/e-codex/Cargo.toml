@@ -8,6 +8,10 @@ homepage.workspace = true
 description = "Headless Codex app-server adapter for eagent"
 autobins = false
 
+[[test]]
+name = "native"
+harness = false
+
 [dependencies]
 e-runtime.workspace = true
 serde = { version = "1", features = ["derive"] }

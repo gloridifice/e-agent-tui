@@ -53,12 +53,18 @@ impl NativeLaunch {
 
     pub fn open(self, binding: Binding) -> anyhow::Result<RuntimeHandle> {
         let factory: Box<dyn e_runtime::RuntimeFactory> = match (self.backend, self.executable) {
-            (BackendId::Codex, Some(path)) => Box::new(e_codex::CodexFactory::new(path)),
-            (BackendId::Codex, None) => Box::new(e_codex::CodexFactory::default()),
-            (BackendId::Antigravity, Some(path)) => {
-                Box::new(e_antigravity::AntigravityFactory::with_executable(path)?)
+            (BackendId::Codex, Some(path)) => {
+                Box::new(e_codex::CodexFactory::new(path).with_approval_review())
             }
-            (BackendId::Antigravity, None) => Box::new(e_antigravity::AntigravityFactory::new()),
+            (BackendId::Codex, None) => {
+                Box::new(e_codex::CodexFactory::default().with_approval_review())
+            }
+            (BackendId::Antigravity, Some(path)) => Box::new(
+                e_antigravity::AntigravityFactory::with_executable(path)?.with_permission_review(),
+            ),
+            (BackendId::Antigravity, None) => {
+                Box::new(e_antigravity::AntigravityFactory::new().with_permission_review())
+            }
             _ => bail!("use the backend's native application runner"),
         };
         Ok(factory.open(LaunchRequest {

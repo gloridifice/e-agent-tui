@@ -685,6 +685,8 @@ fn key_mapping_approval_requires_explicit_response_and_paste_obeys_context() {
         id: "approval".into(),
         tool_name: "tool".into(),
         reason: String::new(),
+        review: None,
+        review_offset: 0,
     });
     for (code, modifiers) in [
         (KeyCode::Char('y'), KeyModifiers::NONE),

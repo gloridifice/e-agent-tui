@@ -267,6 +267,13 @@ pub(super) fn render_with_cursor(
     theme: &Theme,
     overlays: RenderOverlays<'_>,
 ) -> Option<Position> {
+    if let Some(card) = overlays.approval.filter(|card| card.review.is_some()) {
+        super::accessories::render_approval_review(frame, card, theme, &state.config);
+        if overlays.help_visible {
+            overlay::render_help_modal(frame, &state.config, theme, overlays.help_scroll);
+        }
+        return None;
+    }
     let pane_resize = overlays.pane_resize;
     if state.mcp.is_some() {
         frame.render_widget(

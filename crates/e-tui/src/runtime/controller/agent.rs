@@ -674,7 +674,11 @@ pub(super) fn apply_interaction(
             }
         }
         InteractionEvent::Approval {
-            id, label, reason, ..
+            id,
+            label,
+            reason,
+            review,
+            ..
         } => {
             {
                 let mut app = state.lock().unwrap();
@@ -685,7 +689,19 @@ pub(super) fn apply_interaction(
                 id,
                 tool_name: label,
                 reason,
+                review,
+                review_offset: 0,
             });
+        }
+        InteractionEvent::ApprovalWithdrawn { key } => {
+            if ui
+                .approval
+                .as_ref()
+                .and_then(|card| card.review.as_ref())
+                .is_some_and(|review| review.key == key)
+            {
+                *ui.approval = None;
+            }
         }
         InteractionEvent::Question {
             request_id,

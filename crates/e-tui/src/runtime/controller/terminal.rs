@@ -105,6 +105,19 @@ pub(super) fn apply_terminal_route(
             return vec![UiAction::RequestDraw(crate::DrawPriority::Interactive)];
         }
     }
+    if !*ui.help_visible {
+        if let (Some(card), TerminalRoute::Pointer(pointer)) = (
+            ui.approval.as_mut().filter(|card| card.review.is_some()),
+            &route,
+        ) {
+            ui.mouse_selection.clear();
+            ui.pane_resize.cancel();
+            if let PointerEvent::Wheel { up, .. } = pointer {
+                return scroll_approval(card, size, *up, 3);
+            }
+            return Vec::new();
+        }
+    }
     if let TerminalRoute::Pointer(PointerEvent::Wheel { up, column, row }) = &route {
         ui.mouse_selection.clear();
         if ui.pane_resize.is_active() || *column >= size.width || *row >= size.height {
@@ -534,10 +547,42 @@ pub(super) fn apply_terminal_route(
         }
         TerminalRoute::Approval(key) => {
             ui.mouse_selection.clear();
-            effects.extend(super::input::answer_approval(
-                ui.config.key_mapping.resolve(Scope::Approval, &key),
-                ui.approval,
-            ))
+            ui.pane_resize.cancel();
+            let action = ui.config.key_mapping.resolve(Scope::Approval, &key);
+            match action {
+                Some(
+                    Action::MoveUp | Action::MoveDown | Action::MoveUpFast | Action::MoveDownFast,
+                ) => {
+                    if let Some(card) = ui.approval.as_mut().filter(|card| card.review.is_some()) {
+                        let (_, height) = crate::interaction::ApprovalCard::review_viewport(
+                            size.width,
+                            size.height,
+                        );
+                        let step =
+                            if matches!(action, Some(Action::MoveUpFast | Action::MoveDownFast)) {
+                                height.max(1)
+                            } else {
+                                1
+                            };
+                        effects.extend(scroll_approval(
+                            card,
+                            size,
+                            matches!(action, Some(Action::MoveUp | Action::MoveUpFast)),
+                            step,
+                        ));
+                    }
+                }
+                Some(Action::Allow)
+                    if ui
+                        .approval
+                        .as_ref()
+                        .is_some_and(|card| card.review.is_some())
+                        && (size.width < 4 || size.height < 4) => {}
+                _ if key.kind == crossterm::event::KeyEventKind::Press => {
+                    effects.extend(super::input::answer_approval(action, ui.approval))
+                }
+                _ => {}
+            }
         }
         TerminalRoute::Reading(key) => {
             ui.mouse_selection.clear();
@@ -550,6 +595,24 @@ pub(super) fn apply_terminal_route(
         TerminalRoute::History(_) | TerminalRoute::Ignore => {}
     }
     effects
+}
+
+fn scroll_approval(
+    card: &mut crate::interaction::ApprovalCard,
+    size: TerminalSize,
+    up: bool,
+    step: usize,
+) -> Vec<UiAction> {
+    let (width, height) =
+        crate::interaction::ApprovalCard::review_viewport(size.width, size.height);
+    let max = card.review_rows(width).len().saturating_sub(height.max(1));
+    let offset = card.review_offset.min(max);
+    card.review_offset = if up {
+        offset.saturating_sub(step)
+    } else {
+        offset.saturating_add(step).min(max)
+    };
+    vec![UiAction::RequestDraw(crate::DrawPriority::Interactive)]
 }
 
 fn enter_reading(

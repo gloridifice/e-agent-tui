@@ -2523,6 +2523,8 @@ fn overlays_paint_queue_and_approval_accessories() {
         id: "a1".into(),
         tool_name: "bash".into(),
         reason: "run the test".into(),
+        review: None,
+        review_offset: 0,
     };
     let queue = vec![crate::interaction::PendingPrompt::new(
         "排队提示".into(),
@@ -2585,6 +2587,8 @@ fn chinese_approval_and_queue_accessories_localize_chrome() {
         id: "a1".into(),
         tool_name: "bash".into(),
         reason: "run the test".into(),
+        review: None,
+        review_offset: 0,
     };
     let queue = (1..=10)
         .map(|index| {

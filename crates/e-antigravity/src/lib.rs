@@ -52,8 +52,7 @@ impl AntigravityFactory {
     }
 
     /// Opt in only for clients that show complete approval details, obtain
-    /// explicit one-time consent, and clear retired decisions. The TUI does
-    /// not currently meet this requirement.
+    /// explicit one-time consent, and clear retired decisions.
     pub fn with_permission_review(mut self) -> Self {
         self.permission_review = true;
         self
@@ -72,11 +71,11 @@ impl RuntimeFactory for AntigravityFactory {
                 "Antigravity requires an absolute UTF-8 workspace path",
             ));
         }
-        if launch
-            .continuation
-            .as_ref()
-            .is_some_and(|item| item.backend != self.backend() || !wire::valid_id(&item.token))
-        {
+        if launch.continuation.as_ref().is_some_and(|item| {
+            item.backend != self.backend()
+                || item.resume_ref != item.source_id
+                || !wire::valid_id(&item.resume_ref)
+        }) {
             return Err(error(
                 RuntimeErrorKind::Rejected,
                 "Invalid Antigravity continuation",

@@ -4,9 +4,10 @@ use std::{
 };
 
 use e_runtime::{
-    agent::*, AgentRequest, Capabilities, CommandEnvelope, LaunchRequest, OperationId, PromptInput,
-    PromptPart, RuntimeCommand, RuntimeEndpoint, RuntimeError, RuntimeErrorKind::*,
-    RuntimeEventKind, RuntimeEventSender, Support,
+    agent::*, AgentRequest, ApprovalField, ApprovalKey, BackendId, Capabilities, CommandEnvelope,
+    HistoryExportRequest, LaunchRequest, NativeContinuation, OperationId, PromptInput, PromptPart,
+    RuntimeCommand, RuntimeEndpoint, RuntimeError, RuntimeErrorKind::*, RuntimeEventKind,
+    RuntimeEventSender, Support,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -15,6 +16,7 @@ use tokio::time::{sleep_until, timeout, Duration, Instant};
 use crate::{
     history,
     interaction::{self, Kind, Pending},
+    policy::ChildPolicy,
     process,
     protocol::{
         self, Delta, Model, Page, ScopedItem, ScopedTurn, Thread, ThreadReply, ThreadStatus, Turn,
@@ -78,6 +80,8 @@ struct Actor {
     active: Option<Active>,
     interrupt: Option<InterruptRpc>,
     pending: Option<Pending>,
+    child_policy: Option<ChildPolicy>,
+    retired_requests: VecDeque<Id>,
     next_interaction: u64,
     command_approvals: bool,
     retired_turns: VecDeque<String>,
@@ -88,9 +92,11 @@ struct Active {
     rpc: Option<(Id, Instant)>,
     id: Option<String>,
     started: bool,
+    deferred_interrupt: Option<OperationId>,
     completed: Option<TurnStatus>,
     items: HashMap<String, ItemState>,
     output: HashMap<String, (String, bool)>,
+    file_reviews: HashMap<String, Vec<ApprovalField>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -128,6 +134,8 @@ impl Actor {
             active: None,
             interrupt: None,
             pending: None,
+            child_policy: None,
+            retired_requests: VecDeque::new(),
             next_interaction: 0,
             command_approvals,
             retired_turns: VecDeque::new(),
@@ -190,12 +198,16 @@ impl Actor {
             RuntimeError::new(Rejected, "Codex requires a Unicode workspace path")
         })?;
         let mut params = json!({});
+        self.child_policy = ChildPolicy::from_launch(launch, cwd);
+        if let Some(policy) = &self.child_policy {
+            policy.configure_thread(&mut params);
+        }
         if let Some(model) = &launch.initial_route {
             params["model"] = json!(model.model);
             params["modelProvider"] = json!(model.provider);
         }
         let method = if let Some(continuation) = &launch.continuation {
-            let candidate = read_thread(wire, &continuation.token).await?;
+            let candidate = read_thread(wire, &continuation.resume_ref).await?;
             if !same_workspace(&launch.cwd, std::path::Path::new(&candidate.cwd)).await {
                 return Err(RuntimeError::new(
                     Rejected,
@@ -211,26 +223,29 @@ impl Actor {
                     "Codex continuation is not idle",
                 ));
             }
-            params["threadId"] = json!(continuation.token);
+            params["threadId"] = json!(continuation.resume_ref);
             params["excludeTurns"] = json!(true);
             "thread/resume"
         } else {
             params["cwd"] = json!(cwd);
             "thread/start"
         };
-        let reply: ThreadReply =
-            decode_value(wire.exchange(method, params).await.map_err(|error| {
-                if error.kind == Transport {
-                    uncertain("Codex could not confirm the new or resumed thread")
-                } else {
-                    error
-                }
-            })?)?;
+        let reply = wire.exchange(method, params).await.map_err(|error| {
+            if error.kind == Transport {
+                uncertain("Codex could not confirm the new or resumed thread")
+            } else {
+                error
+            }
+        })?;
+        if let Some(policy) = &self.child_policy {
+            policy.confirm_thread(&reply)?;
+        }
+        let reply: ThreadReply = decode_value(reply)?;
         if launch
             .continuation
             .as_ref()
-            .is_some_and(|c| c.token != reply.thread.id)
-            || reply.thread.id.is_empty()
+            .is_some_and(|c| c.resume_ref != reply.thread.id)
+            || !protocol::valid_id(&reply.thread.id)
         {
             return Err(fault("Codex attached an unexpected native thread"));
         }
@@ -259,7 +274,11 @@ impl Actor {
         )];
         self.current = Some(current);
         let (records, truncated) = if launch.continuation.is_some() {
-            history::snapshot(wire, &self.thread).await?
+            match history::snapshot(wire, &self.thread).await {
+                Ok(snapshot) => snapshot,
+                Err(error) if error.kind == Rejected => (Vec::new(), true),
+                Err(error) => return Err(error),
+            }
         } else {
             (Vec::new(), false)
         };
@@ -293,11 +312,24 @@ impl Actor {
         )
         .await?;
         self.catalog(None).await?;
+        let persistent = self.child_policy.is_none();
+        if persistent {
+            self.output
+                .send(
+                    None,
+                    RuntimeEventKind::Continuation(NativeContinuation {
+                        backend: BackendId::Codex,
+                        resume_ref: self.thread.clone(),
+                        source_id: self.thread.clone(),
+                    }),
+                )
+                .await?;
+        }
         self.output.send(None, RuntimeEventKind::Ready(Capabilities {
-            resume: unqualified("Native resume and finalized history were not exercised against a saved thread"),
-            history_export: unqualified("Finalized display history is not a provenance-bearing export"),
-            approvals: unqualified("One-time bare command approvals only; native interaction qualification pending"),
-            questions: unqualified("Non-secret questions only; native interaction qualification pending"),
+            resume: if persistent { available("Exact thread and verified workspace; persisted native thread required") } else { Support::Unsupported },
+            history_export: if persistent { available("Idle persisted branch; bounded finalized text only") } else { Support::Unsupported },
+            approvals: if self.command_approvals && persistent { available("Explicit one-time commands and patches; supported permissions for this turn only") } else { unqualified("Complete review is disabled for this binding") },
+            questions: available("Non-secret questions only"),
             host_tools: unqualified("Dynamic registration and callbacks are unqualified"),
             native_child_observation: unqualified("Native-child liveness and identity have not been qualified"),
             ..Capabilities::default()
@@ -310,8 +342,14 @@ impl Actor {
         envelope: CommandEnvelope,
     ) -> Result<(), RuntimeError> {
         let operation = envelope.operation;
-        let RuntimeCommand::Agent(command) = envelope.command else {
-            return Err(unsupported("Codex host tools are not registered"));
+        let command = match envelope.command {
+            RuntimeCommand::Agent(command) => command,
+            RuntimeCommand::ExportHistory(request) => {
+                return self.export_history(wire, operation, request).await
+            }
+            RuntimeCommand::HostToolResponse(_) => {
+                return Err(unsupported("Codex host tools are not registered"))
+            }
         };
         match command {
             AgentRequest::Input { prompt } => self.submit(wire, operation, prompt).await,
@@ -324,19 +362,29 @@ impl Actor {
             AgentRequest::ListSessions if self.active.is_none() => {
                 self.list_sessions(wire, operation).await
             }
-            AgentRequest::ApprovalAnswer { id, allow } => {
-                let pending = self
-                    .pending
-                    .as_mut()
-                    .filter(|p| p.local_id == id && !p.answered && matches!(p.kind, Kind::Approval))
-                    .ok_or_else(|| {
-                        RuntimeError::new(Rejected, "Codex approval is no longer pending")
-                    })?;
-                let decision = if allow { "accept" } else { "decline" };
-                wire.reply(pending.wire_id.clone(), json!({"decision":decision}))
-                    .await?;
-                pending.answered = true;
-                Ok(())
+            AgentRequest::DecideApproval { key, decision } => {
+                let pending = self.pending.as_ref().filter(|p| {
+                    key.binding == self.output.binding()
+                        && p.local_id == key.request_id
+                        && !p.answered
+                        && self.interrupt.is_none()
+                        && self
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| active.completed.is_none())
+                });
+                let Some((pending, Kind::Approval(grant))) = pending.map(|p| (p, &p.kind)) else {
+                    return Err(RuntimeError::new(
+                        Rejected,
+                        "Codex approval is no longer pending for this binding",
+                    ));
+                };
+                wire.reply(
+                    pending.wire_id.clone(),
+                    interaction::approval_response(grant, decision),
+                )
+                .await?;
+                self.resolve_interaction("answered").await
             }
             AgentRequest::AnswerQuestions {
                 request_id,
@@ -438,14 +486,17 @@ impl Actor {
             rpc: None,
             id: None,
             started: false,
+            deferred_interrupt: None,
             completed: None,
             items: HashMap::new(),
             output: HashMap::new(),
+            file_reviews: HashMap::new(),
         });
-        let id = match wire
-            .request("turn/start", json!({"threadId":self.thread,"input":parts}))
-            .await
-        {
+        let mut params = json!({"threadId":self.thread,"input":parts});
+        if let Some(policy) = &self.child_policy {
+            policy.configure_turn(&mut params);
+        }
+        let id = match wire.request("turn/start", params).await {
             Ok(id) => id,
             Err(e) if e.kind == Rejected => {
                 self.active = None;
@@ -482,14 +533,23 @@ impl Actor {
                 "A Codex interrupt is already pending",
             ));
         }
-        let turn = self
+        let Some(active) = self
             .active
-            .as_ref()
+            .as_mut()
             .filter(|active| active.completed.is_none())
-            .and_then(|active| active.id.as_deref())
-            .ok_or_else(|| {
-                RuntimeError::new(Rejected, "No active native Codex turn has been identified")
-            })?;
+        else {
+            return Err(RuntimeError::new(Rejected, "No active native Codex turn"));
+        };
+        let Some(turn) = active.id.as_deref() else {
+            if active.deferred_interrupt.is_some() {
+                return Err(RuntimeError::new(
+                    Rejected,
+                    "A Codex interrupt is already pending",
+                ));
+            }
+            active.deferred_interrupt = Some(operation);
+            return Ok(());
+        };
         let id = wire
             .request(
                 "turn/interrupt",
@@ -502,7 +562,26 @@ impl Actor {
             operation,
             deadline: Instant::now() + RPC_TIMEOUT,
         });
-        Ok(())
+        if let Some(pending) = self.pending.as_ref().filter(|pending| !pending.answered) {
+            match &pending.kind {
+                Kind::Approval(grant) => {
+                    wire.reply(
+                        pending.wire_id.clone(),
+                        interaction::approval_response(grant, e_runtime::ApprovalDecision::Deny),
+                    )
+                    .await?
+                }
+                Kind::Questions(_) => {
+                    interaction::decline(
+                        wire,
+                        pending.wire_id.clone(),
+                        "item/tool/requestUserInput",
+                    )
+                    .await?
+                }
+            }
+        }
+        self.resolve_interaction("interrupted").await
     }
 
     async fn frame(&mut self, wire: &mut Wire, frame: Frame) -> Result<(), RuntimeError> {
@@ -510,7 +589,16 @@ impl Actor {
             Frame::Response { id, result } => self.response(id, result).await,
             Frame::Request { id, method, params } => self.request(wire, id, &method, params).await,
             Frame::Notification { method, params } => self.notification(&method, params).await,
+        }?;
+        if let Some(operation) = self
+            .active
+            .as_mut()
+            .filter(|active| active.completed.is_none() && active.id.is_some())
+            .and_then(|active| active.deferred_interrupt.take())
+        {
+            self.interrupt(wire, operation).await?;
         }
+        Ok(())
     }
 
     async fn response(&mut self, id: Id, result: Result<Value, i64>) -> Result<(), RuntimeError> {
@@ -559,7 +647,7 @@ impl Actor {
                 self.begin().await?;
                 self.settle().await
             }
-            Err(code) if active.id.is_none() => {
+            Err(code @ -32602..=-32600) if active.id.is_none() => {
                 self.active = None;
                 let error = rejection("turn/start", code);
                 self.output
@@ -567,7 +655,7 @@ impl Actor {
                     .await
             }
             Err(_) => Err(uncertain(
-                "Codex rejected a prompt after reporting its native turn; do not replay it",
+                "Codex did not confirm rejection before native admission; do not replay the prompt",
             )),
         }
     }
@@ -597,6 +685,7 @@ impl Actor {
                 }
                 self.begin().await?;
                 if method == "turn/completed" {
+                    self.resolve_interaction("turn ended").await?;
                     for item in scoped.turn.items {
                         self.project_item(item, true).await?;
                     }
@@ -619,8 +708,15 @@ impl Actor {
                 if self.owns(&scoped.thread_id, &scoped.turn_id)
                     && self.active.as_ref().is_some_and(|a| a.completed.is_none())
                 {
-                    self.project_item(scoped.item, method == "item/completed")
-                        .await?;
+                    let completed = method == "item/completed";
+                    if completed
+                        && self.pending.as_ref().is_some_and(|p| {
+                            scoped.item.get("id").and_then(Value::as_str) == Some(&p.item_id)
+                        })
+                    {
+                        self.resolve_interaction("item ended").await?;
+                    }
+                    self.project_item(scoped.item, completed).await?;
                 }
             }
             "item/agentMessage/delta"
@@ -673,6 +769,10 @@ impl Actor {
         method: &str,
         params: Value,
     ) -> Result<(), RuntimeError> {
+        let item_id = params
+            .get("itemId")
+            .and_then(Value::as_str)
+            .filter(|id| protocol::valid_id(id));
         let in_scope = params
             .get("threadId")
             .and_then(Value::as_str)
@@ -682,25 +782,38 @@ impl Actor {
             .pending
             .as_ref()
             .is_some_and(|pending| pending.wire_id == id)
+            || self.retired_requests.contains(&id)
         {
-            return Err(fault("Codex reused a pending server request ID"));
+            return Err(fault("Codex reused a recent server request ID"));
         }
-        if in_scope
-            && self.active.as_ref().is_some_and(|a| a.completed.is_none())
-            && self.pending.is_none()
-            && (method != "item/commandExecution/requestApproval" || self.command_approvals)
-        {
+        if let Some(item_id) = item_id.filter(|id| {
+            in_scope
+                && self.active.as_ref().is_some_and(|a| {
+                    a.completed.is_none() && a.items.get(*id) != Some(&ItemState::Completed)
+                })
+                && self.pending.is_none()
+                && self.interrupt.is_none()
+                && (method == "item/tool/requestUserInput"
+                    || (self.command_approvals && self.child_policy.is_none()))
+        }) {
             self.next_interaction = self
                 .next_interaction
                 .checked_add(1)
                 .ok_or_else(|| fault("Codex interaction ID space exhausted"))?;
             let local_id = format!("codex-{}", self.next_interaction);
+            let file_fields = self
+                .active
+                .as_ref()
+                .and_then(|a| a.file_reviews.get(item_id))
+                .map(Vec::as_slice);
+            let key = self.approval_key(local_id.clone());
             if let Some((kind, event)) =
-                interaction::present(method, &params, &local_id, &self.thread)
+                interaction::present(method, &params, &local_id, &self.thread, key, file_fields)
             {
                 self.pending = Some(Pending {
                     wire_id: id,
                     local_id,
+                    item_id: item_id.into(),
                     kind,
                     answered: false,
                 });
@@ -710,7 +823,8 @@ impl Actor {
                     .await;
             }
         }
-        interaction::decline(wire, id, method).await?;
+        interaction::decline(wire, id.clone(), method).await?;
+        self.retire_request(id);
         let Some(active) = self.active.as_ref().filter(|_| in_scope) else {
             return Ok(());
         };
@@ -726,19 +840,78 @@ impl Actor {
 
     async fn resolve_interaction(&mut self, outcome: &'static str) -> Result<(), RuntimeError> {
         if let Some(pending) = self.pending.take() {
-            if matches!(pending.kind, Kind::Questions(_)) {
-                self.interaction(
-                    self.active.as_ref().map(|a| a.operation),
-                    InteractionEvent::QuestionResolved {
-                        request_id: pending.local_id,
-                        outcome: outcome.into(),
-                    },
-                )
+            self.retire_request(pending.wire_id);
+            let event = match pending.kind {
+                Kind::Questions(_) => InteractionEvent::QuestionResolved {
+                    request_id: pending.local_id,
+                    outcome: outcome.into(),
+                },
+                Kind::Approval(_) => InteractionEvent::ApprovalWithdrawn {
+                    key: self.approval_key(pending.local_id),
+                },
+            };
+            self.interaction(self.active.as_ref().map(|a| a.operation), event)
                 .await?;
-            }
             if self.active.as_ref().is_some_and(|a| a.completed.is_none()) {
                 self.status(AgentStatus::Running).await?;
             }
+        }
+        Ok(())
+    }
+
+    fn approval_key(&self, request_id: String) -> ApprovalKey {
+        ApprovalKey {
+            binding: self.output.binding(),
+            request_id,
+        }
+    }
+
+    fn retire_request(&mut self, id: Id) {
+        if self.retired_requests.len() == 256 {
+            self.retired_requests.pop_front();
+        }
+        self.retired_requests.push_back(id);
+    }
+
+    async fn export_history(
+        &self,
+        wire: &mut Wire,
+        operation: OperationId,
+        request: HistoryExportRequest,
+    ) -> Result<(), RuntimeError> {
+        if self.child_policy.is_some() {
+            return Err(unsupported(
+                "Ephemeral Codex children have no history export",
+            ));
+        }
+        if self.active.is_some() || self.interrupt.is_some() {
+            return Err(RuntimeError::new(
+                Rejected,
+                "Wait for Codex settlement before exporting history",
+            ));
+        }
+        let export = timeout(RPC_TIMEOUT, async {
+            self.verify_export_scope(wire).await?;
+            let export = history::export(wire, &self.thread, request).await?;
+            self.verify_export_scope(wire).await?;
+            Ok::<_, RuntimeError>(export)
+        })
+        .await
+        .map_err(|_| uncertain("Codex history export deadline exceeded"))??;
+        self.output
+            .send(Some(operation), RuntimeEventKind::HistoryExport(export))
+            .await
+    }
+
+    async fn verify_export_scope(&self, wire: &mut Wire) -> Result<(), RuntimeError> {
+        let thread = read_thread(wire, &self.thread).await?;
+        if !matches!(thread.status, ThreadStatus::Idle | ThreadStatus::NotLoaded)
+            || !same_workspace(self.cwd.as_ref(), thread.cwd.as_ref()).await
+        {
+            return Err(RuntimeError::new(
+                Rejected,
+                "Codex history source is no longer idle in the attached workspace",
+            ));
         }
         Ok(())
     }
@@ -832,6 +1005,13 @@ impl Actor {
         let previous = active.items.get(id);
         if previous == Some(&ItemState::Completed) || (!completed && previous.is_some()) {
             return Ok(());
+        }
+        if completed {
+            active.file_reviews.remove(id);
+        } else if active.file_reviews.len() < 8 {
+            if let Some(fields) = interaction::file_fields(&item) {
+                active.file_reviews.insert(id.into(), fields);
+            }
         }
         let call = previous
             .is_none()
@@ -998,6 +1178,9 @@ async fn read_thread(wire: &mut Wire, thread: &str) -> Result<Thread, RuntimeErr
 }
 
 async fn same_workspace(requested: &std::path::Path, reported: &std::path::Path) -> bool {
+    if !requested.is_absolute() || !reported.is_absolute() {
+        return false;
+    }
     if requested == reported {
         return true;
     }
@@ -1025,6 +1208,11 @@ fn uncertain(message: &'static str) -> RuntimeError {
 }
 fn unsupported(message: &'static str) -> RuntimeError {
     RuntimeError::new(Unsupported, message)
+}
+fn available(constraint: &str) -> Support {
+    Support::Available {
+        constraints: vec![constraint.into()],
+    }
 }
 fn unqualified(message: &'static str) -> Support {
     Support::Unavailable(message.into())

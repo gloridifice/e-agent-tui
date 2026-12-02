@@ -160,6 +160,7 @@ pub fn normalize_server_message(message: ServerMessage) -> AgentEvent {
             capability: normalize_capability(&tool_name, None),
             label: tool_name,
             reason,
+            review: None,
         }),
         ServerMessage::Question {
             rpc_id,
@@ -269,6 +270,9 @@ pub fn agent_request_to_client(request: AgentRequest) -> Result<ClientMessage, S
         AgentRequest::Attach { session_id } => ClientMessage::Attach { session_id },
         AgentRequest::ListSessions => ClientMessage::ListSessions,
         AgentRequest::ApprovalAnswer { id, allow } => ClientMessage::ApprovalAnswer { id, allow },
+        AgentRequest::DecideApproval { .. } => {
+            return Err("DSH does not use binding-owned approvals".into())
+        }
         AgentRequest::AnswerQuestions {
             request_id,
             answers,

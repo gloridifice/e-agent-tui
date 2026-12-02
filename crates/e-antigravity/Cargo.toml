@@ -8,6 +8,10 @@ homepage.workspace = true
 description = "Native Antigravity CLI ACP adapter for e-agent"
 autobins = false
 
+[[test]]
+name = "native"
+harness = false
+
 [dependencies]
 e-runtime.workspace = true
 base64 = "0.22"

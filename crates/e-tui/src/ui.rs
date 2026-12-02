@@ -212,13 +212,14 @@ pub fn render_with_cursor_and_selection(
             .viewport
             .is_some_and(|view| view.resize_percent.is_some());
     let help_visible = overlays.help_visible;
+    let review_open = overlays.approval.is_some_and(|card| card.review.is_some());
     let context = selection_context(
         state,
         overlays.input_page.as_deref(),
         overlays.approval,
         help_visible,
     );
-    if !resizing {
+    if !resizing && !review_open {
         if let Some(cursor) = committed.replay(frame.buffer_mut(), selection, context) {
             return RenderOutput {
                 cursor,
@@ -226,7 +227,7 @@ pub fn render_with_cursor_and_selection(
             };
         }
     }
-    let toast = (!resizing && !help_visible)
+    let toast = (!resizing && !help_visible && !review_open)
         .then_some(overlays.toast)
         .flatten();
     state.render.selection_layout = Default::default();
@@ -238,7 +239,7 @@ pub fn render_with_cursor_and_selection(
             .unwrap_or(frame.area());
         overlay::render_toast(frame, area, toast, theme);
     }
-    let pane_separator = if help_visible {
+    let pane_separator = if help_visible || review_open {
         None
     } else {
         match screen::resolved_layout(frame.area(), state) {
@@ -250,7 +251,7 @@ pub fn render_with_cursor_and_selection(
         frame.buffer_mut(),
         cursor,
         context,
-        !resizing && state.mcp.is_none(),
+        !resizing && !review_open && state.mcp.is_none(),
     )
     .with_pane_separator(pane_separator)
     .with_viewport(state.viewport)

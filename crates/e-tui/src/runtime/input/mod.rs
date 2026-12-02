@@ -137,6 +137,9 @@ pub fn route_terminal_event_with_mapping(
         },
         Event::Key(_) if global == Some(Action::PrintHelp) => TerminalRoute::OpenHelp,
         Event::Key(key) if focus.history_view_open => TerminalRoute::History(key),
+        Event::Key(key) if focus.approval_open && !focus.input_page_open => {
+            TerminalRoute::Approval(key)
+        }
         Event::Key(_) if global.is_some() => match global.unwrap() {
             Action::PrintHelp => unreachable!("help is routed before blocking contexts"),
             Action::PageUp => TerminalRoute::TranscriptPage { up: true },
@@ -152,7 +155,6 @@ pub fn route_terminal_event_with_mapping(
             action => TerminalRoute::Global(action),
         },
         Event::Key(key) if focus.input_page_open => TerminalRoute::InputPage(key),
-        Event::Key(key) if focus.approval_open => TerminalRoute::Approval(key),
         Event::Key(key)
             if focus.reading_view_open
                 && mapping.resolve(Scope::Message, &key) == Some(Action::Paste)

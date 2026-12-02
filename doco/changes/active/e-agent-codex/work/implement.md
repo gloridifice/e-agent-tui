@@ -26,11 +26,11 @@ Read finalized history only through qualified native APIs, with bounded paging, 
 
 Fixed: official app-server, Rust library, e-runtime boundary, native auth, no pooling, no hidden fallback model or shell CLI prompt runner. DTO module organization is discretionary. Protocol fields/minimum version must be recorded from actual schema or explicit source evidence; absent binaries block runtime qualification, not independent coding. Do not fabricate successful smoke results.
 
-## Execution blockers
+## Delivery limits
 
-- The shared `AgentRequest::History` and timeline snapshot represent UI history, not a durable/qualified branch export. The adapter reads bounded `thread/turns/list` pages for resumed display. Before enabling cross-backend history, define a shared export request/result with backend-qualified thread identity, branch/head, native turn/item IDs, range and omissions. Do not promote the display snapshot to transfer authority.
-- The existing approval card can clip the command and working directory and has no withdrawal event. Preserve native permissions: default factory declines requests it cannot present safely. A headless client with a complete review surface can opt into one-time command decisions; extended command, network, permission, file and secret-question requests are not granted. Do not enable command approvals in the current TUI.
-- Normal `turn/completed` closes the corresponding native turn, not every downstream task or detached process. No qualified native-child surface or application-owned delegation policy exists on this binding. Keep dynamic tools, native-child capability and result delivery disabled until independently qualified. `thread/start.dynamicTools` appears only in the experimental generated schema; `thread/items/list` was present in the default schema but rejected by the installed server.
+- Display history remains separate from headless export. Export uses a metadata-only thread read and bounded finalized turn pages; it does not depend on the installed server's unsupported per-item paging method.
+- Only clients with a complete approval review surface can opt into approvals. Scoped permissions and complete item-correlated patch details are eligible; omitted details, persistent approvals, extended command variants and secret questions are refused.
+- Native turn completion closes the corresponding turn, not every downstream task. Dynamic tools, native-child control and application-owned result delivery remain disabled. Constrained child launch qualifies only the supplied sandbox, not application delegation or control of native children.
 
 ## 6. Verification and documentation impact
 

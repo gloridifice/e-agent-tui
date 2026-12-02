@@ -528,6 +528,7 @@ impl KeyMapping {
                 | Scope::History
                 | Scope::Help
                 | Scope::Mcp
+                | Scope::Approval
         ) && matches!(action, Action::PageUp | Action::PageDown))
     }
 

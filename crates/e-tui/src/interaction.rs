@@ -131,12 +131,87 @@ pub struct ApprovalCard {
     pub id: String,
     pub tool_name: String,
     pub reason: String,
+    pub review: Option<e_runtime::ApprovalReview>,
+    pub review_offset: usize,
 }
 
 impl ApprovalCard {
     pub fn answer(self, allow: bool) -> AgentRequest {
-        AgentRequest::ApprovalAnswer { id: self.id, allow }
+        use e_runtime::ApprovalDecision;
+        match self.review {
+            Some(review) => AgentRequest::DecideApproval {
+                key: review.key,
+                decision: if allow {
+                    ApprovalDecision::Approve
+                } else {
+                    ApprovalDecision::Deny
+                },
+            },
+            None => AgentRequest::ApprovalAnswer { id: self.id, allow },
+        }
     }
+
+    pub(crate) fn review_rows(&self, width: usize) -> Vec<String> {
+        let Some(review) = &self.review else {
+            return Vec::new();
+        };
+        use e_runtime::{ApprovalAction, ApprovalScope};
+        let action = match review.action {
+            ApprovalAction::Command => "Command",
+            ApprovalAction::FileChange => "File change",
+            ApprovalAction::Permission => "Permission",
+        };
+        let scope = match review.scope {
+            ApprovalScope::Once => "Once",
+            ApprovalScope::Turn => "This turn only",
+        };
+        let mut text = format!("{action}: {}\nScope: {scope}", self.tool_name);
+        let mut append = |label: &str, value: &str| {
+            text.push_str(&format!("\n{label}:"));
+            for line in value.split('\n') {
+                text.push_str("\n  ");
+                text.push_str(line);
+            }
+        };
+        if let Some(reason) = &review.reason {
+            append("Reason", reason);
+        }
+        if let Some(task) = &review.child_task {
+            append("Child task", task);
+        }
+        for field in &review.fields {
+            append(&field.label, &field.value);
+        }
+        literal_review_rows(&text, width.max(1))
+    }
+
+    pub(crate) fn review_viewport(width: u16, height: u16) -> (usize, usize) {
+        (
+            usize::from(width.saturating_sub(2)),
+            usize::from(height.saturating_sub(3)),
+        )
+    }
+}
+
+fn literal_review_rows(text: &str, width: usize) -> Vec<String> {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    let mut rows = Vec::new();
+    for line in text.split('\n') {
+        let mut row = String::new();
+        let mut used = 0;
+        for grapheme in line.graphemes(true) {
+            let cells = grapheme.width();
+            if (used + cells > width) && !row.is_empty() {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+            row.push_str(grapheme);
+            used += cells;
+        }
+        rows.push(row);
+    }
+    rows
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

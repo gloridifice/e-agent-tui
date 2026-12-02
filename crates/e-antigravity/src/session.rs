@@ -11,9 +11,10 @@ use e_runtime::{
         ModelSelection, SessionEvent, TimelineEvent, TimelineFact, TimelineRecord, ToolActivity,
         ToolCapability, ToolReference,
     },
-    AgentEvent, AgentRequest, Capabilities, CommandEnvelope, LaunchRequest, OperationId,
-    PromptInput, PromptPart, RuntimeCommand, RuntimeEndpoint, RuntimeError, RuntimeErrorKind,
-    RuntimeEventKind, Support,
+    AgentEvent, AgentRequest, ApprovalAction, ApprovalDecision, ApprovalField, ApprovalKey,
+    ApprovalReview, ApprovalScope, BackendId, Capabilities, CommandEnvelope, LaunchRequest,
+    NativeContinuation, OperationId, PromptInput, PromptPart, RuntimeCommand, RuntimeEndpoint,
+    RuntimeError, RuntimeErrorKind, RuntimeEventKind, Support,
 };
 use serde_json::{json, Value};
 use tokio::time::{sleep_until, timeout, Instant};
@@ -70,11 +71,12 @@ struct Session {
     native: NativeCapabilities,
     catalog: Catalog,
     permission_review: bool,
-    // Once a prompt is dispatched or a continuation loaded, ACP has no whole-session idle fence.
+    // ACP has no whole-session idle fence for observed detached work or loaded sessions.
     uncertain: bool,
     prompt: Option<Prompt>,
     tools: HashMap<String, (String, ToolCapability)>,
     permissions: VecDeque<PendingPermission>,
+    retired_permissions: VecDeque<Value>,
     next_permission: u64,
 }
 
@@ -84,13 +86,13 @@ struct Prompt {
     deadline: Instant,
     cancel: Option<OperationId>,
     user_text: Option<String>,
-    owns_updates: bool,
     text: String,
     thought: String,
 }
 
 struct PendingPermission {
-    key: String,
+    key: ApprovalKey,
+    tool_id: String,
     id: Value,
     operation: Option<OperationId>,
     event: InteractionEvent,
@@ -141,13 +143,18 @@ pub(crate) async fn run(
                 )
                 .await;
             }
-            if let Some(prompt) = &session.prompt {
+            if let Some((id, operation, cancel)) = session
+                .prompt
+                .as_ref()
+                .map(|p| (p.id, p.operation, p.cancel))
+            {
                 if result.is_err() {
                     let failed = error(RuntimeErrorKind::Uncertain, "Lost the native prompt response; the Antigravity prompt will not be replayed");
+                    let _ = session.withdraw(&mut transport, &endpoint).await;
                     let _ = session
-                        .prompt_settlement(&endpoint, prompt.id, prompt.operation)
+                        .prompt_settlement(&endpoint, id, operation, false)
                         .await;
-                    if let Some(cancel) = prompt.cancel {
+                    if let Some(cancel) = cancel {
                         let _ = endpoint
                             .events
                             .send(Some(cancel), RuntimeEventKind::Error(failed.clone()))
@@ -180,8 +187,7 @@ async fn setup(
     let mut params = json!({"cwd":launch.cwd,"mcpServers":[]});
     let mut replay = Replay::default();
     let method = if let Some(continuation) = &launch.continuation {
-        params["sessionId"] = json!(continuation.token);
-        if native.resume() {
+        let method = if native.resume() {
             "session/resume"
         } else if native.load_session {
             "session/load"
@@ -190,14 +196,23 @@ async fn setup(
                 RuntimeErrorKind::Unsupported,
                 "Antigravity did not advertise native continuation",
             ));
+        };
+        if !native.list() {
+            return Err(error(
+                RuntimeErrorKind::Unsupported,
+                "Antigravity continuation requires session/list workspace verification",
+            ));
         }
+        verify_workspace(transport, &launch.cwd, &continuation.resume_ref).await?;
+        params["sessionId"] = json!(continuation.resume_ref);
+        method
     } else {
         "session/new"
     };
     let replay_source = launch
         .continuation
         .as_ref()
-        .map(|item| item.token.as_str())
+        .map(|item| item.resume_ref.as_str())
         .filter(|_| method == "session/load");
     let setup = exchange(
         transport,
@@ -222,14 +237,26 @@ async fn setup(
             ))
         }
     };
+    if let Some(cwd) = setup.get("cwd") {
+        if !cwd
+            .as_str()
+            .is_some_and(|cwd| same_workspace(&launch.cwd, cwd))
+        {
+            return Err(error(
+                RuntimeErrorKind::Rejected,
+                "Antigravity attached a different workspace",
+            ));
+        }
+    }
     let id = if let Some(continuation) = launch.continuation {
-        if returned_id.is_some_and(|id| id != continuation.token) {
+        if returned_id.is_some_and(|id| id != continuation.resume_ref) {
             return Err(error(
                 RuntimeErrorKind::Uncertain,
                 "Antigravity returned a different native continuation ID",
             ));
         }
-        continuation.token
+        verify_workspace(transport, &launch.cwd, &continuation.resume_ref).await?;
+        continuation.resume_ref
     } else {
         returned_id
             .filter(|id| wire::valid_id(id))
@@ -251,6 +278,7 @@ async fn setup(
         prompt: None,
         tools: HashMap::new(),
         permissions: VecDeque::new(),
+        retired_permissions: VecDeque::new(),
         next_permission: 1,
     };
     if let Some(route) = launch.initial_route {
@@ -320,12 +348,91 @@ async fn setup(
     if session.uncertain {
         session.publish_uncertainty(endpoint, None).await?;
     }
+    if session.native.list() && (session.native.resume() || session.native.load_session) {
+        endpoint
+            .events
+            .send(
+                None,
+                RuntimeEventKind::Continuation(NativeContinuation {
+                    backend: BackendId::Antigravity,
+                    resume_ref: session.id.clone(),
+                    source_id: session.id.clone(),
+                }),
+            )
+            .await?;
+    }
     endpoint
         .events
         .send(None, RuntimeEventKind::Ready(session.capabilities()))
         .await?;
 
     Ok(session)
+}
+
+fn same_workspace(requested: &std::path::Path, reported: &str) -> bool {
+    let reported = std::path::Path::new(reported);
+    reported.is_absolute()
+        && (requested == reported
+            || requested
+                .canonicalize()
+                .ok()
+                .is_some_and(|cwd| reported.canonicalize().ok().as_ref() == Some(&cwd)))
+}
+
+async fn verify_workspace(
+    transport: &mut Transport,
+    cwd: &std::path::Path,
+    id: &str,
+) -> Result<(), RuntimeError> {
+    let mut cursor = None;
+    let mut matched = false;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..4 {
+        let mut params = json!({"cwd":cwd});
+        if let Some(next) = cursor {
+            params["cursor"] = Value::String(next);
+        }
+        let page = exchange(transport, "session/list", params, None).await?;
+        let sessions = page["sessions"]
+            .as_array()
+            .filter(|page| page.len() <= 256)
+            .ok_or_else(|| {
+                error(
+                    RuntimeErrorKind::Transport,
+                    "Malformed or oversized ACP session list",
+                )
+            })?;
+        for session in sessions.iter().filter(|session| session["sessionId"] == id) {
+            if matched
+                || !session["cwd"]
+                    .as_str()
+                    .is_some_and(|reported| same_workspace(cwd, reported))
+            {
+                return Err(error(
+                    RuntimeErrorKind::Rejected,
+                    "Antigravity continuation has ambiguous or different workspace scope",
+                ));
+            }
+            matched = true;
+        }
+        match page.get("nextCursor") {
+            None | Some(Value::Null) if matched => return Ok(()),
+            None | Some(Value::Null) => break,
+            Some(Value::String(next)) if wire::valid_id(next) && seen.insert(next.clone()) => {
+                cursor = Some(next.clone())
+            }
+            _ => {
+                return Err(error(
+                    RuntimeErrorKind::Transport,
+                    "Invalid ACP session list cursor",
+                ))
+            }
+        }
+    }
+    Err(error(
+        RuntimeErrorKind::Rejected,
+        "Antigravity could not verify the continuation workspace",
+    ))
 }
 
 async fn exchange(
@@ -387,15 +494,15 @@ async fn refuse(transport: &mut Transport, id: Value, method: &str) -> Result<()
 impl Session {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            resume: Support::Unavailable(if self.native.resume() || self.native.load_session {
-                "ACP continuation is advertised but workspace scope and settlement are unqualified".into()
+            resume: if self.native.list() && (self.native.resume() || self.native.load_session) {
+                Support::Available { constraints: vec!["Exact session, workspace verified through session/list; loaded sessions remain held without an idle fence".into()] }
             } else {
-                "Antigravity did not advertise session/resume or session/load".into()
-            }),
+                Support::Unavailable("Antigravity continuation requires session/load or session/resume and session/list".into())
+            },
             history_export: Support::Unavailable("No qualified Antigravity export with finalized branch coverage".into()),
             handoff: Support::Unavailable("No qualified Antigravity history/artifact read channel".into()),
             steering: Support::Unavailable("Overlapping ACP prompts are not qualified; cancel is not steering".into()),
-            approvals: Support::Unavailable("Complete native approval review and withdrawal are not qualified".into()),
+            approvals: if self.permission_review { Support::Available { constraints: vec!["Complete tool context and one allow_once option; owned active prompt only".into()] } } else { Support::Unavailable("Complete permission review disabled".into()) },
             questions: Support::Unavailable("Antigravity ACP question mapping is not qualified".into()),
             native_child_observation: Support::Unavailable("Only tool-call/batch labels are projected; child identity and settlement are not qualified".into()),
             native_child_control: Support::Unsupported,
@@ -468,7 +575,7 @@ impl Session {
                 frame = transport.recv() => match frame? {
                     Frame::Reply { id, result } => self.prompt_reply(transport, endpoint, id, result).await?,
                     Frame::Call { id, method, params } => self.call(transport, endpoint, id, &method, params).await?,
-                    Frame::Notification { method, params } => self.notification(endpoint, &method, params).await?,
+                    Frame::Notification { method, params } => self.notification(transport, endpoint, &method, params).await?,
                 }
             }
         }
@@ -482,16 +589,25 @@ impl Session {
     ) -> Result<(), RuntimeError> {
         let operation = envelope.operation;
         let op = Some(operation);
-        let RuntimeCommand::Agent(command) = envelope.command else {
-            return Err(error(
-                RuntimeErrorKind::Unsupported,
-                "Antigravity host-tool callbacks are not supported",
-            ));
+        let command = match envelope.command {
+            RuntimeCommand::Agent(command) => command,
+            RuntimeCommand::ExportHistory(_) => {
+                return Err(error(
+                    RuntimeErrorKind::Unsupported,
+                    "Antigravity ACP does not expose a bounded native history export",
+                ))
+            }
+            RuntimeCommand::HostToolResponse(_) => {
+                return Err(error(
+                    RuntimeErrorKind::Unsupported,
+                    "Antigravity host-tool callbacks are not supported",
+                ))
+            }
         };
         match command {
             AgentRequest::Input { prompt } => self.start(transport, endpoint, operation, prompt).await,
-            AgentRequest::Interrupt => self.cancel(transport, operation).await,
-            AgentRequest::ApprovalAnswer { id, allow } => self.answer(transport, endpoint, operation, &id, allow).await,
+            AgentRequest::Interrupt => self.cancel(transport, endpoint, operation).await,
+            AgentRequest::DecideApproval { key, decision } => self.answer(transport, endpoint, &key, decision).await,
             AgentRequest::ModelGet => self.publish_models(endpoint, op).await,
             AgentRequest::ModelSet { provider, model, reasoning_effort } => {
                 self.require_idle()?;
@@ -604,7 +720,8 @@ impl Session {
                         ))
                     }
                     Frame::Notification { method, params } => {
-                        self.notification(endpoint, &method, params).await?
+                        self.notification(transport, endpoint, &method, params)
+                            .await?
                     }
                     Frame::Call { id, method, .. } => {
                         // Interactive decisions must not wait behind a control exchange.
@@ -720,10 +837,14 @@ impl Session {
         operation: OperationId,
         prompt: PromptInput,
     ) -> Result<(), RuntimeError> {
-        if self.prompt.is_some() || !self.tools.is_empty() || !self.permissions.is_empty() {
+        if self.uncertain
+            || self.prompt.is_some()
+            || !self.tools.is_empty()
+            || !self.permissions.is_empty()
+        {
             return Err(error(
                 RuntimeErrorKind::Rejected,
-                "Antigravity already has a prompt, open tool call, or pending decision",
+                "Antigravity has unsettled work, a pending prompt, or a pending decision",
             ));
         }
         let (blocks, display) = build_prompt(prompt, self.native.images())?;
@@ -743,15 +864,12 @@ impl Session {
                     err
                 }
             })?;
-        let owns_updates = !self.uncertain;
-        self.uncertain = true;
         self.prompt = Some(Prompt {
             id,
             operation,
             deadline: Instant::now() + PROMPT_LIMIT,
             cancel: None,
             user_text: Some(display),
-            owns_updates,
             text: String::new(),
             thought: String::new(),
         });
@@ -783,6 +901,7 @@ impl Session {
                 )
                 .await?;
                 timeline(endpoint, operation, user_fact(user)).await?;
+                timeline(endpoint, operation, TimelineFact::RunStarted).await?;
                 timeline(endpoint, operation, TimelineFact::TurnStart).await?;
             }
         }
@@ -792,6 +911,7 @@ impl Session {
     async fn cancel(
         &mut self,
         transport: &mut Transport,
+        endpoint: &RuntimeEndpoint,
         operation: OperationId,
     ) -> Result<(), RuntimeError> {
         let Some(prompt) = &mut self.prompt else {
@@ -810,7 +930,8 @@ impl Session {
                 &json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.id}}),
             )
             .await?;
-        self.withdraw(transport).await
+        self.withdraw(transport, endpoint).await?;
+        self.publish_status(endpoint, Some(operation)).await
     }
 
     async fn prompt_settlement(
@@ -818,6 +939,7 @@ impl Session {
         endpoint: &RuntimeEndpoint,
         id: u64,
         operation: OperationId,
+        confirmed: bool,
     ) -> Result<(), RuntimeError> {
         interaction(
             endpoint,
@@ -825,7 +947,7 @@ impl Session {
             InteractionEvent::PromptSettlement {
                 request_id: id.to_string(),
                 session_id: self.id.clone(),
-                confirmed: false,
+                confirmed,
             },
         )
         .await
@@ -850,9 +972,18 @@ impl Session {
                 self.admit(endpoint).await?;
                 Ok(reply.stop_reason)
             }
-            Err(err) => Err(err.report("session/prompt")),
+            Err(err) => {
+                let code = err.code;
+                let mut failure = err.report("session/prompt");
+                failure.kind = if matches!(code, -32601 | -32602 | -32000) {
+                    RuntimeErrorKind::Rejected
+                } else {
+                    RuntimeErrorKind::Uncertain
+                };
+                Err(failure)
+            }
         };
-        self.withdraw(transport).await?;
+        self.withdraw(transport, endpoint).await?;
         let prompt = self.prompt.take().expect("matched prompt");
         let operation = Some(prompt.operation);
         if !prompt.text.is_empty() || !prompt.thought.is_empty() {
@@ -870,15 +1001,23 @@ impl Session {
             )
             .await?;
         }
+        self.uncertain |= !self.tools.is_empty();
         match outcome {
             Ok(reason) => {
                 let reason = match reason.as_str() {
                     "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled" => {
                         reason
                     }
-                    _ => "unknown ACP stop reason".into(),
+                    _ => {
+                        self.uncertain = true;
+                        "unknown ACP stop reason".into()
+                    }
                 };
-                if let Some(cancel) = prompt.cancel {
+                if let Some(cancel) = prompt
+                    .cancel
+                    .filter(|_| reason != "cancelled" || self.uncertain)
+                {
+                    self.uncertain = true;
                     let message = if reason == "cancelled" {
                         NO_SETTLEMENT
                     } else {
@@ -903,7 +1042,16 @@ impl Session {
                 )
                 .await?;
             }
-            Err(err) => {
+            Err(mut err) => {
+                self.uncertain |= prompt.user_text.is_none()
+                    || prompt.cancel.is_some()
+                    || !matches!(
+                        err.kind,
+                        RuntimeErrorKind::Rejected | RuntimeErrorKind::Unsupported
+                    );
+                if self.uncertain {
+                    err.kind = RuntimeErrorKind::Uncertain;
+                }
                 if prompt.user_text.is_none() {
                     timeline(
                         endpoint,
@@ -934,9 +1082,13 @@ impl Session {
                 }
             }
         }
-        self.prompt_settlement(endpoint, id, prompt.operation)
+        if self.uncertain {
+            self.publish_uncertainty(endpoint, operation).await?;
+        } else if prompt.user_text.is_none() {
+            timeline(endpoint, operation, TimelineFact::RunFinished).await?;
+        }
+        self.prompt_settlement(endpoint, id, prompt.operation, !self.uncertain)
             .await?;
-        self.publish_uncertainty(endpoint, operation).await?;
         self.publish_status(endpoint, operation).await
     }
 
@@ -957,18 +1109,23 @@ impl Session {
     }
 
     fn update_operation(&self) -> Option<OperationId> {
-        self.prompt
-            .as_ref()
-            .filter(|prompt| prompt.owns_updates)
-            .map(|prompt| prompt.operation)
+        self.prompt.as_ref().map(|prompt| prompt.operation)
     }
 
     async fn notification(
         &mut self,
+        transport: &mut Transport,
         endpoint: &RuntimeEndpoint,
         method: &str,
         params: Value,
     ) -> Result<(), RuntimeError> {
+        if method == "$/cancelRequest" {
+            if let Some(id) = params.get("id") {
+                self.withdraw_matching(transport, endpoint, |pending| &pending.id == id)
+                    .await?;
+            }
+            return Ok(());
+        }
         if method != "session/update" {
             return Ok(());
         }
@@ -993,9 +1150,7 @@ impl Session {
                 if operation.is_some() {
                     self.admit(endpoint).await?;
                 }
-                let text = if let Some(prompt) =
-                    self.prompt.as_mut().filter(|prompt| prompt.owns_updates)
-                {
+                let text = if let Some(prompt) = self.prompt.as_mut() {
                     let into = if kind == "agent_thought_chunk" {
                         &mut prompt.thought
                     } else {
@@ -1036,6 +1191,17 @@ impl Session {
             "tool_call" | "tool_call_update" => {
                 if operation.is_some() {
                     self.admit(endpoint).await?;
+                }
+                if let Some(tool_id) = update.get("toolCallId").and_then(Value::as_str) {
+                    if matches!(
+                        update.get("status").and_then(Value::as_str),
+                        Some("completed" | "failed")
+                    ) {
+                        self.withdraw_matching(transport, endpoint, |pending| {
+                            pending.tool_id == tool_id
+                        })
+                        .await?;
+                    }
                 }
                 self.tool(endpoint, operation, &update).await?;
             }
@@ -1136,7 +1302,10 @@ impl Session {
                     "Missing or invalid ACP tool ID",
                 )
             })?;
-        self.uncertain = true;
+        if (operation.is_none() || update["rawInput"]["IsDaemon"] == true) && !self.uncertain {
+            self.uncertain = true;
+            self.publish_uncertainty(endpoint, None).await?;
+        }
         let status = update.get("status").and_then(Value::as_str);
         let terminal = match status {
             Some("completed") => Some(ActivityState::Success),
@@ -1230,10 +1399,12 @@ impl Session {
                     .await
             }
         };
-        if self.permissions.iter().any(|pending| pending.id == id) {
+        if self.permissions.iter().any(|pending| pending.id == id)
+            || self.retired_permissions.contains(&id)
+        {
             return Err(error(
                 RuntimeErrorKind::Uncertain,
-                "Antigravity repeated an outstanding permission request ID",
+                "Antigravity repeated a recent permission request ID",
             ));
         }
         if request.session_id != self.id
@@ -1247,33 +1418,32 @@ impl Session {
         {
             return transport.send(&wire::permission_response(&id, None)).await;
         }
-        self.uncertain = true;
-        self.admit(endpoint).await?;
-        let key = format!("antigravity-permission-{}", self.next_permission);
+        let key = ApprovalKey {
+            binding: endpoint.events.binding(),
+            request_id: format!("antigravity-permission-{}", self.next_permission),
+        };
         self.next_permission = self.next_permission.checked_add(1).ok_or_else(|| {
             error(
                 RuntimeErrorKind::Transport,
                 "Antigravity permission ID limit",
             )
         })?;
-        let label = request
-            .tool_call
-            .title
-            .as_deref()
-            .unwrap_or("Antigravity tool request");
-        let Some((detail, allowed_once)) =
-            approval_detail(&request).zip(single_option(&request, "allow_once"))
+        let Some((review, allowed_once)) =
+            approval_review(&request, key.clone()).zip(single_option(&request, "allow_once"))
         else {
             return transport.send(&wire::permission_response(&id, None)).await;
         };
+        self.admit(endpoint).await?;
         let pending = PendingPermission {
             event: InteractionEvent::Approval {
-                id: key.clone(),
+                id: key.request_id.clone(),
                 capability: capability(request.tool_call.kind.as_deref()),
-                label: label.into(),
-                reason: format!("Allow once only ({}). {detail}", allowed_once.name),
+                label: request.tool_call.title.clone().unwrap_or_default(),
+                reason: String::new(),
+                review: Some(review),
             },
             key,
+            tool_id: request.tool_call.tool_call_id.clone(),
             id,
             operation,
             allowed_once: allowed_once.option_id.clone(),
@@ -1300,21 +1470,20 @@ impl Session {
         &mut self,
         transport: &mut Transport,
         endpoint: &RuntimeEndpoint,
-        operation: OperationId,
-        key: &str,
-        allow: bool,
+        key: &ApprovalKey,
+        decision: ApprovalDecision,
     ) -> Result<(), RuntimeError> {
         let pending = self
             .permissions
             .front()
-            .filter(|pending| pending.key == key)
+            .filter(|pending| &pending.key == key && self.update_operation() == pending.operation)
             .ok_or_else(|| {
                 error(
                     RuntimeErrorKind::Rejected,
                     "This Antigravity request is no longer pending",
                 )
             })?;
-        let option = if allow {
+        let option = if decision == ApprovalDecision::Approve {
             Some(pending.allowed_once.as_str())
         } else {
             pending.reject_once.as_deref()
@@ -1322,18 +1491,63 @@ impl Session {
         transport
             .send(&wire::permission_response(&pending.id, option))
             .await?;
-        self.permissions.pop_front();
-        self.publish_status(endpoint, Some(operation)).await?;
+        let pending = self.permissions.pop_front().expect("matched permission");
+        self.clear_permission(endpoint, pending).await?;
+        self.publish_status(endpoint, self.update_operation())
+            .await?;
         self.publish_permission(endpoint).await
     }
 
-    async fn withdraw(&mut self, transport: &mut Transport) -> Result<(), RuntimeError> {
-        for pending in self.permissions.drain(..) {
+    async fn withdraw(
+        &mut self,
+        transport: &mut Transport,
+        endpoint: &RuntimeEndpoint,
+    ) -> Result<(), RuntimeError> {
+        self.withdraw_matching(transport, endpoint, |_| true).await
+    }
+
+    async fn withdraw_matching(
+        &mut self,
+        transport: &mut Transport,
+        endpoint: &RuntimeEndpoint,
+        matches: impl Fn(&PendingPermission) -> bool,
+    ) -> Result<(), RuntimeError> {
+        let front_removed = self.permissions.front().is_some_and(&matches);
+        let mut cursor = 0;
+        while cursor < self.permissions.len() {
+            if !matches(&self.permissions[cursor]) {
+                cursor += 1;
+                continue;
+            }
+            let pending = self.permissions.remove(cursor).expect("matched permission");
             transport
                 .send(&wire::permission_response(&pending.id, None))
                 .await?;
+            self.clear_permission(endpoint, pending).await?;
+        }
+        if front_removed {
+            self.publish_status(endpoint, self.update_operation())
+                .await?;
+            self.publish_permission(endpoint).await?;
         }
         Ok(())
+    }
+
+    async fn clear_permission(
+        &mut self,
+        endpoint: &RuntimeEndpoint,
+        pending: PendingPermission,
+    ) -> Result<(), RuntimeError> {
+        if self.retired_permissions.len() == 256 {
+            self.retired_permissions.pop_front();
+        }
+        self.retired_permissions.push_back(pending.id);
+        interaction(
+            endpoint,
+            pending.operation,
+            InteractionEvent::ApprovalWithdrawn { key: pending.key },
+        )
+        .await
     }
 }
 
@@ -1343,17 +1557,77 @@ fn single_option<'a>(request: &'a Permission, kind: &str) -> Option<&'a Permissi
     (choices.next().is_none() && reviewable(&first.name, 512)).then_some(first)
 }
 
-fn approval_detail(request: &Permission) -> Option<String> {
-    let label = request.tool_call.title.as_deref()?;
+fn approval_review(request: &Permission, key: ApprovalKey) -> Option<ApprovalReview> {
+    let tool = &request.tool_call;
+    let label = tool.title.as_deref()?;
     if !reviewable(label, 1024) {
         return None;
     }
-    let input = request.tool_call.raw_input.as_ref()?.as_object()?;
-    if input.is_empty() {
+    let input = tool.raw_input.as_ref()?;
+    let mut fields = Vec::new();
+    let mut push = |label: &str, value: &str| {
+        fields.push(ApprovalField {
+            label: label.into(),
+            value: value.into(),
+        })
+    };
+    let action = match tool.kind.as_deref()? {
+        "execute" => {
+            let command = command_line(input)?;
+            let cwd = ["cwd", "Cwd", "WorkingDirectory", "workingDirectory"]
+                .into_iter()
+                .find_map(|key| input.get(key).and_then(Value::as_str))?;
+            if !std::path::Path::new(cwd).is_absolute() || command.trim().is_empty() {
+                return None;
+            }
+            push("Command line", command);
+            push("Working directory", cwd);
+            ApprovalAction::Command
+        }
+        "edit" | "delete" | "move" => ApprovalAction::FileChange,
+        "read" | "search" | "fetch" | "other" => ApprovalAction::Permission,
+        _ => return None,
+    };
+    let args = input.as_object()?;
+    if args.is_empty() || args.len() > 128 || tool.locations.len() > 128 || tool.content.len() > 128
+    {
         return None;
     }
-    let detail = serde_json::to_string(input).ok()?;
-    reviewable(&detail, 4096).then(|| format!("Native arguments: {detail}"))
+    for (key, value) in args {
+        push(
+            &format!("Argument {key}"),
+            &serde_json::to_string(value).ok()?,
+        );
+    }
+    for location in &tool.locations {
+        let path = location.get("path")?.as_str()?;
+        push("Affected path", path);
+        if let Some(line) = location.get("line").filter(|value| !value.is_null()) {
+            push("Affected line", &line.as_u64()?.to_string());
+        }
+    }
+    for content in &tool.content {
+        match content.get("type")?.as_str()? {
+            "diff" => {
+                push("Diff path", content.get("path")?.as_str()?);
+                if let Some(old) = content.get("oldText").filter(|v| !v.is_null()) {
+                    push("Before", old.as_str()?);
+                }
+                push("After", content.get("newText")?.as_str()?);
+            }
+            "content" => push("Tool context", wire::text(content.get("content")?)?),
+            _ => return None,
+        }
+    }
+    let review = ApprovalReview {
+        key,
+        action,
+        scope: ApprovalScope::Once,
+        fields,
+        reason: single_option(request, "allow_once").map(|option| option.name.clone()),
+        child_task: None,
+    };
+    review.is_reviewable(label).then_some(review)
 }
 
 fn reviewable(text: &str, max: usize) -> bool {

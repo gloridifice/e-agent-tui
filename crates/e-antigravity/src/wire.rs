@@ -95,10 +95,8 @@ pub(crate) fn permission_response(id: &Value, option: Option<&str>) -> Value {
 pub(crate) fn initialize() -> Value {
     let info = json!({"name":"eagent","title":"e-agent","version":env!("CARGO_PKG_VERSION")});
     json!({
-        "protocolVersion":2,
+        "protocolVersion":1,
         "clientInfo":info,
-        "info":info,
-        "capabilities":{},
         "clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}
     })
 }
@@ -116,7 +114,7 @@ impl Initialize {
             return Err(error(RuntimeErrorKind::Unsupported, "Antigravity returned the ACP v2 wire shape; this adapter implements the v1 wire shape"));
         }
         let result: Self = decode(value, "initialize response")?;
-        if !matches!(result.protocol_version, 1 | 2) {
+        if result.protocol_version != 1 {
             return Err(error(
                 RuntimeErrorKind::Unsupported,
                 "Antigravity ACP protocol version is unsupported",
@@ -205,6 +203,10 @@ pub(crate) struct PermissionTool {
     pub title: Option<String>,
     pub kind: Option<String>,
     pub raw_input: Option<Value>,
+    #[serde(default)]
+    pub locations: Vec<Value>,
+    #[serde(default)]
+    pub content: Vec<Value>,
 }
 
 #[derive(Deserialize)]

@@ -651,6 +651,8 @@ fn selection_cancels_on_input_context_changes_and_separator_capture_stays_exclus
         id: "new-approval".into(),
         tool_name: "tool".into(),
         reason: "reason".into(),
+        review: None,
+        review_offset: 0,
     });
     h.reconcile();
     assert!(h.release((5, 0)).is_empty());

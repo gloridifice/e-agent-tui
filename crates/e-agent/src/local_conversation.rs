@@ -95,15 +95,11 @@ impl LocalConversation {
         Ok(())
     }
 
-    pub fn qualify(&self, agent: BackendId, prompt: &PromptInput) -> anyhow::Result<()> {
+    pub fn qualify(&self, prompt: &PromptInput) -> anyhow::Result<()> {
         anyhow::ensure!(self.can_start, "Cannot verify native continuation. Use /new for a separate conversation; your draft was not sent.");
         anyhow::ensure!(
             self.cwd.is_dir(),
             "Saved workspace unavailable; restore it before sending"
-        );
-        anyhow::ensure!(
-            agent != BackendId::Antigravity,
-            "Antigravity prompt and permission handling is not qualified"
         );
         anyhow::ensure!(
             prompt

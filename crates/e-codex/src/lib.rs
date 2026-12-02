@@ -2,6 +2,7 @@
 
 mod history;
 mod interaction;
+mod policy;
 mod process;
 mod protocol;
 mod wire;
@@ -10,8 +11,8 @@ mod worker;
 use std::path::PathBuf;
 
 use e_runtime::{
-    spawn_runtime, BackendId, LaunchPolicy, LaunchRequest, RuntimeError, RuntimeErrorKind,
-    RuntimeFactory, RuntimeHandle,
+    spawn_runtime, BackendId, LaunchRequest, RuntimeError, RuntimeErrorKind, RuntimeFactory,
+    RuntimeHandle,
 };
 
 /// Spawns one native Codex app-server per runtime binding.
@@ -30,9 +31,9 @@ impl CodexFactory {
         }
     }
 
-    /// Allow one-time command approvals. Only use with a client that shows the
-    /// complete command and working directory and explicitly obtains consent.
-    pub fn with_command_approvals(mut self) -> Self {
+    /// Enable scoped approval review for clients that display all fields,
+    /// obtain explicit consent, and handle withdrawal.
+    pub fn with_approval_review(mut self) -> Self {
         self.command_approvals = true;
         self
     }
@@ -70,8 +71,8 @@ impl RuntimeFactory for CodexFactory {
         }
         if launch.continuation.as_ref().is_some_and(|reference| {
             reference.backend != BackendId::Codex
-                || reference.token.trim().is_empty()
-                || reference.token.len() > 256
+                || reference.resume_ref != reference.source_id
+                || !protocol::valid_id(&reference.resume_ref)
         }) {
             return Err(RuntimeError::new(Rejected, "Invalid Codex continuation"));
         }
@@ -90,10 +91,11 @@ impl RuntimeFactory for CodexFactory {
                 ));
             }
         }
-        if launch.policy != LaunchPolicy::NativeDefault || !launch.host_tools.is_empty() {
+        policy::validate(&launch)?;
+        if !launch.host_tools.is_empty() {
             return Err(RuntimeError::new(
                 Unsupported,
-                "Codex supports native policy only; host tool registration is not qualified",
+                "Codex host tool registration is not qualified",
             ));
         }
         let executable = self.executable.clone();

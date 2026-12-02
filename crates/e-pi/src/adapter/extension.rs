@@ -61,6 +61,7 @@ pub(super) fn request(adapter: &mut PiAdapter, record: RpcRecord) -> AdapterOutp
                 capability: ToolCapability::Generic,
                 label: request.title.unwrap_or_else(|| "Confirm".into()),
                 reason: request.message.unwrap_or_default(),
+                review: None,
             }))
         }
         "notify" => {

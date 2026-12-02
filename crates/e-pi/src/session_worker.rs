@@ -213,13 +213,19 @@ impl e_runtime::RuntimeFactory for PiFactory {
     }
 
     fn open(&self, launch: e_runtime::LaunchRequest) -> Result<RuntimeHandle, RuntimeError> {
+        if launch.policy != e_runtime::LaunchPolicy::NativeDefault {
+            return Err(RuntimeError::new(
+                RuntimeErrorKind::Unsupported,
+                "Pi cannot enforce a constrained child policy",
+            ));
+        }
         let mut options = PiLaunchOptions::for_cwd(launch.cwd);
         if let Some(executable) = &self.executable {
             options.executable = executable.clone();
         }
         options.session = match launch.continuation {
-            Some(value) if value.backend == self.backend() && !value.token.is_empty() => {
-                Some(value.token)
+            Some(value) if value.backend == self.backend() && !value.resume_ref.is_empty() => {
+                Some(value.resume_ref)
             }
             None => None,
             _ => {

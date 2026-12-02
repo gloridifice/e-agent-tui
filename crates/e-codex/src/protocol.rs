@@ -290,6 +290,10 @@ pub(crate) fn tool_result(
     })
 }
 
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+}
+
 pub(crate) fn text_tail(text: &str, max_bytes: usize) -> (&str, bool) {
     let start = text.len().saturating_sub(max_bytes);
     (&text[text.ceil_char_boundary(start)..], start != 0)

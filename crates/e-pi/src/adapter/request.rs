@@ -231,6 +231,7 @@ fn route_request(
         }
         // The runner services viewport-driven native discovery on a blocking worker.
         AgentRequest::ListSessions => AdapterOutput::default(),
+        AgentRequest::DecideApproval { .. } => adapter.unsupported("Pi does not use binding-owned approvals"),
         AgentRequest::ApprovalAnswer { id, allow } => {
             if adapter.extension_ui.remove(&id) == Some(PendingExtensionUi::Confirm) {
                 AdapterOutput::command(RpcCommand::ExtensionUiResponse {

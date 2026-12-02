@@ -1,8 +1,9 @@
 use e_runtime::{
     agent::{TimelineFact, TimelineRecord},
-    RuntimeError,
+    BackendId, HistoryContent, HistoryExport, HistoryExportRequest, HistoryItem, HistoryOmission,
+    RuntimeError, RuntimeErrorKind,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::{
     protocol::{self, Page, Turn, TurnStatus},
@@ -96,6 +97,127 @@ pub(crate) async fn snapshot(
         facts.into_iter().map(record).collect(),
         incomplete || cursor.is_some(),
     ))
+}
+
+pub(crate) async fn export(
+    wire: &mut Wire,
+    thread: &str,
+    request: HistoryExportRequest,
+) -> Result<HistoryExport, RuntimeError> {
+    let mut turns = request.max_turns.min(MAX_PAGES * PAGE_LIMIT);
+    let item_limit = request.max_items.min(512);
+    let byte_limit = request.max_text_bytes.min(MAX_HISTORY_BYTES);
+    if turns == 0 || item_limit == 0 || byte_limit == 0 {
+        return Err(RuntimeError::new(
+            RuntimeErrorKind::Rejected,
+            "History export limits must be nonzero",
+        ));
+    }
+    let mut export = HistoryExport {
+        backend: BackendId::Codex,
+        source_id: thread.into(),
+        head_turn: None,
+        items: Vec::new(),
+        omissions: Vec::new(),
+    };
+    let mut cursor = None;
+    let mut seen_cursors = std::collections::HashSet::new();
+    let mut seen_turns = std::collections::HashSet::new();
+    let mut bytes = 0;
+    let mut items_seen = 0;
+    'pages: for _ in 0..MAX_PAGES {
+        if turns == 0 {
+            break;
+        }
+        let limit = PAGE_LIMIT.min(turns);
+        let page: Page<Turn> = decode_value(wire.exchange("thread/turns/list", json!({
+            "threadId":thread,"cursor":cursor,"limit":limit,"sortDirection":"desc","itemsView":"full"
+        })).await?)?;
+        if page.data.len() > limit || (page.data.is_empty() && page.next_cursor.is_some()) {
+            return Err(fault("Invalid Codex history page"));
+        }
+        turns -= page.data.len();
+        cursor = page.next_cursor;
+        for turn in page.data {
+            if !protocol::valid_id(&turn.id) || !seen_turns.insert(turn.id.clone()) {
+                return Err(fault("Invalid or repeated Codex history turn ID"));
+            }
+            export.head_turn.get_or_insert_with(|| turn.id.clone());
+            if turn.status == TurnStatus::InProgress
+                || turn
+                    .items_view
+                    .as_deref()
+                    .is_some_and(|view| view != "full")
+            {
+                omit(&mut export, HistoryOmission::UnfinishedOrPartialTurn);
+                continue;
+            }
+            let mut seen_items = std::collections::HashSet::new();
+            for item in turn.items.into_iter().rev() {
+                if items_seen == item_limit {
+                    omit(&mut export, HistoryOmission::Limit);
+                    break 'pages;
+                }
+                items_seen += 1;
+                let Some(content) = history_content(&item) else {
+                    omit(&mut export, HistoryOmission::NonTextOrPrivateItem);
+                    continue;
+                };
+                let item_id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| protocol::valid_id(id) && seen_items.insert((*id).to_owned()))
+                    .ok_or_else(|| fault("Invalid or repeated Codex history item ID"))?;
+                let (assistant, text) = content;
+                if bytes + text.len() > byte_limit {
+                    omit(&mut export, HistoryOmission::Limit);
+                    break 'pages;
+                }
+                bytes += text.len();
+                export.items.push(HistoryItem {
+                    turn_id: turn.id.clone(),
+                    item_id: item_id.into(),
+                    content: if assistant {
+                        HistoryContent::Assistant(text)
+                    } else {
+                        HistoryContent::User(text)
+                    },
+                });
+            }
+        }
+        let Some(next) = &cursor else { break };
+        if !protocol::valid_id(next) || !seen_cursors.insert(next.clone()) {
+            return Err(fault("Invalid or repeated Codex history cursor"));
+        }
+    }
+    if cursor.is_some() {
+        omit(&mut export, HistoryOmission::Limit);
+    }
+    export.items.reverse();
+    Ok(export)
+}
+
+fn omit(export: &mut HistoryExport, omission: HistoryOmission) {
+    if !export.omissions.contains(&omission) {
+        export.omissions.push(omission);
+    }
+}
+
+fn history_content(item: &Value) -> Option<(bool, String)> {
+    match item.get("type")?.as_str()? {
+        "agentMessage" => Some((true, item.get("text")?.as_str()?.into())),
+        "userMessage" => {
+            let blocks = item.get("content")?.as_array()?;
+            let text = blocks
+                .iter()
+                .map(|block| {
+                    (block.get("type")?.as_str()? == "text").then_some(block.get("text")?.as_str()?)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((false, text.join("\n")))
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn record(fact: TimelineFact) -> TimelineRecord {

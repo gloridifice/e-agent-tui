@@ -84,6 +84,7 @@ struct Conversation {
     worker: Option<Worker>,
     frontend: e_tui::FrontendKind,
     startup: Vec<AgentEvent>,
+    continuation: Option<e_runtime::NativeContinuation>,
     local: LocalConversation,
     first_send: Option<PromptInput>,
     first_admission: Option<FirstAdmission>,
@@ -132,6 +133,7 @@ impl Conversation {
             worker: None,
             frontend,
             startup: Vec::new(),
+            continuation: None,
             local,
             first_send: None,
             first_admission: None,
@@ -232,7 +234,7 @@ impl Conversation {
         if self.worker.is_some() {
             return;
         }
-        if let Err(error) = self.local.qualify(backend, &prompt) {
+        if let Err(error) = self.local.qualify(&prompt) {
             self.error(error.to_string());
             return;
         }
@@ -376,6 +378,7 @@ impl Conversation {
                     self.local.lease.clone(),
                     self.frontend,
                     attached,
+                    self.continuation.take(),
                 )
                 .await
                 .map_err(|error| format!("Could not start application transcript: {error}"))?;
@@ -574,17 +577,33 @@ impl Conversation {
     ) -> Result<bool, String> {
         use e_runtime::{RuntimeErrorKind, RuntimeEventKind};
         let event_op = event.operation;
+        let event_binding = event.binding;
         match event.kind {
             RuntimeEventKind::Agent(mut event) => {
-                if self.frontend != e_tui::FrontendKind::Dsh
-                    && matches!(
-                        &event,
-                        e_runtime::AgentEvent::Interaction(
-                            e_runtime::agent::InteractionEvent::Approval { .. }
-                        )
-                    )
-                {
-                    return Err("Native backend requested an approval that this frontend cannot safely display".into());
+                if matches!(
+                    self.frontend,
+                    e_tui::FrontendKind::Codex | e_tui::FrontendKind::Antigravity
+                ) {
+                    if let e_runtime::AgentEvent::Interaction(
+                        e_runtime::agent::InteractionEvent::Approval {
+                            id, label, review, ..
+                        },
+                    ) = &event
+                    {
+                        if !self.ready
+                            || !self.command_port.reviews_approvals()
+                            || !review.as_ref().is_some_and(|review| {
+                                review.key.binding == event_binding
+                                    && review.key.request_id == *id
+                                    && review.is_reviewable(label)
+                            })
+                        {
+                            return Err(
+                                "Native backend sent an unqualified approval; no decision was sent"
+                                    .into(),
+                            );
+                        }
+                    }
                 }
                 if !self.ready {
                     self.buffer_startup(event)?;
@@ -593,6 +612,11 @@ impl Conversation {
                     self.observe(event_op, &event).await?;
                     self.project_dsh_history(&mut event);
                     return Box::pin(self.agent(event.into(), scheduler)).await;
+                }
+            }
+            RuntimeEventKind::Continuation(continuation) if !self.ready => {
+                if self.continuation.replace(continuation).is_some() {
+                    return Err("Ambiguous native continuation metadata".into());
                 }
             }
             RuntimeEventKind::Ready(capabilities) if !self.ready => {
@@ -675,7 +699,12 @@ impl Conversation {
             (
                 TerminalFocus {
                     help_visible: state.interaction.help_visible,
-                    input_page_open: state.interaction.input_page.is_some(),
+                    input_page_open: state.interaction.input_page.is_some()
+                        && !state
+                            .interaction
+                            .approval
+                            .as_ref()
+                            .is_some_and(|card| card.review.is_some()),
                     approval_open: !state.is_new_conversation()
                         && state.interaction.approval.is_some(),
                     reading_view_open: state.reading.is_some(),
@@ -777,10 +806,12 @@ impl Conversation {
         self.command_port = super::super::command_port::CommandPort::detached();
         self.first_send = None;
         self.startup.clear();
+        self.continuation = None;
         let uncertain = self.first_admission.take().is_some();
         let mut state = self.state.lock().unwrap();
         state.starting_backend = false;
         state.awaiting_first_admission = false;
+        state.interaction.approval = None;
         if uncertain {
             state.push_error_message(
                 "First input acceptance was not confirmed. It will not be replayed.",

@@ -61,16 +61,57 @@ pub struct LaunchRequest {
     pub host_tools: Vec<HostTool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NativeContinuation {
     pub backend: BackendId,
-    pub token: String,
+    pub resume_ref: String,
+    pub source_id: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+impl fmt::Debug for NativeContinuation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeContinuation")
+            .field("backend", &self.backend)
+            .field("source_id", &self.source_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum LaunchPolicy {
     #[default]
     NativeDefault,
+    ConstrainedChild {
+        requested: LaunchBoundary,
+        parent: LaunchBoundary,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchBoundary {
+    pub workspace: PathBuf,
+    pub readable_roots: ReadableRoots,
+    pub sandbox: SandboxMode,
+    pub approval_ceiling: ApprovalCeiling,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadableRoots {
+    /// The backend's native sandbox can read outside the workspace.
+    NativeAmbient,
+    Only(Vec<PathBuf>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SandboxMode {
+    ReadOnly,
+    WorkspaceWrite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ApprovalCeiling {
+    Never,
+    AskOnce,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +197,7 @@ impl std::error::Error for RuntimeError {}
 pub enum RuntimeCommand {
     Agent(AgentRequest),
     HostToolResponse(HostToolResponse),
+    ExportHistory(crate::HistoryExportRequest),
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +218,8 @@ pub struct RuntimeEvent {
 pub enum RuntimeEventKind {
     Agent(AgentEvent),
     Ready(Capabilities),
+    Continuation(NativeContinuation),
+    HistoryExport(crate::HistoryExport),
     CapabilitiesChanged(Capabilities),
     HostTool(HostToolRequest),
     Error(RuntimeError),
@@ -257,6 +301,10 @@ pub struct RuntimeEventSender {
 }
 
 impl RuntimeEventSender {
+    pub fn binding(&self) -> Binding {
+        self.binding
+    }
+
     pub async fn send(
         &self,
         operation: Option<OperationId>,

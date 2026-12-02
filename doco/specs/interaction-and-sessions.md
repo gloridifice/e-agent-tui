@@ -58,6 +58,11 @@
 - Pending prompts MUST remain local while an interrupt awaits backend idle. After idle, they follow normal queue dispatch and existing adapter cancellation/state fences, rather than steering into the cancelled run. Cancelling these local candidates MUST NOT replay them; session replacement clears the interruption barrier.
 - Failed admission remains visible without automatic retry. Failed clear preserves the backend snapshot and reports an error.
 
+## Native approval review
+
+- An owned Codex or Antigravity approval opens a blocking review. The Approval scope owns Approve, Deny, and review scrolling; Help remains available. A decision applies once to the displayed request on the current binding. Deny (Esc by default) is not a turn interrupt. After the review closes, the ordinary cancel action can interrupt the active turn.
+- Backend withdrawal, retirement, or failure clears the matching review without submitting a decision. Replacing a session MUST NOT carry approvals to its replacement.
+
 ## Session lifecycle
 
 - Session replacement MUST clear session-scoped questions, approvals, queues, catalogs, and stale async ownership together.
@@ -92,7 +97,7 @@ Pi conversations start with delegation on. <code>/subagent</code> toggles the cu
 
 ## Commands and model selection
 
-- While detached, `/agent` names the pending backend and `/agent <name>` selects a registered backend without activating it. Switching an attached backend is not available. The active Codex `/model` page is a read-only catalog and MUST NOT apply legacy Pi/DSH marks, saved effort preferences or route mutations. When a Codex prompt is refused locally or authoritatively rejected before admission, eagent restores the text to an empty composer or retains it as failed work without overwriting a newer draft. Uncertain native admission does not restore text for automatic submission.
+- While detached, `/agent` names the pending backend and `/agent <name>` selects a registered backend without activating it. Switching an attached backend is not available. The active Codex and Antigravity `/model` pages are read-only catalogs and MUST NOT apply legacy Pi/DSH marks, saved effort preferences or route mutations. When either backend refuses a prompt locally or authoritatively rejects it before admission, eagent restores the text to an empty composer or retains it as failed work without overwriting a newer draft. Uncertain native admission does not restore text for automatic submission.
 - Built-in commands have one metadata registry. Adapter command catalogs MAY extend it, but built-ins win name collisions.
 - Direct commands return typed command results and MUST NOT become model messages.
 - An explicit `/skill:<name> <message>` (also `/skill <name> <message>`) MUST submit the skill and accompanying message together when an agent is attached. Pi MUST use one native prompt, not send the message later as an ASAP candidate. Invocations without a message retain their existing admission behavior.

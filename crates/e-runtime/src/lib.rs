@@ -13,6 +13,11 @@ pub mod tool_data;
 
 pub use action::{AgentRequest, PromptImage, PromptInput, PromptPart, QuestionAnswer};
 pub use agent::AgentEvent;
+mod approval;
+mod history;
+
+pub use approval::*;
+pub use history::*;
 pub use lifecycle::*;
 
 use serde::{Deserialize, Serialize};

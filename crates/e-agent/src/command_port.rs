@@ -49,6 +49,12 @@ impl CommandPort {
         self.native = Some(capabilities);
     }
 
+    pub(crate) fn reviews_approvals(&self) -> bool {
+        self.native
+            .as_ref()
+            .is_some_and(|native| matches!(native.approvals, e_runtime::Support::Available { .. }))
+    }
+
     pub(crate) fn transcript(&mut self) -> &mut Option<crate::transcript::LiveTranscript> {
         &mut self.transcript
     }
@@ -78,24 +84,18 @@ impl CommandPort {
             }
             Some(Codex | Antigravity) => match request {
                 AgentRequest::ModelGet | AgentRequest::Ping => Ok(()),
-                AgentRequest::Input { .. } if self.frontend == Some(Codex) => self
+                AgentRequest::Input { .. } => self
                     .transcript
                     .as_ref()
                     .ok_or("No confirmed application transcript attached")
                     .map(|_| ()),
-                AgentRequest::Interrupt
-                | AgentRequest::AnswerQuestions { .. }
-                | AgentRequest::CancelQuestions { .. }
+                AgentRequest::Interrupt => Ok(()),
+                AgentRequest::AnswerQuestions { .. } | AgentRequest::CancelQuestions { .. }
                     if self.frontend == Some(Codex) =>
                 {
                     Ok(())
                 }
-                AgentRequest::Input { .. } if self.frontend == Some(Antigravity) => Err(
-                    "Antigravity prompt and permission handling are not qualified in this frontend",
-                ),
-                AgentRequest::ApprovalAnswer { .. } => {
-                    Err("This frontend cannot safely review this backend's approvals")
-                }
+                AgentRequest::DecideApproval { .. } if self.reviews_approvals() => Ok(()),
                 _ => Err("This control is not available for the active backend"),
             },
             _ => Ok(()),

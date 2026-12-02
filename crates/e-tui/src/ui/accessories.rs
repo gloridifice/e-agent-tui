@@ -290,7 +290,78 @@ pub(super) fn render_suggest(
     super::input::render_rule(frame, rect, rect.bottom().saturating_sub(1), theme);
 }
 
-/// Pending approval card: fixed above the input bar (design §4.4).
+pub(super) fn render_approval_review(
+    frame: &mut Frame,
+    card: &crate::interaction::ApprovalCard,
+    theme: &Theme,
+    config: &crate::Config,
+) {
+    use crate::key_mapping::{Action, Scope};
+    use ratatui::widgets::{Borders, Clear};
+    let area = frame.area();
+    let (width, height) =
+        crate::interaction::ApprovalCard::review_viewport(area.width, area.height);
+    let rows = card.review_rows(width);
+    let offset = card
+        .review_offset
+        .min(rows.len().saturating_sub(height.max(1)));
+    let title = format!(
+        " {} · {}/{} ",
+        tr(config.language, "accessory.approval.title"),
+        offset + 1,
+        rows.len()
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .style(theme.surface.base.style())
+        .border_style(Style::default().fg(theme.running));
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    let body = Text::from(
+        rows.into_iter()
+            .skip(offset)
+            .take(height)
+            .map(Line::from)
+            .collect::<Vec<_>>(),
+    );
+    frame.render_widget(
+        Paragraph::new(body),
+        ratatui::layout::Rect {
+            height: height as u16,
+            ..inner
+        },
+    );
+    if inner.height > 0 {
+        let label = |a| config.key_mapping.label(Scope::Approval, a);
+        let keys = Line::from(vec![
+            Span::styled(
+                format!("[{}] Approve  ", label(Action::Allow)),
+                Style::default().fg(theme.ok),
+            ),
+            Span::styled(
+                format!("[{}] Deny  ", label(Action::Deny)),
+                Style::default().fg(theme.err),
+            ),
+            Span::raw(format!(
+                "[{}/{}] Scroll",
+                label(Action::MoveUpFast),
+                label(Action::MoveDownFast)
+            )),
+        ]);
+        frame.render_widget(
+            Paragraph::new(keys),
+            ratatui::layout::Rect {
+                y: inner.bottom() - 1,
+                height: 1,
+                ..inner
+            },
+        );
+    }
+}
+
+/// Legacy approval card above the input bar.
 pub(super) fn render_approval(
     frame: &mut Frame,
     area: ratatui::layout::Rect,

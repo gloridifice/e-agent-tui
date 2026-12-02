@@ -87,8 +87,8 @@ impl RuntimeFactory for DshFactory {
 
     fn open(&self, launch: LaunchRequest) -> Result<RuntimeHandle, RuntimeError> {
         let resume = match launch.continuation {
-            Some(native) if native.backend == self.backend() && !native.token.is_empty() => {
-                Some(native.token)
+            Some(native) if native.backend == self.backend() && !native.resume_ref.is_empty() => {
+                Some(native.resume_ref)
             }
             None => None,
             Some(_) => {
@@ -98,6 +98,12 @@ impl RuntimeFactory for DshFactory {
                 ))
             }
         };
+        if launch.policy != e_runtime::LaunchPolicy::NativeDefault {
+            return Err(RuntimeError::new(
+                RuntimeErrorKind::Unsupported,
+                "DSH cannot enforce a constrained child policy",
+            ));
+        }
         if launch.initial_route.is_some() || !launch.host_tools.is_empty() {
             return Err(RuntimeError::new(
                 RuntimeErrorKind::Unsupported,
@@ -182,6 +188,7 @@ async fn run(bridge: &mut BridgeIo, endpoint: &mut RuntimeEndpoint) -> Result<()
                 let result = match request.command {
                     RuntimeCommand::Agent(request) => transport_port.send_request(request).await.map_err(|error| RuntimeError::new(RuntimeErrorKind::Rejected, error)),
                     RuntimeCommand::HostToolResponse(_) => Err(RuntimeError::new(RuntimeErrorKind::Unsupported, "DSH does not expose application host tools")),
+                    RuntimeCommand::ExportHistory(_) => Err(RuntimeError::new(RuntimeErrorKind::Unsupported, "DSH does not expose native history export")),
                 };
                 if let Err(error) = result {
                     endpoint.events.send(Some(request.operation), RuntimeEventKind::Error(error)).await?;

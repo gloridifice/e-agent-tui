@@ -135,6 +135,10 @@ paste = "osmain-v"
 [approval]
 allow = ["y", "shift-y"]
 deny = ["n", "shift-n", "esc"]
+move_up = "up"
+move_down = "down"
+move_up_fast = "pageup"
+move_down_fast = "pagedown"
 
 # Help inherits movement and paging from [full_screen].
 [help]

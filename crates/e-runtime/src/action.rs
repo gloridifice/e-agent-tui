@@ -118,6 +118,10 @@ pub enum AgentRequest {
         id: String,
         allow: bool,
     },
+    DecideApproval {
+        key: crate::ApprovalKey,
+        decision: crate::ApprovalDecision,
+    },
     AnswerQuestions {
         request_id: String,
         answers: Vec<QuestionAnswer>,
@@ -219,6 +223,11 @@ impl std::fmt::Debug for AgentRequest {
                 .field("session_id", session_id)
                 .finish(),
             Self::ListSessions => formatter.write_str("ListSessions"),
+            Self::DecideApproval { key, decision } => formatter
+                .debug_struct("DecideApproval")
+                .field("key", key)
+                .field("decision", decision)
+                .finish(),
             Self::ApprovalAnswer { id, allow } => formatter
                 .debug_struct("ApprovalAnswer")
                 .field("id", id)

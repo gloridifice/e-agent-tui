@@ -40,15 +40,33 @@ impl LiveTranscript {
         conversation: Conversation,
         frontend: FrontendKind,
         attached: &AttachedSession,
+        continuation: Option<e_runtime::NativeContinuation>,
     ) -> anyhow::Result<Self> {
+        let native = if let Some(continuation) = continuation {
+            anyhow::ensure!(
+                continuation.backend.name() == frontend.label()
+                    && continuation.source_id == attached.id,
+                "Native continuation does not match the attached session"
+            );
+            Some(storage::NativeSession {
+                resume_ref: continuation.resume_ref,
+                source_id: continuation.source_id,
+            })
+        } else {
+            None
+        };
         let expected = conversation.info().await?.active_binding;
         let binding = BindingId::random()?;
         conversation
             .add_binding(storage::Binding {
                 id: binding.clone(),
                 agent_instance: frontend.label().into(),
-                compatibility: "application-capture-v1; no native resume".into(),
-                native: None,
+                compatibility: if native.is_some() {
+                    format!("{}-native-v1", frontend.label())
+                } else {
+                    "application-capture-v1; no native resume".into()
+                },
+                native,
             })
             .await?;
         conversation
@@ -94,20 +112,20 @@ impl LiveTranscript {
                 "transcript write failed; recover before submitting more input",
             ));
         }
-        if self.frontend == FrontendKind::Codex {
+        if self.tracks_native_admission() {
             let AgentRequest::Input { prompt } = request else {
                 return Ok(None);
             };
             if self.native_input.is_some() {
                 return Err(storage::Error::Conflict(
-                    "the previous Codex input is not settled; it will not be replayed",
+                    "the previous native input is not settled; it will not be replayed",
                 ));
             }
             let text = prompt
                 .plain_text()
                 .filter(|text| !text.trim().is_empty() && !text.trim_start().starts_with('/'))
                 .ok_or(storage::Error::Invalid(
-                    "Codex requires an ordinary text prompt",
+                    "This backend requires an ordinary text prompt",
                 ))?;
             if text.len() > storage::MAX_TEXT_BYTES {
                 return Err(storage::Error::Limit(
@@ -204,7 +222,7 @@ impl LiveTranscript {
         op: Option<OperationId>,
         event: &AgentEvent,
     ) -> storage::Result<()> {
-        if self.frontend == FrontendKind::Codex && !self.owns(op) {
+        if self.tracks_native_admission() && !self.owns(op) {
             return Ok(());
         }
         match event {
@@ -262,6 +280,13 @@ impl LiveTranscript {
             _ => {}
         }
         Ok(())
+    }
+
+    fn tracks_native_admission(&self) -> bool {
+        matches!(
+            self.frontend,
+            FrontendKind::Codex | FrontendKind::Antigravity
+        )
     }
 
     fn matches(&self, op: Option<OperationId>, request_id: &str, session_id: &str) -> bool {
@@ -336,8 +361,11 @@ impl LiveTranscript {
             } => {
                 self.outcome = match reason.as_deref() {
                     Some("interrupted" | "aborted" | "cancelled") => Some(RunOutcome::Interrupted),
-                    Some("failed" | "error" | "length") => Some(RunOutcome::Failed),
-                    Some("completed" | "stop") => Some(RunOutcome::Completed),
+                    Some(
+                        "failed" | "error" | "length" | "max_tokens" | "max_turn_requests"
+                        | "refusal",
+                    ) => Some(RunOutcome::Failed),
+                    Some("completed" | "stop" | "end_turn") => Some(RunOutcome::Completed),
                     _ if error_message.is_some() => Some(RunOutcome::Failed),
                     _ => None,
                 };

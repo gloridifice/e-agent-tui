@@ -1,6 +1,6 @@
-# Multi-agent sessions
+# Multi-agent sessions: Codex, Antigravity, and runtime switching
 
-> Execution direction supersedes the provisional crate and launcher choices below: the active `e-agent-runtime` change introduces a shared headless `e-runtime`, library-only Pi/DSH/Codex/Antigravity adapters, and the sole `eagent` executable in `crates/e-agent`. Standalone `pie`/`dshe` preservation and the proposed `e-app`/`e-session` split are not selected. See [the active proposal](../changes/active/e-agent-runtime/proposal.md) and its [coordination plan](../changes/active/e-agent-runtime/work/coordination.md). Research observations remain evidence, not implemented contracts.: Codex, Antigravity, and runtime switching
+> Execution direction supersedes the provisional crate and launcher choices below: the active `e-agent-runtime` change introduces a shared headless `e-runtime`, library-only Pi/DSH/Codex/Antigravity adapters, and the sole `eagent` executable in `crates/e-agent`. Standalone `pie`/`dshe` preservation and the proposed `e-app`/`e-session` split are not selected. See [the active proposal](../changes/active/e-agent-runtime/proposal.md) and its [coordination plan](../changes/active/e-agent-runtime/work/coordination.md). Research observations remain evidence, not implemented contracts.
 
 **Status: Research and proposed direction; not an approved or implemented contract.**
 

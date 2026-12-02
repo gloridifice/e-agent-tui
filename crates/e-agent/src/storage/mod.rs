@@ -226,6 +226,25 @@ impl Conversation {
         self.request(move |db, id| db.append(id, record)).await
     }
 
+    pub async fn covered(&self, binding: BindingId) -> Result<Watermark> {
+        self.request(move |db, id| {
+            Ok(Watermark(db.sql.query_row(
+                "SELECT covered_seq FROM bindings WHERE conversation = ? AND id = ?",
+                params![id, binding],
+                |row| row.get(0),
+            )?))
+        })
+        .await
+    }
+
+    pub async fn cover_current(&self, binding: BindingId) -> Result<()> {
+        self.request(move |db, id| {
+            let mark = db.watermark(id)?;
+            db.sql.execute("UPDATE bindings SET covered_seq = max(covered_seq, ?) WHERE conversation = ? AND id = ?", params![mark.0, id, binding])?;
+            Ok(())
+        }).await
+    }
+
     pub async fn watermark(&self) -> Result<Watermark> {
         self.request(|db, id| db.watermark(id)).await
     }

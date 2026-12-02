@@ -304,6 +304,26 @@ pub use e_runtime::CompactionModel;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
+pub struct RuntimeModelPreferences {
+    backend: String,
+    #[serde(default)]
+    model_marks: crate::model_marks::ModelMarks,
+    #[serde(default)]
+    model_default_efforts: crate::model_defaults::ModelDefaultEfforts,
+    #[serde(default)]
+    prompt_macros: crate::prompt_macros::PromptMacros,
+}
+
+impl RuntimeModelPreferences {
+    fn is_empty(&self) -> bool {
+        self.model_marks == Default::default()
+            && self.model_default_efforts == Default::default()
+            && self.prompt_macros.entries().is_empty()
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(skip)]
     pub key_mapping: crate::key_mapping::KeyMapping,
@@ -330,6 +350,9 @@ pub struct Config {
     pub model_marks: crate::model_marks::ModelMarks,
     pub model_default_efforts: crate::model_defaults::ModelDefaultEfforts,
     pub prompt_macros: crate::prompt_macros::PromptMacros,
+    pub runtime_models: Vec<RuntimeModelPreferences>,
+    #[serde(skip)]
+    pub model_scope: Option<RuntimeModelPreferences>,
     /// Agent-preset mode for bare `/new` and the session a fresh TUI process
     /// opens (the bridge falls back to `standard` when this id is stale).
     pub default_mode: String,
@@ -395,6 +418,75 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn for_backend(&self, backend: &str) -> Self {
+        let mut config = self.unscoped();
+        let mut matching = config
+            .runtime_models
+            .iter()
+            .filter(|scope| scope.backend == backend);
+        let preferences = matching
+            .next()
+            .filter(|_| matching.next().is_none())
+            .cloned()
+            .unwrap_or_else(|| RuntimeModelPreferences {
+                backend: backend.into(),
+                model_marks: Default::default(),
+                model_default_efforts: Default::default(),
+                prompt_macros: Default::default(),
+            });
+        config.model_scope = Some(RuntimeModelPreferences {
+            backend: backend.into(),
+            model_marks: std::mem::replace(&mut config.model_marks, preferences.model_marks),
+            model_default_efforts: std::mem::replace(
+                &mut config.model_default_efforts,
+                preferences.model_default_efforts,
+            ),
+            prompt_macros: std::mem::replace(&mut config.prompt_macros, preferences.prompt_macros),
+        });
+        config
+    }
+
+    pub fn unscoped(&self) -> Self {
+        let mut config = self.clone();
+        if let Some(legacy) = config.model_scope.take() {
+            let preferences = RuntimeModelPreferences {
+                backend: legacy.backend,
+                model_marks: std::mem::replace(&mut config.model_marks, legacy.model_marks),
+                model_default_efforts: std::mem::replace(
+                    &mut config.model_default_efforts,
+                    legacy.model_default_efforts,
+                ),
+                prompt_macros: std::mem::replace(&mut config.prompt_macros, legacy.prompt_macros),
+            };
+            let count = config
+                .runtime_models
+                .iter()
+                .filter(|scope| scope.backend == preferences.backend)
+                .count();
+            if !preferences.is_empty() || count < 2 {
+                config
+                    .runtime_models
+                    .retain(|scope| scope.backend != preferences.backend);
+                if !preferences.is_empty() {
+                    config.runtime_models.push(preferences);
+                }
+            }
+        }
+        config
+    }
+
+    pub fn has_unqualified_model_preferences(&self) -> bool {
+        self.model_marks != Default::default()
+            || self.model_default_efforts != Default::default()
+            || !self.prompt_macros.entries().is_empty()
+            || self.runtime_models.iter().enumerate().any(|(i, scope)| {
+                e_runtime::BackendId::from_name(&scope.backend).is_none()
+                    || self.runtime_models[..i]
+                        .iter()
+                        .any(|other| other.backend == scope.backend)
+            })
+    }
+
     fn parse_complete(source: &str) -> Result<Self, String> {
         let mut config: Self = toml::from_str(source).map_err(|error| error.to_string())?;
         config.resolved_theme = Theme::from_name(&config.theme);

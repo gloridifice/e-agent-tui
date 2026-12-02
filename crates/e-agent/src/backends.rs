@@ -15,7 +15,12 @@ impl NativeLaunch {
         Self {
             backend,
             cwd,
-            executable: None,
+            executable: match backend {
+                BackendId::Codex => std::env::var_os("EAGENT_CODEX_EXECUTABLE"),
+                BackendId::Antigravity => std::env::var_os("EAGENT_ANTIGRAVITY_EXECUTABLE"),
+                _ => None,
+            }
+            .map(PathBuf::from),
         }
     }
 
@@ -44,14 +49,43 @@ impl NativeLaunch {
         if executable.as_ref().is_some_and(|path| !path.is_absolute()) {
             bail!("--executable requires an absolute native executable path");
         }
-        Ok(Self {
-            backend,
-            cwd,
-            executable,
-        })
+        let mut launch = Self::defaults(backend, cwd);
+        launch.executable = executable.or(launch.executable);
+        Ok(launch)
     }
 
-    pub fn open(self, binding: Binding) -> anyhow::Result<RuntimeHandle> {
+    pub fn locate_executable(&self) -> Option<PathBuf> {
+        if let Some(path) = &self.executable {
+            return (path.is_absolute()
+                && path.is_file()
+                && (!cfg!(windows)
+                    || path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))))
+            .then(|| path.clone());
+        }
+        match self.backend {
+            BackendId::Codex => e_codex::CodexFactory::locate_executable(),
+            BackendId::Antigravity => e_antigravity::AntigravityFactory::locate_executable(),
+            _ => None,
+        }
+    }
+
+    pub fn open(
+        self,
+        binding: Binding,
+        continuation: Option<e_runtime::NativeContinuation>,
+    ) -> anyhow::Result<RuntimeHandle> {
+        if self
+            .executable
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            bail!(
+                "Configure an absolute executable path for {}",
+                self.backend.name()
+            );
+        }
         let factory: Box<dyn e_runtime::RuntimeFactory> = match (self.backend, self.executable) {
             (BackendId::Codex, Some(path)) => {
                 Box::new(e_codex::CodexFactory::new(path).with_approval_review())
@@ -70,7 +104,7 @@ impl NativeLaunch {
         Ok(factory.open(LaunchRequest {
             binding,
             cwd: self.cwd,
-            continuation: None,
+            continuation,
             initial_route: None,
             policy: Default::default(),
             host_tools: Vec::new(),

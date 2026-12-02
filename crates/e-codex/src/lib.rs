@@ -23,6 +23,10 @@ pub struct CodexFactory {
 }
 
 impl CodexFactory {
+    pub fn locate_executable() -> Option<PathBuf> {
+        process::discover()
+    }
+
     /// Use an explicit absolute path to a native Codex executable (not a shell wrapper on Windows).
     pub fn new(executable: PathBuf) -> Self {
         Self {

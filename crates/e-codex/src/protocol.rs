@@ -233,7 +233,14 @@ pub(crate) fn tool_call(item: &Value, id: String) -> Option<TimelineFact> {
         "fileChange" => (ToolCapability::Edit, "File changes", None),
         "mcpToolCall" => (ToolCapability::Generic, "MCP tool call", None),
         "dynamicToolCall" => (ToolCapability::Generic, "Dynamic tool call", None),
-        "collabAgentToolCall" => (ToolCapability::Generic, "Native collaboration tool", None),
+        "collabAgentToolCall" => (
+            ToolCapability::Custom {
+                namespace: "codex".into(),
+                name: "collaboration".into(),
+            },
+            "Native collaboration tool",
+            None,
+        ),
         "webSearch" => (ToolCapability::Search, "Web search", None),
         _ => return None,
     };

@@ -318,6 +318,10 @@ pub enum InteractionEvent {
         session_id: String,
         expects_run: bool,
     },
+    PromptRejected {
+        request_id: String,
+        session_id: String,
+    },
     PromptSettlement {
         request_id: String,
         session_id: String,

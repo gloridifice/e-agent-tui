@@ -477,6 +477,7 @@ pub(super) fn apply_input_page_key(
                     effects.push(UiAction::Agent(message));
                 }
             }
+            PageEffect::SelectAgent(target) => state.lock().unwrap().agent_selection = Some(target),
             PageEffect::WriteClipboard(value) => effects.push(UiAction::WriteClipboard(value)),
             PageEffect::ConfigChanged => {
                 ui.config.resolved_theme = theme::resolve(&ui.config.theme, ui.themes);

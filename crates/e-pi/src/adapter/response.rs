@@ -241,6 +241,17 @@ pub(super) fn dispatch(adapter: &mut PiAdapter, mut record: RpcRecord) -> Adapte
         .is_some_and(|(_, pending)| pending.counted);
     if let Some((request_id, pending)) = admission {
         adapter.pending_prompt_admissions.remove(&request_id);
+        if pending.session_id == adapter.session_id
+            && failed
+            && response_command.as_deref() == Some("prompt")
+        {
+            output
+                .events
+                .push(AgentEvent::Interaction(InteractionEvent::PromptRejected {
+                    request_id: request_id.clone(),
+                    session_id: super::queue::session_key(adapter),
+                }));
+        }
         if pending.session_id == adapter.session_id && successful {
             if let Some(expects_run) = disposition.as_deref().and_then(|value| match value {
                 "started" | "queued" => Some(true),

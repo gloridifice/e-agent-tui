@@ -9,6 +9,10 @@ use e_tui::runtime::AgentRequestPort;
 use e_tui::viewport::{ConversationSplit, ConversationViewport};
 use ratatui::layout::Rect;
 
+#[path = "switching.rs"]
+mod switching;
+use switching::{Candidate, LaunchPlan};
+
 struct Settings<'a> {
     config: &'a mut Config,
     themes: &'a mut Vec<ThemeFile>,
@@ -82,6 +86,14 @@ struct Conversation {
     id: SessionId,
     state: Arc<std::sync::Mutex<RuntimeState>>,
     worker: Option<Worker>,
+    next_epoch: u64,
+    projection_epoch: u64,
+    projection_run: u32,
+    active_plan: Option<LaunchPlan>,
+    candidate: Option<Candidate>,
+    native_children_unverified: bool,
+    first_files: Option<(e_tui::input::PasteSubmission, PromptInput)>,
+    file_recovery: Option<e_tui::input::InputState>,
     frontend: e_tui::FrontendKind,
     startup: Vec<AgentEvent>,
     continuation: Option<e_runtime::NativeContinuation>,
@@ -111,10 +123,14 @@ impl Conversation {
         detached: bool,
     ) -> anyhow::Result<Self> {
         let mut state = RuntimeState::default();
-        state.tui.config = config.clone();
-        state.tui.interaction = e_tui::InteractionModel::new(config);
+        let scoped = config.for_backend(local.agent.name());
+        state.tui.config = scoped.clone();
+        state.tui.interaction = e_tui::InteractionModel::new(&scoped);
         local.hydrate(&mut state, detached)?;
         let frontend = state.frontend;
+        if config.has_unqualified_model_preferences() {
+            state.push_system_message("Unqualified or ambiguous model marks, efforts and prompt macros are inactive. Recreate them in the intended agent.");
+        }
         if let Some(error) = &config.key_mapping_error {
             state.push_error_message(error.clone());
         }
@@ -131,6 +147,14 @@ impl Conversation {
             state: Arc::new(std::sync::Mutex::new(state)),
             command_port: super::super::command_port::CommandPort::detached(),
             worker: None,
+            next_epoch: 0,
+            projection_epoch: 0,
+            projection_run: 0,
+            active_plan: None,
+            candidate: None,
+            native_children_unverified: false,
+            first_files: None,
+            file_recovery: None,
             frontend,
             startup: Vec::new(),
             continuation: None,
@@ -159,26 +183,53 @@ impl Conversation {
         backend: BackendId,
         seed: Option<SideSessionSeed>,
     ) -> anyhow::Result<()> {
-        use e_runtime::{Binding, LaunchRequest, RuntimeFactory};
-        let binding = Binding {
-            instance: self.id.0,
-            epoch: 1,
+        let plan = LaunchPlan::reserve(self, options, backend, seed.is_some()).await?;
+        self.editor = seed.as_ref().map(|seed| seed.editor_text.clone());
+        let candidate = self.spawn(options, config, plan, seed).await?;
+        self.install(candidate);
+        Ok(())
+    }
+
+    async fn spawn(
+        &self,
+        options: &LaunchOptions,
+        config: &Config,
+        plan: LaunchPlan,
+        seed: Option<SideSessionSeed>,
+    ) -> anyhow::Result<Candidate> {
+        use e_runtime::{LaunchRequest, RuntimeFactory};
+        let backend = plan.backend;
+        let binding = plan.binding;
+        let mut model_aliases = None;
+        let history = if backend == BackendId::Pi {
+            Arc::new(std::sync::Mutex::new(HistoryRecorder::Pi(
+                execution_history_store::HistoryRecorder::new("e-pi"),
+            )))
+        } else {
+            Arc::new(std::sync::Mutex::new(HistoryRecorder::Unavailable))
         };
+        let continuation = plan.reuse.as_ref().map(|(_, native)| native.clone());
         let worker = match backend {
             BackendId::Pi => {
                 let mut launch = options.pi.clone();
                 launch.cwd = self.local.cwd.clone();
-                launch.session = seed.as_ref().and_then(|seed| seed.session_id.clone());
-                launch.session_dir = Some(self.local.lease.pi_session_dir().await?);
-                let aliases = config::ModelAliasSnapshot::new(config)
+                launch.session = seed
+                    .as_ref()
+                    .and_then(|seed| seed.session_id.clone())
+                    .or_else(|| {
+                        continuation
+                            .as_ref()
+                            .map(|native| native.resume_ref.clone())
+                    });
+                launch.session_dir = plan.pi_dir.clone();
+                let aliases = config::ModelAliasSnapshot::new(&config.for_backend(backend.name()))
                     .await
                     .context("prepare subagent model aliases")?;
                 launch.model_aliases_file = Some(aliases.path().to_owned());
-                self.model_aliases = Some(aliases);
-                self.editor = seed.as_ref().map(|seed| seed.editor_text.clone());
-                let history = Arc::clone(&self.ports.history);
+                model_aliases = Some(aliases);
+                let history = Arc::clone(&history);
                 Worker::Pi(SessionWorker::start_seeded(
-                    self.id,
+                    binding,
                     launch,
                     Some(config::config_dir().join("compaction-model.json")),
                     move |event| history.lock().unwrap().project(event),
@@ -203,20 +254,46 @@ impl Conversation {
                     host_tools: Vec::new(),
                 })?)
             }
-            _ => {
-                let mut launch = options
-                    .native
-                    .clone()
-                    .filter(|launch| launch.backend == backend)
-                    .unwrap_or_else(|| {
-                        crate::backends::NativeLaunch::defaults(backend, self.local.cwd.clone())
-                    });
-                launch.cwd = self.local.cwd.clone();
-                Worker::Native(launch.open(binding)?)
-            }
+            _ => Worker::Native(
+                options
+                    .native_launch(backend, &self.local.cwd)
+                    .open(binding, continuation)?,
+            ),
         };
-        self.worker = Some(worker);
-        Ok(())
+        Ok(Candidate {
+            source_epoch: self
+                .active_plan
+                .as_ref()
+                .map_or(0, |active| active.binding.epoch),
+            plan,
+            worker,
+            aliases: model_aliases,
+            history,
+            events: Vec::new(),
+            continuation: None,
+            availability: None,
+            capabilities: None,
+            deadline: Instant::now() + std::time::Duration::from_secs(30),
+        })
+    }
+
+    fn install(&mut self, candidate: Candidate) {
+        self.frontend = candidate.plan.backend.into();
+        self.projection_epoch = candidate.plan.binding.epoch;
+        self.active_plan = Some(candidate.plan);
+        self.projection_run = 0;
+        self.worker = Some(candidate.worker);
+        self.model_aliases = candidate.aliases;
+        if self.frontend == e_tui::FrontendKind::Pi {
+            self.ports.history = candidate.history;
+        }
+        self.startup = candidate.events;
+        self.native_children_unverified = false;
+        self.continuation = candidate.continuation;
+        self.availability = candidate.availability;
+        if let Some(capabilities) = candidate.capabilities {
+            self.command_port.set_native_ready(capabilities);
+        }
     }
 
     async fn activate_if_requested(&mut self, options: &LaunchOptions, config: &Config) {
@@ -224,19 +301,23 @@ impl Conversation {
             let mut state = self.state.lock().unwrap();
             (state.pending_backend, state.first_send.take())
         };
-        let (Some(backend), Some(prompt)) = (backend, prompt) else {
+        let Some(backend) = backend else { return };
+        if self.worker.is_some() {
             return;
-        };
+        }
+        let files = self.first_files.take();
+        if prompt.is_none() && files.is_none() {
+            return;
+        }
         if self.failed {
             self.error("Agent startup failed. Reopen this e conversation to retry; your draft was not sent.");
             return;
         }
-        if self.worker.is_some() {
-            return;
-        }
-        if let Err(error) = self.local.qualify(&prompt) {
-            self.error(error.to_string());
-            return;
+        if let Some(prompt) = &prompt {
+            if let Err(error) = self.local.qualify(prompt) {
+                self.error(error.to_string());
+                return;
+            }
         }
         if let Err(error) = self.local.checkpoint(&self.state).await {
             self.error(format!("Could not save the first draft: {error}"));
@@ -248,8 +329,12 @@ impl Conversation {
             .unwrap()
             .push_system_message(format!("Starting {}…", backend.name()));
         match self.start(options, config, backend, None).await {
-            Ok(()) => self.first_send = Some(prompt),
+            Ok(()) => {
+                self.first_send = prompt;
+                self.first_files = files;
+            }
             Err(error) => {
+                self.first_files = None;
                 self.state.lock().unwrap().starting_backend = false;
                 self.error(format!("Agent not started; draft retained: {error}"));
             }
@@ -277,8 +362,27 @@ impl Conversation {
             });
             self.local.page(&self.state).await;
         }
+        let file = actions.iter().find_map(|action| match action {
+            e_tui::UiAction::PasteFile(e_tui::action::PasteEffect::Check(submission)) => {
+                Some(submission.clone())
+            }
+            _ => None,
+        });
+        if let Some(submission) = file {
+            actions.retain(|action| {
+                !matches!(
+                    action,
+                    e_tui::UiAction::PasteFile(e_tui::action::PasteEffect::Check(_))
+                )
+            });
+            if let Err(error) = self.accept_files(submission).await {
+                self.error(format!("Draft not sent: {error}"));
+            }
+            scheduler.request(DirtyReason::Interactive, Instant::now());
+        }
         for action in &mut actions {
             if let e_tui::UiAction::PersistConfig(config) = action {
+                *config = config.unscoped();
                 self.pending_config = Some(config.clone());
                 if let Some(width) = self.saved_preview_width {
                     config.message_pane_percent = width;
@@ -366,7 +470,8 @@ impl Conversation {
         operation: Option<e_runtime::OperationId>,
         event: &e_runtime::AgentEvent,
     ) -> Result<(), String> {
-        use e_runtime::{agent::SessionEvent, AgentEvent};
+        use e_runtime::agent::{SessionEvent, TimelineEvent, TimelineFact};
+        self.observe_native_children(event);
         if let AgentEvent::Session(SessionEvent::Attached(attached)) = event {
             if self
                 .command_port
@@ -374,20 +479,58 @@ impl Conversation {
                 .as_ref()
                 .is_none_or(|log| log.session() != attached.id)
             {
-                let transcript = crate::transcript::LiveTranscript::attach(
-                    self.local.lease.clone(),
-                    self.frontend,
-                    attached,
-                    self.continuation.take(),
-                )
-                .await
-                .map_err(|error| format!("Could not start application transcript: {error}"))?;
-                *self.command_port.transcript() = Some(transcript);
+                self.reattach_pi_branch(attached)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        if let AgentEvent::Interaction(e_runtime::agent::InteractionEvent::CommandResult {
+            id,
+            ..
+        }) = event
+        {
+            self.command_port.settle_pi_branch(id);
+        }
+        if matches!(event, AgentEvent::Timeline(TimelineEvent::Append(record)) if matches!(record.fact, TimelineFact::RunFinished))
+            && self.frontend == e_tui::FrontendKind::Pi
+        {
+            if let (Some(plan), Some(log)) = (&self.active_plan, self.command_port.transcript()) {
+                if let Some(native) = plan.pi_native(&self.local.cwd, log.session()) {
+                    log.save_native(native)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
             }
         }
         if let Some(log) = self.command_port.transcript() {
+            let rejected = if self.frontend == e_tui::FrontendKind::Pi {
+                log.pi_rejection(event)
+                    .await
+                    .map_err(|error| error.to_string())?
+            } else {
+                None
+            };
+            if let Some(text) = rejected {
+                if let Some(input) = self.file_recovery.take() {
+                    let mut state = self.state.lock().unwrap();
+                    if state.interaction.input.buf.is_empty()
+                        && state.interaction.input_page.is_none()
+                    {
+                        state.interaction.input = input;
+                    } else {
+                        state.push_error_message("File input rejected; the newer draft was kept. Recover the files with `eagent history paste`.");
+                    }
+                } else if self.first_admission.is_some() {
+                    self.complete_first_admission(true);
+                } else {
+                    self.restore_rejected_prompt(PromptInput::text(text));
+                }
+                return Ok(());
+            }
             if let Err(error) = log.observe(operation, event).await {
                 self.error(format!("Application transcript requires recovery: {error}"));
+            } else if log.admitted() {
+                self.file_recovery = None;
             }
         }
         Ok(())
@@ -401,10 +544,14 @@ impl Conversation {
         Ok(())
     }
 
-    async fn finish_startup(&mut self, scheduler: &mut FrameScheduler) -> Result<bool, String> {
+    fn validate_startup<'a>(
+        &self,
+        plan: &LaunchPlan,
+        events: &'a [AgentEvent],
+        continuation: Option<&e_runtime::NativeContinuation>,
+        application: bool,
+    ) -> Result<&'a e_runtime::agent::AttachedSession, String> {
         use e_runtime::agent::{InteractionEvent, SessionEvent, TimelineEvent, TimelineFact};
-        let fresh = self.state.lock().unwrap().pending_backend.is_some();
-        let events = std::mem::take(&mut self.startup);
         let mut attachments = events.iter().filter_map(|event| match event {
             AgentEvent::Session(SessionEvent::Attached(attached)) => Some(attached),
             _ => None,
@@ -415,11 +562,13 @@ impl Conversation {
         if attachments.next().is_some() {
             return Err("Ambiguous startup attachment; nothing was sent".into());
         }
-        if fresh {
+        if application {
             self.local
                 .confirm_attachment(attached)
                 .map_err(|error| error.to_string())?;
-            if self.frontend == e_tui::FrontendKind::Pi
+            plan.confirm(attached, continuation, &self.local.cwd)
+                .map_err(|error| error.to_string())?;
+            if plan.backend == BackendId::Pi
                 && (attached.provider.is_none() || attached.model.is_none())
             {
                 return Err(
@@ -428,16 +577,17 @@ impl Conversation {
             }
             if events.iter().any(|event| match event {
                 AgentEvent::Timeline(TimelineEvent::Snapshot { records, truncated }) => {
-                    *truncated
-                        || records.iter().any(|record| {
-                            matches!(
-                                record.fact,
-                                TimelineFact::UserMessage { .. }
-                                    | TimelineFact::AssistantMessage { .. }
-                                    | TimelineFact::ToolCall(_)
-                                    | TimelineFact::ToolResult { .. }
-                            )
-                        })
+                    plan.reuse.is_none()
+                        && (*truncated
+                            || records.iter().any(|record| {
+                                matches!(
+                                    record.fact,
+                                    TimelineFact::UserMessage { .. }
+                                        | TimelineFact::AssistantMessage { .. }
+                                        | TimelineFact::ToolCall(_)
+                                        | TimelineFact::ToolResult { .. }
+                                )
+                            }))
                 }
                 AgentEvent::Interaction(
                     InteractionEvent::Approval { .. } | InteractionEvent::Question { .. },
@@ -455,8 +605,33 @@ impl Conversation {
                 );
             }
         }
+        Ok(attached)
+    }
+
+    async fn finish_startup(&mut self, scheduler: &mut FrameScheduler) -> Result<bool, String> {
+        use e_runtime::agent::InteractionEvent;
+        let application = self.state.lock().unwrap().pending_backend.is_some();
+        let events = std::mem::take(&mut self.startup);
+        if self.command_port.transcript().is_none() {
+            let plan = self
+                .active_plan
+                .as_ref()
+                .ok_or("Missing launch reservation")?;
+            let attached =
+                self.validate_startup(plan, &events, self.continuation.as_ref(), application)?;
+            let ctx = self
+                .prepare_context(plan)
+                .await
+                .map_err(|error| error.to_string())?;
+            let log = self
+                .commit_binding(plan, attached, self.continuation.clone(), ctx)
+                .await
+                .map_err(|error| error.to_string())?;
+            *self.command_port.transcript() = Some(log);
+        }
         for mut event in events {
-            if fresh
+            self.observe_native_children(&event);
+            if application
                 && matches!(
                     event,
                     AgentEvent::Timeline(_)
@@ -484,6 +659,12 @@ impl Conversation {
             let mut state = self.state.lock().unwrap();
             state.pending_backend = None;
             state.starting_backend = false;
+            state.agent_choices.clear();
+        }
+        if let Some((submission, expected)) = self.first_files.take() {
+            if let Err(error) = self.send_files(&submission, Some(&expected)).await {
+                self.error(format!("Draft not sent: {error}"));
+            }
         }
         if let Some(prompt) = self.first_send.take() {
             let same_draft = {
@@ -513,6 +694,7 @@ impl Conversation {
             }
             let mut state = self.state.lock().unwrap();
             state.interaction.input.clear_after_first_send();
+            state.admit_submission(&prompt, true);
             if matches!(
                 self.frontend,
                 e_tui::FrontendKind::Pi | e_tui::FrontendKind::Dsh
@@ -525,6 +707,86 @@ impl Conversation {
             }
         }
         Ok(false)
+    }
+
+    async fn accept_files(
+        &mut self,
+        submission: e_tui::input::PasteSubmission,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(self.frontend == e_tui::FrontendKind::Pi, "{} does not confirm host read access to paste files; switch to local Pi or remove the file chips", self.frontend.label());
+        anyhow::ensure!(
+            self.candidate.is_none() && !self.failed,
+            "Wait for the agent to be ready"
+        );
+        if self.ready {
+            return self.send_files(&submission, None).await;
+        }
+        anyhow::ensure!(
+            self.worker.is_none(),
+            "Wait for the agent to finish starting"
+        );
+        let (_, paths) = crate::composer_artifacts::resolve(&self.local.lease, &submission).await?;
+        let prompt = self.file_prompt(&submission, paths)?;
+        self.local.qualify(&prompt)?;
+        self.first_files = Some((submission, prompt));
+        Ok(())
+    }
+
+    fn file_prompt(
+        &self,
+        submission: &e_tui::input::PasteSubmission,
+        paths: Vec<String>,
+    ) -> anyhow::Result<PromptInput> {
+        let state = self.state.lock().unwrap();
+        anyhow::ensure!(
+            state.interaction.input_page.is_none() && state.interaction.input.search.is_none(),
+            "Composer is no longer active"
+        );
+        state
+            .interaction
+            .input
+            .resolve_paste_submission(submission, paths)
+            .context("File draft changed or uses @ before a file chip; keep chips as plain paths and press Enter again")
+    }
+
+    async fn send_files(
+        &mut self,
+        submission: &e_tui::input::PasteSubmission,
+        expected: Option<&PromptInput>,
+    ) -> anyhow::Result<()> {
+        self.switch_barrier(false)?;
+        let (ids, paths) =
+            crate::composer_artifacts::resolve(&self.local.lease, submission).await?;
+        let prompt = self.file_prompt(submission, paths)?;
+        self.local.qualify(&prompt)?;
+        anyhow::ensure!(
+            expected.is_none_or(|expected| expected == &prompt),
+            "Draft changed while starting; press Enter again"
+        );
+        if let Err(error) = self.command_port.send_input(prompt.clone(), ids).await {
+            self.command_port.take_rejection();
+            anyhow::bail!("{error}");
+        }
+        let mut state = self.state.lock().unwrap();
+        self.file_recovery = Some(state.interaction.input.clone());
+        state.interaction.input.clear_after_first_send();
+        state.admit_submission(&prompt, true);
+        Ok(())
+    }
+
+    fn filter_live_event(&mut self, event: &mut AgentEvent) {
+        if let Some(log) = self.command_port.transcript() {
+            log.original_echo(event);
+        }
+        if let Some(plan) = &self.active_plan {
+            if matches!(plan.backend, BackendId::Pi | BackendId::Codex) {
+                if matches!(&event, AgentEvent::Timeline(e_runtime::agent::TimelineEvent::Append(record)) if matches!(record.fact, e_runtime::agent::TimelineFact::RunStarted))
+                {
+                    self.projection_run = self.projection_run.saturating_add(1);
+                }
+                switching::scope_timeline(self.projection_epoch, self.projection_run, event);
+            }
+        }
     }
 
     fn settle_first_admission(&mut self, event: &AgentEvent) {
@@ -545,7 +807,7 @@ impl Conversation {
                 false
             }
             AgentEvent::Interaction(InteractionEvent::Error { code, .. })
-                if matches!(code.as_str(), "input-failed" | "pi-rpc-prompt") =>
+                if self.frontend == e_tui::FrontendKind::Dsh && code == "input-failed" =>
             {
                 true
             }
@@ -576,6 +838,13 @@ impl Conversation {
         scheduler: &mut FrameScheduler,
     ) -> Result<bool, String> {
         use e_runtime::{RuntimeErrorKind, RuntimeEventKind};
+        if self
+            .active_plan
+            .as_ref()
+            .is_none_or(|plan| plan.binding != event.binding)
+        {
+            return Ok(false);
+        }
         let event_op = event.operation;
         let event_binding = event.binding;
         match event.kind {
@@ -609,7 +878,30 @@ impl Conversation {
                     self.buffer_startup(event)?;
                 } else {
                     self.settle_first_admission(&event);
+                    let settled = matches!(
+                        event,
+                        AgentEvent::Interaction(
+                            e_runtime::agent::InteractionEvent::PromptSettlement {
+                                confirmed: true,
+                                ..
+                            }
+                        )
+                    ) && self
+                        .command_port
+                        .transcript()
+                        .as_ref()
+                        .is_some_and(|log| log.owns(event_op));
                     self.observe(event_op, &event).await?;
+                    if settled {
+                        self.state.lock().unwrap().pending_submissions.clear();
+                    }
+                    self.filter_live_event(&mut event);
+                    if matches!(
+                        event,
+                        AgentEvent::Timeline(e_runtime::agent::TimelineEvent::Snapshot { .. })
+                    ) {
+                        return Ok(false);
+                    }
                     self.project_dsh_history(&mut event);
                     return Box::pin(self.agent(event.into(), scheduler)).await;
                 }
@@ -682,6 +974,18 @@ impl Conversation {
         Ok(false)
     }
 
+    fn cancel_switch(&mut self, cleanup: &mut tokio::task::JoinSet<WorkerCleanup>) -> bool {
+        let Some(candidate) = self.candidate.take() else {
+            return false;
+        };
+        switching::retire(candidate.worker, cleanup);
+        self.state
+            .lock()
+            .unwrap()
+            .push_system_message("Switch cancelled; source and draft retained");
+        true
+    }
+
     async fn terminal(
         &mut self,
         event: Event,
@@ -694,6 +998,8 @@ impl Conversation {
             themes,
             theme,
         } = settings;
+        let mut scoped = config.for_backend(self.frontend.label());
+        let config = &mut scoped;
         let (focus, mcp) = {
             let state = self.state.lock().unwrap();
             (
@@ -754,7 +1060,7 @@ impl Conversation {
                     let mut interaction =
                         std::mem::take(&mut self.state.lock().unwrap().interaction);
                     RuntimeController::apply_reloaded_config(
-                        *loaded,
+                        loaded.for_backend(self.frontend.label()),
                         loaded_themes,
                         &self.state,
                         &mut TerminalUiState {
@@ -775,7 +1081,7 @@ impl Conversation {
                         },
                     );
                     self.state.lock().unwrap().interaction = interaction;
-                    self.pending_config = Some(config.clone());
+                    self.pending_config = Some(config.unscoped());
                 }
                 other => {
                     crate::composer_artifacts::apply_terminal_result(
@@ -797,6 +1103,16 @@ impl Conversation {
     }
 
     fn fail(&mut self, error: String) {
+        if !self.ready
+            && self
+                .active_plan
+                .as_ref()
+                .is_some_and(|plan| plan.reuse.is_some())
+        {
+            self.error(
+                "Saved native continuation could not be verified or reopened; nothing was sent.",
+            );
+        }
         self.error(error.clone());
         self.failure = Some(error);
         self.failed = true;
@@ -805,6 +1121,7 @@ impl Conversation {
         }
         self.command_port = super::super::command_port::CommandPort::detached();
         self.first_send = None;
+        self.first_files = None;
         self.startup.clear();
         self.continuation = None;
         let uncertain = self.first_admission.take().is_some();
@@ -829,6 +1146,9 @@ impl Conversation {
 
     async fn shutdown(mut self) -> WorkerCleanup {
         self.ports.shell.shutdown().await;
+        if let Some(mut candidate) = self.candidate.take() {
+            let _ = candidate.worker.shutdown().await;
+        }
         let result = match &mut self.worker {
             Some(worker) => match worker.shutdown().await {
                 Err(error) if self.failure.as_deref() == Some(error.message.as_str()) => Ok(()),
@@ -859,6 +1179,10 @@ enum Inbound {
     Worker(Option<e_tui::runtime::sessions::SessionEnvelope<SessionWorkerEvent>>),
     Native(Option<e_runtime::RuntimeEvent>),
     Effect(EffectResult),
+    Candidate {
+        epoch: u64,
+        inbound: Option<Box<Inbound>>,
+    },
 }
 
 async fn next_inbound(conversations: &mut [Conversation]) -> (SessionId, Inbound) {
@@ -867,6 +1191,12 @@ async fn next_inbound(conversations: &mut [Conversation]) -> (SessionId, Inbound
     };
     tokio::select! {
         value = async { first.worker.as_mut().expect("guarded worker").recv().await }, if !first.failed && first.worker.is_some() => (first.id, value),
+        value = async {
+            let candidate = first.candidate.as_mut().expect("guarded switch candidate");
+            let epoch = candidate.plan.binding.epoch;
+            let inbound = tokio::time::timeout_at(candidate.deadline.into(), candidate.worker.recv()).await.ok().map(Box::new);
+            Inbound::Candidate { epoch, inbound }
+        }, if first.candidate.is_some() => (first.id, value),
         value = first.ports.shell.next() => (first.id, Inbound::Effect(value)),
         value = first.ports.paste_files.next() => (first.id, Inbound::Effect(value)),
         value = Box::pin(next_inbound(rest)) => value,
@@ -1037,8 +1367,12 @@ pub(super) async fn run_frontend(
             }
             if let Some(availability) = &slot.availability {
                 crate::pi::tips::apply(availability, &mut state);
-                state.side_sessions_available = availability.side_sessions;
             }
+            state.side_sessions_available = workspace.side().is_some()
+                || slot
+                    .availability
+                    .as_ref()
+                    .is_some_and(|available| available.side_sessions);
             if workspace.get(slot.id).is_none() {
                 continue;
             }
@@ -1086,14 +1420,16 @@ pub(super) async fn run_frontend(
                 let slot = conversations.iter_mut().find(|slot| slot.id == id).unwrap();
                 match inbound {
                     Inbound::Worker(Some(envelope)) if envelope.session == id => match envelope.payload {
-                        SessionWorkerEvent::Agent(event) => {
+                        SessionWorkerEvent::Agent(mut event) => {
                             if !slot.ready {
                                 if let Err(error) = slot.buffer_startup(*event) { slot.fail(error); }
                             } else {
-                                slot.settle_first_admission(&event);
                                 if let Err(error) = slot.observe(None, &event).await {
                                     slot.fail(error);
-                                } else { match Box::pin(slot.agent((*event).into(), &mut scheduler)).await {
+                                } else if !matches!(*event, AgentEvent::Timeline(e_runtime::agent::TimelineEvent::Snapshot { .. })) {
+                                    slot.filter_live_event(&mut event);
+                                    slot.settle_first_admission(&event);
+                                    match Box::pin(slot.agent((*event).into(), &mut scheduler)).await {
                                     Ok(true) => close = Some(id),
                                     Err(error) => slot.fail(error),
                                     _ => {}
@@ -1126,6 +1462,14 @@ pub(super) async fn run_frontend(
                         Ok(false) => {},
                         Err(error) => slot.fail(error),
                     },
+                    Inbound::Candidate { epoch, inbound } => {
+                        let side_preparing = workspace.pending().is_some_and(|creation| creation.source() == id);
+                        match Box::pin(slot.candidate_event(epoch, inbound.map(|event| *event), side_preparing, &mut scheduler, &mut cleanup)).await {
+                            Ok(true) => close = Some(id),
+                            Ok(false) => {},
+                            Err(error) => slot.fail(error),
+                        }
+                    }
                     Inbound::Effect(result) => {
                         RuntimeController::apply_effect_result(result, &slot.state, Instant::now());
                     }
@@ -1205,7 +1549,9 @@ pub(super) async fn run_frontend(
                         if let Some(captured) = conversations.iter().find(|slot| { let state = slot.state.lock().unwrap(); state.interaction.mouse_selection.is_dragging() || state.interaction.pane_resize.is_active() }) { target = captured.id; }
                     }
                     let slot = conversations.iter_mut().find(|slot| slot.id == target).unwrap();
-                    if !focus_changed {
+                    let cancelled = matches!(&event, Event::Key(key) if key.code == KeyCode::Esc && key.kind != KeyEventKind::Release)
+                        && slot.cancel_switch(&mut cleanup);
+                    if !focus_changed && !cancelled {
                         match Box::pin(slot.terminal(event, size, Settings { config: &mut config, themes: &mut themes, theme: &mut theme }, &mut scheduler)).await {
                             Ok(true) => close = Some(target),
                             Err(error) => slot.fail(error),
@@ -1274,13 +1620,16 @@ pub(super) async fn run_frontend(
         if config_changed {
             for slot in &mut conversations {
                 if let Some(aliases) = &mut slot.model_aliases {
-                    if let Err(error) = aliases.update(&config).await {
+                    if let Err(error) = aliases
+                        .update(&config.for_backend(slot.frontend.label()))
+                        .await
+                    {
                         slot.error(format!("Could not update subagent model aliases: {error}"));
                     }
                 }
                 let mut interaction = std::mem::take(&mut slot.state.lock().unwrap().interaction);
                 RuntimeController::synchronize_config(
-                    &config,
+                    &config.for_backend(slot.frontend.label()),
                     &slot.state,
                     &mut interaction.input,
                     &mut theme,
@@ -1517,6 +1866,12 @@ pub(super) async fn run_frontend(
                     }
                 }
                 scheduler.request(DirtyReason::Interactive, Instant::now());
+            }
+            let side_preparing = workspace
+                .pending()
+                .is_some_and(|creation| creation.source() == slot.id);
+            if let Err(error) = slot.select_agent(&options, &config, side_preparing).await {
+                slot.error(error.to_string());
             }
             slot.activate_if_requested(&options, &config).await;
             if slot.failed || !slot.ready {

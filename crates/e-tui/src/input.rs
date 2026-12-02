@@ -1654,26 +1654,41 @@ impl InputState {
     }
 
     fn prompt(&self) -> PromptInput {
+        self.prompt_with_parts(std::iter::empty())
+    }
+
+    fn prompt_with_parts(
+        &self,
+        replacements: impl Iterator<Item = (usize, usize, PromptPart)>,
+    ) -> PromptInput {
         let mut parts = Vec::new();
         let mut raw = 0usize;
         let raw_end = self.buf.trim_end_matches('\n').chars().count();
-        let mut images = self.image_blocks.iter().collect::<Vec<_>>();
-        images.sort_by_key(|block| block.start);
-        for block in images {
-            if block.start > raw_end {
+        let mut ordered: Vec<_> = replacements
+            .chain(self.image_blocks.iter().map(|block| {
+                (
+                    block.start,
+                    block.end,
+                    PromptPart::Image(block.image.clone()),
+                )
+            }))
+            .collect();
+        ordered.sort_by_key(|part| part.0);
+        for (start, end, part) in ordered {
+            if start > raw_end {
                 break;
             }
             let text = self
                 .buf
                 .chars()
                 .skip(raw)
-                .take(block.start.saturating_sub(raw))
+                .take(start.saturating_sub(raw))
                 .collect::<String>();
             if !text.is_empty() {
                 parts.push(PromptPart::Text(text));
             }
-            parts.push(PromptPart::Image(block.image.clone()));
-            raw = block.end;
+            parts.push(part);
+            raw = end;
         }
         let text = self
             .buf
@@ -1684,7 +1699,16 @@ impl InputState {
         if !text.is_empty() {
             parts.push(PromptPart::Text(text));
         }
-        PromptInput { parts }
+        let mut merged = Vec::new();
+        for part in parts {
+            match (merged.last_mut(), part) {
+                (Some(PromptPart::Text(previous)), PromptPart::Text(text)) => {
+                    previous.push_str(&text)
+                }
+                (_, part) => merged.push(part),
+            }
+        }
+        PromptInput { parts: merged }
     }
 
     #[cfg(test)]

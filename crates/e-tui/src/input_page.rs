@@ -61,7 +61,18 @@ impl ThemePage {
     }
 }
 
+#[derive(Clone)]
+pub struct AgentChoice {
+    pub backend: e_runtime::BackendId,
+    pub unavailable: Option<String>,
+}
+
 pub enum InputPage {
+    Agent {
+        choices: Vec<AgentChoice>,
+        current: e_runtime::BackendId,
+        pending: bool,
+    },
     Settings(SettingsState),
     Login(LoginState),
     Model(ModelPage),
@@ -95,6 +106,16 @@ impl InputPageSession {
             provider_ref,
             logout,
         )));
+        page.rebuild_focus();
+        page
+    }
+
+    pub fn agent(choices: Vec<AgentChoice>, current: e_runtime::BackendId, pending: bool) -> Self {
+        let mut page = Self::new(InputPage::Agent {
+            choices,
+            current,
+            pending,
+        });
         page.rebuild_focus();
         page
     }
@@ -175,6 +196,20 @@ impl InputPageSession {
         }
 
         let outcome = match &mut self.page {
+            InputPage::Agent { choices, .. } => match key {
+                Command(Action::Back | Action::Close) => PageOutcome::close(),
+                Command(Action::Confirm) => self
+                    .focus
+                    .current
+                    .as_ref()
+                    .and_then(|id| choices.iter().find(|choice| choice.backend.name() == id.0))
+                    .map(|choice| PageOutcome {
+                        close: true,
+                        effects: vec![PageEffect::SelectAgent(choice.backend)],
+                    })
+                    .unwrap_or_default(),
+                _ => PageOutcome::default(),
+            },
             InputPage::Settings(settings) => match settings.handle_input(key, config) {
                 SettingsAction::None => PageOutcome::default(),
                 SettingsAction::Changed => PageOutcome {
@@ -412,6 +447,13 @@ impl InputPageSession {
     pub fn rebuild_focus(&mut self) {
         let desired = self.page_focus_id();
         let nodes = match &self.page {
+            InputPage::Agent { choices, .. } => linear_focus_nodes(
+                &choices
+                    .iter()
+                    .map(|choice| FocusId::new(choice.backend.name()))
+                    .collect::<Vec<_>>(),
+                false,
+            ),
             InputPage::Settings(settings) => settings_focus_nodes(settings),
             InputPage::Login(login) => login_focus_nodes(login),
             InputPage::Model(model) => {
@@ -446,6 +488,11 @@ impl InputPageSession {
             InputPage::Login(login) => login_focus_targets(login)
                 .into_iter()
                 .find_map(|(id, pos)| (pos == login.pos).then_some(id)),
+            InputPage::Agent { current, .. } => self
+                .focus
+                .current
+                .clone()
+                .or_else(|| Some(FocusId::new(current.name()))),
             InputPage::Model(_) | InputPage::Effort(_) => self.focus.current.clone(),
             InputPage::Theme(theme) => self
                 .focus
@@ -493,7 +540,8 @@ impl InputPageSession {
                     question.sel = index;
                 }
             }
-            InputPage::Model(_)
+            InputPage::Agent { .. }
+            | InputPage::Model(_)
             | InputPage::Effort(_)
             | InputPage::Theme(_)
             | InputPage::Resume(_) => {}

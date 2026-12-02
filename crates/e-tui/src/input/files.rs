@@ -413,6 +413,35 @@ impl InputState {
             .any(|span| &span.value.id.preview_key() == key)
     }
 
+    pub fn resolve_paste_submission(
+        &self,
+        submission: &PasteSubmission,
+        paths: Vec<String>,
+    ) -> Option<crate::PromptInput> {
+        if paths.len() != submission.chips.len() || !self.owns_paste_submission(submission) {
+            return None;
+        }
+        let replacements = submission
+            .chips
+            .iter()
+            .zip(paths)
+            .map(|((id, _), path)| {
+                let position = self
+                    .files
+                    .chips
+                    .iter()
+                    .find(|span| span.value.id == *id)
+                    .expect("verified chip")
+                    .start();
+                if self.buf[..char_to_byte(&self.buf, position)].ends_with('@') {
+                    return None;
+                }
+                Some((position, position + 1, e_runtime::PromptPart::Text(path)))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(self.prompt_with_parts(replacements.into_iter()))
+    }
+
     pub(crate) fn owns_paste_submission(&self, submission: &PasteSubmission) -> bool {
         self.ordinary_file_draft() && submission.chips.len() == self.files.chips.len()
             && submission.chips.iter().all(|(id, reference)| self.files.chips.iter().any(|span| {

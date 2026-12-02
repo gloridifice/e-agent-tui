@@ -226,17 +226,17 @@ pub(super) fn apply_session(
                         })
                         .map(|node| node.item.clone())
                         .collect();
-                    let active = if initial {
+                    let replace = app.pending_backend.is_none() && !app.application_conversation;
+                    let active = if initial || !replace {
                         app.shell.active.take()
                     } else {
                         None
                     };
-                    let unfolded = if initial {
+                    let unfolded = if initial || !replace {
                         std::mem::take(&mut app.shell.unfolded)
                     } else {
                         Default::default()
                     };
-                    let replace = app.pending_backend.is_none();
                     if replace {
                         app.reset_transcript();
                     }
@@ -295,7 +295,11 @@ pub(super) fn apply_session(
                 switched
             };
             if switched {
-                if state.lock().unwrap().pending_backend.is_none() {
+                let preserve = {
+                    let app = state.lock().unwrap();
+                    app.application_conversation || app.pending_backend.is_some()
+                };
+                if !preserve {
                     *ui.scroll = ScrollState::default();
                 }
                 if ui
@@ -616,6 +620,7 @@ pub(super) fn apply_interaction(
                 }
             }
         }
+        InteractionEvent::PromptRejected { .. } => {}
         InteractionEvent::PromptSettlement {
             request_id,
             session_id,

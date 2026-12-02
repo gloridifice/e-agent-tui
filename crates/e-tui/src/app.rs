@@ -346,6 +346,8 @@ pub struct TuiApp {
     pub viewport: Option<crate::viewport::ConversationViewport>,
     pub side_session_opening: bool,
     pub frontend: FrontendKind,
+    pub agent_choices: Vec<crate::input_page::AgentChoice>,
+    pub agent_selection: Option<e_runtime::BackendId>,
     pub pending_backend: Option<e_runtime::BackendId>,
     pub starting_backend: bool,
     pub config: Config,

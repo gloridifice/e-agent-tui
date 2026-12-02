@@ -10,7 +10,7 @@ pub struct ModelDefaultEffort {
     pub effort: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Vec<ModelDefaultEffort>", into = "Vec<ModelDefaultEffort>")]
 pub struct ModelDefaultEfforts(Vec<ModelDefaultEffort>);
 

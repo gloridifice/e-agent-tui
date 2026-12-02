@@ -89,15 +89,31 @@ export function createDelegation(pi, publish, root) {
     tasks.delete(entry.id);
   };
   const retire = async () => {
-    const pending = running();
+    const pending = running().flatMap((entry) => entry.child ? [entry.child] : []);
     for (const entry of tasks.values()) remove(entry); // Fence callbacks before signalling processes.
-    for (const t of pending) t.child.stop();
-    await Promise.allSettled(pending.map((t) => t.child.result));
+    for (const child of pending) child.stop();
+    await Promise.allSettled(pending.map((child) => child.result));
   };
   pi.on("message_start", (event, ctx) => {
     if (event.message.role !== "user") return;
     let changed = false;
     for (const t of tasks.values()) if (t.status !== "running") { remove(t); changed = true; }
+    if (changed) publish(ctx);
+  });
+  pi.on("agent_end", (event, ctx) => {
+    let changed = false;
+    for (const message of event.messages ?? []) {
+      if (message.customType !== "pie-subagent-result") continue;
+      const entry = tasks.get(message.details?.id);
+      if (entry?.status !== "running" || !entry.resultStatus) continue;
+      entry.status = entry.resultStatus;
+      entry.expiry = setTimeout(() => {
+        if (tasks.get(entry.id) !== entry) return;
+        remove(entry);
+        publish(ctx);
+      }, SETTLED_DISPLAY_MS).unref();
+      changed = true;
+    }
     if (changed) publish(ctx);
   });
   pi.on("before_agent_start", (event) => {
@@ -147,14 +163,8 @@ export function createDelegation(pi, publish, root) {
       const isCurrent = () => enabled && tasks.get(id) === entry && ctx.sessionManager.getSessionId() === owner;
       void child.result.then(({ status, text }) => {
         if (!isCurrent()) return;
-        entry.status = status;
+        entry.resultStatus = status;
         delete entry.child;
-        entry.expiry = setTimeout(() => {
-          if (!isCurrent()) return;
-          remove(entry);
-          publish(ctx);
-        }, SETTLED_DISPLAY_MS).unref();
-        publish(ctx);
         pi.sendMessage({ customType: "pie-subagent-result", display: false,
           content: `Child ${label} (${id}) ${status}:\n${text}`, details: { id, label, status } },
         { deliverAs: "followUp", triggerTurn: true });

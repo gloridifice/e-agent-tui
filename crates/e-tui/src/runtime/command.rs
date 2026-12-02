@@ -302,25 +302,24 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
             }
             return outcome;
         }
-        if let Some(backend) = app.pending_backend {
-            if name == "agent" {
-                let target = raw_input.trim();
-                if target.is_empty() {
-                    app.push_system_message(format!(
-                        "Pending agent: {}. Select with /agent pi|dsh|codex|antigravity.",
-                        backend.name()
-                    ));
-                } else if app.starting_backend {
-                    app.push_error_message("An agent is already starting");
-                } else if let Some(target) = e_runtime::BackendId::from_name(target) {
-                    app.pending_backend = Some(target);
-                    app.frontend = crate::FrontendKind::from(target);
-                    app.push_system_message(format!("Pending agent: {}", target.name()));
-                } else {
-                    app.push_error_message("Unknown agent. Use pi, dsh, codex or antigravity.");
-                }
-                return outcome;
+        if app.application_conversation && name == "agent" {
+            let target = raw_input.trim();
+            if target.is_empty() {
+                let current = e_runtime::BackendId::from_name(app.frontend.label())
+                    .expect("registered frontend");
+                *context.input_page = Some(InputPageSession::agent(
+                    app.agent_choices.clone(),
+                    current,
+                    app.pending_backend.is_some(),
+                ));
+            } else if let Some(target) = e_runtime::BackendId::from_name(target) {
+                app.agent_selection = Some(target);
+            } else {
+                app.push_error_message("Unknown or ambiguous agent. Use /agent to choose pi, codex, antigravity or dsh.");
             }
+            return outcome;
+        }
+        if app.pending_backend.is_some() {
             if name == "reload" {
                 outcome.reload_config = true;
                 return outcome;

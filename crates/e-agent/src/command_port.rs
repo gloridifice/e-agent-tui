@@ -9,6 +9,7 @@ pub(crate) struct CommandPort {
     native: Option<e_runtime::Capabilities>,
     rejection: Option<Rejection>,
     transcript: Option<crate::transcript::LiveTranscript>,
+    pi_branch: Option<&'static str>,
 }
 
 pub(crate) struct Rejection {
@@ -33,6 +34,7 @@ impl CommandPort {
             native: None,
             rejection: None,
             transcript: None,
+            pi_branch: None,
         }
     }
 
@@ -67,6 +69,30 @@ impl CommandPort {
         self.rejection.take()
     }
 
+    fn pi_branch_request(&self, request: &AgentRequest) -> Option<&'static str> {
+        if self.frontend != Some(e_tui::FrontendKind::Pi) {
+            return None;
+        }
+        let AgentRequest::Command { line, .. } = request.unwrapped() else {
+            return None;
+        };
+        match line.split_whitespace().next() {
+            Some("/fork") => Some("fork"),
+            Some("/clone") => Some("clone"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn pi_branch_pending(&self) -> bool {
+        self.pi_branch.is_some()
+    }
+
+    pub(crate) fn settle_pi_branch(&mut self, id: &str) {
+        if self.pi_branch == Some(id) {
+            self.pi_branch = None;
+        }
+    }
+
     fn validate(&self, request: &AgentRequest) -> Result<(), &'static str> {
         use e_tui::FrontendKind::{Antigravity, Codex};
         if matches!(
@@ -77,6 +103,15 @@ impl CommandPort {
         }
         if self.sender.is_none() {
             return Err("Send an ordinary message before using native controls");
+        }
+        if self.pi_branch_request(request).is_some()
+            && (self.pi_branch.is_some()
+                || self
+                    .transcript
+                    .as_ref()
+                    .is_some_and(|log| !log.switch_ready() || log.has_pending_context()))
+        {
+            return Err("Wait for input and history delivery to settle before changing the native Pi branch");
         }
         match self.frontend {
             Some(Codex | Antigravity) if self.native.is_none() => {
@@ -120,8 +155,21 @@ fn channel_rejection<T>(error: &mpsc::error::TrySendError<T>) -> &'static str {
     }
 }
 
-impl AgentRequestPort for CommandPort {
-    async fn send_agent_request(&mut self, request: AgentRequest) -> Result<(), String> {
+impl CommandPort {
+    pub(crate) async fn send_input(
+        &mut self,
+        prompt: e_runtime::PromptInput,
+        artifacts: Vec<e_agent::storage::ArtifactId>,
+    ) -> Result<(), String> {
+        self.send(AgentRequest::Input { prompt }, artifacts).await
+    }
+
+    async fn send(
+        &mut self,
+        mut request: AgentRequest,
+        artifacts: Vec<e_agent::storage::ArtifactId>,
+    ) -> Result<(), String> {
+        let original = request.clone();
         let reject = |request, message: String| Rejection {
             code: rejection_code(&request),
             message,
@@ -130,6 +178,7 @@ impl AgentRequestPort for CommandPort {
                 _ => None,
             },
         };
+        let pi_branch = self.pi_branch_request(&request);
         if let Err(reason) = self.validate(&request) {
             self.rejection = Some(reject(request, reason.into()));
             return Err(reason.into());
@@ -151,7 +200,7 @@ impl AgentRequestPort for CommandPort {
             }
         }
         let observation = if let Some(log) = &mut self.transcript {
-            match log.before_send(operation, &request).await {
+            match log.before_send(operation, &mut request, artifacts).await {
                 Ok(observation) => observation,
                 Err(error) => {
                     let message = format!("Input not sent: {error}");
@@ -162,14 +211,24 @@ impl AgentRequestPort for CommandPort {
         } else {
             None
         };
+        if let Some(log) = &mut self.transcript {
+            if let Err(error) = log.verify_dispatch_artifacts(operation).await {
+                let mut message = format!("Input not sent: {error}");
+                if let Err(error) = log
+                    .rejection(Some(operation), RuntimeErrorKind::Rejected)
+                    .await
+                {
+                    message.push_str(&format!("; could not record delivery rejection: {error}"));
+                }
+                self.rejection = Some(reject(original, message.clone()));
+                return Err(message);
+            }
+        }
         if let Err(error) = sender.try_send(CommandEnvelope {
             operation,
             command: RuntimeCommand::Agent(request),
         }) {
             let mut message = channel_rejection(&error).to_owned();
-            let RuntimeCommand::Agent(request) = error.into_inner().command else {
-                unreachable!("only agent requests are sent here");
-            };
             if let Some(log) = &mut self.transcript {
                 if let Err(error) = log
                     .rejection(Some(operation), RuntimeErrorKind::Rejected)
@@ -178,12 +237,21 @@ impl AgentRequestPort for CommandPort {
                     message.push_str(&format!("; could not record delivery rejection: {error}"));
                 }
             }
-            self.rejection = Some(reject(request, message.clone()));
+            self.rejection = Some(reject(original, message.clone()));
             return Err(message);
+        }
+        if pi_branch.is_some() {
+            self.pi_branch = pi_branch;
         }
         if let (Some(log), Some(text)) = (&mut self.transcript, observation) {
             log.observe_enqueued_input(text);
         }
         Ok(())
+    }
+}
+
+impl AgentRequestPort for CommandPort {
+    async fn send_agent_request(&mut self, request: AgentRequest) -> Result<(), String> {
+        self.send(request, Vec::new()).await
     }
 }

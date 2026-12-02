@@ -21,6 +21,10 @@ pub struct AntigravityFactory {
 }
 
 impl AntigravityFactory {
+    pub fn locate_executable() -> Option<std::path::PathBuf> {
+        transport::discover()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

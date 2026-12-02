@@ -57,6 +57,27 @@ impl PiLaunchOptions {
         }
     }
 
+    pub fn locate_executable(&self) -> Option<PathBuf> {
+        #[cfg(windows)]
+        {
+            resolve_windows_executable(
+                &self.executable,
+                &std::env::var_os("PATH").unwrap_or_default(),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let path = Path::new(&self.executable);
+            if path.components().count() > 1 {
+                path.is_file().then(|| path.to_owned())
+            } else {
+                std::env::split_paths(&std::env::var_os("PATH")?)
+                    .map(|dir| dir.join(path))
+                    .find(|path| path.is_file())
+            }
+        }
+    }
+
     pub fn args(&self) -> Vec<String> {
         let mut args = vec!["--mode".into(), "rpc".into()];
         match self.trust {

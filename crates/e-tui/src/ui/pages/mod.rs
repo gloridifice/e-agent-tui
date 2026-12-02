@@ -49,6 +49,7 @@ fn page_key_hints(config: &crate::Config, scope: KeyScope) -> String {
 
 pub(super) fn preferred_rows(page: &InputPageSession) -> usize {
     let body_rows = match &page.page {
+        InputPage::Agent { choices, .. } => choices.len(),
         InputPage::Model(page) if !page.loading => {
             page.providers.len().max(page.active_models().len()).max(1)
         }
@@ -114,6 +115,59 @@ pub(super) fn render_input_page(
     theme: &Theme,
 ) -> Option<Position> {
     match &mut session.page {
+        InputPage::Agent {
+            choices,
+            current,
+            pending,
+        } => {
+            let regions = input_page_shell(frame, area, theme);
+            let tr = |key| crate::i18n::tr(config.language, key);
+            frame.render_widget(Paragraph::new(tr("agent_picker.title")), regions.header);
+            let selected = choices
+                .iter()
+                .position(|choice| {
+                    session
+                        .focus
+                        .current
+                        .as_ref()
+                        .is_some_and(|id| id.0 == choice.backend.name())
+                })
+                .unwrap_or(0);
+            let visible = usize::from(regions.body.height);
+            let start = selected.saturating_add(1).saturating_sub(visible);
+            let lines = choices
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(visible)
+                .map(|(index, choice)| {
+                    let active = choice.backend == *current;
+                    let badge = if active {
+                        tr(if *pending {
+                            "agent_picker.pending"
+                        } else {
+                            "agent_picker.active"
+                        })
+                    } else {
+                        String::new()
+                    };
+                    let note = choice
+                        .unavailable
+                        .clone()
+                        .unwrap_or_else(|| tr("agent_picker.available"));
+                    Line::styled(
+                        format!("{} {badge} — {note}", choice.backend.name()),
+                        input_page_item_style(theme, index == selected, active),
+                    )
+                })
+                .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(lines), regions.body);
+            frame.render_widget(
+                Paragraph::new(page_key_hints(config, KeyScope::Page)),
+                regions.footer,
+            );
+            None
+        }
         InputPage::Settings(settings) => {
             render_settings(frame, area, settings, config, theme);
             None

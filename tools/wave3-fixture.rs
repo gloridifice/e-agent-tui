@@ -1,0 +1,219 @@
+//! JSONL worker for the Windows ConPTY integration driver. No tools or network.
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{self, BufRead, Write},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+fn emit(value: Value) {
+    println!("{value}");
+    io::stdout().flush().unwrap();
+}
+
+fn input() -> impl Iterator<Item = Value> {
+    io::stdin()
+        .lock()
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+}
+
+fn log(backend: &str, value: Value) {
+    let path = std::env::var_os("WAVE3_WIRE").expect("disposable fixture log");
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    file.write_all(format!("{}\n", json!({"backend":backend,"data":value})).as_bytes())
+        .unwrap();
+}
+
+fn gate(path: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !Path::new(path).exists() {
+        assert!(Instant::now() < deadline, "test did not release {path}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn pi(args: &[String]) {
+    let dir = args
+        .windows(2)
+        .find(|arg| arg[0] == "--session-dir")
+        .unwrap()[1]
+        .clone();
+    let resume = args
+        .windows(2)
+        .find(|arg| arg[0] == "--session")
+        .map(|arg| arg[1].clone());
+    let session = resume
+        .clone()
+        .unwrap_or_else(|| format!("{dir}/pi-fixture.jsonl"));
+    let cwd = std::env::current_dir().unwrap();
+    log("pi", json!({"start":true,"resume":resume}));
+    let model = json!({"id":"pi-model","name":"Pi Fixture Model","provider":"pi-fixture","contextWindow":65536});
+    let mut turn = 0;
+    for msg in input() {
+        log("pi", msg.clone());
+        let cmd = msg["type"].as_str().unwrap();
+        let id = &msg["id"];
+        let reply = |data| {
+            emit(json!({"id":id,"type":"response","command":cmd,"success":true,"data":data}))
+        };
+        match cmd {
+            "get_state" => {
+                if resume.is_some() && Path::new("hold-resume").exists() {
+                    gate("release-resume");
+                }
+                reply(
+                    json!({"sessionId":"pi-fixture-id","sessionFile":session,"isStreaming":false,"model":model,"thinkingLevel":"off"}),
+                );
+            }
+            "get_messages" if resume.is_some() => reply(
+                json!({"messages":[{"role":"assistant","content":[{"type":"text","text":"NATIVE-SNAPSHOT-MUST-NOT-DISPLAY"}]}]}),
+            ),
+            "get_messages" => reply(json!({"messages":[]})),
+            "get_commands" => {
+                reply(json!({"commands":[{"name":"__pie_side_v1","source":"extension"}]}))
+            }
+            "get_available_models" => reply(json!({"models":[model]})),
+            "get_session_stats" => reply(json!({"sessionId":"pi-fixture-id","cost":0})),
+            "prompt" => {
+                let text = msg["message"].as_str().unwrap();
+                if let Some(request) = text.strip_prefix("/__pie_side_v1 ") {
+                    let request: Value = serde_json::from_str(request).unwrap();
+                    assert_eq!(request["kind"], "new");
+                    reply(json!({"disposition":"handled"}));
+                    let status = json!({"id":request["id"],"protocol":1,"outcome":"ready","cwd":cwd,
+                        "persisted":false,"parent":session,"editor":""});
+                    emit(
+                        json!({"type":"extension_ui_request","id":"side-status","method":"setStatus","statusKey":"pie-side-v1","statusText":status.to_string()}),
+                    );
+                    continue;
+                }
+                turn += 1;
+                if text == "uncertain-input" {
+                    return;
+                }
+                if !Path::new(&session).exists() {
+                    fs::write(
+                        &session,
+                        format!(
+                            "{}\n",
+                            json!({"type":"session","version":3,"id":"pi-fixture-id","cwd":cwd})
+                        ),
+                    )
+                    .unwrap();
+                }
+                reply(json!({"disposition":"started"}));
+                emit(json!({"type":"agent_start"}));
+                emit(
+                    json!({"type":"message_end","message":{"role":"user","content":[{"type":"text","text":text}]}}),
+                );
+                emit(json!({"type":"turn_start"}));
+                if text == "pi-first" {
+                    gate("release-pi");
+                }
+                if text == "split-main-progress" {
+                    gate("release-split-main");
+                }
+                let answer = format!("Pi fixture reply {turn}");
+                let message = json!({"role":"assistant","content":[{"type":"text","text":answer}],"stopReason":"stop"});
+                emit(json!({"type":"message_end","message":message}));
+                emit(json!({"type":"turn_end","message":message}));
+                emit(json!({"type":"agent_settled"}));
+            }
+            _ => reply(json!({})),
+        }
+    }
+}
+
+fn codex() {
+    let cwd = std::env::current_dir().unwrap();
+    let thread =
+        json!({"id":"w3-thread","cwd":cwd,"preview":"","createdAt":0,"status":{"type":"idle"}});
+    let finish = |turn: u32| {
+        let turn_id = format!("turn-{turn}");
+        let answer = format!("Codex fixture reply {turn}");
+        emit(
+            json!({"method":"item/completed","params":{"threadId":"w3-thread","turnId":turn_id,"item":{"id":"answer","type":"agentMessage","text":answer}}}),
+        );
+        emit(
+            json!({"method":"turn/completed","params":{"threadId":"w3-thread","turn":{"id":turn_id,"status":"completed","items":[]}}}),
+        );
+    };
+    log("codex", json!({"start":true}));
+    let mut turn = 0;
+    for msg in input() {
+        log("codex", msg.clone());
+        let id = &msg["id"];
+        let method = msg["method"].as_str();
+        let reply = |result| emit(json!({"id":id,"result":result}));
+        match method {
+            Some("initialize") => {
+                if Path::new("candidate-holds").exists() {
+                    gate("release-candidate");
+                }
+                if Path::new("candidate-fails").exists() {
+                    gate("release-failure");
+                    emit(
+                        json!({"id":id,"error":{"code":-32602,"message":"fixture candidate refused"}}),
+                    );
+                    return;
+                }
+                reply(json!({"userAgent":"codex-fixture"}));
+            }
+            Some("initialized") => {}
+            Some("thread/start" | "thread/resume") => reply(
+                json!({"cwd":cwd,"model":"codex-model","modelProvider":"codex-fixture","thread":thread,"sandbox":{"type":"readOnly"}}),
+            ),
+            Some("thread/read") => reply(json!({"thread":thread})),
+            Some("thread/turns/list") => reply(
+                json!({"data":[{"id":"history","status":"completed","items":[{"id":"snapshot-answer","type":"agentMessage","text":"CODEX-SNAPSHOT-MUST-NOT-DISPLAY"}]}]}),
+            ),
+            Some("model/list") => reply(
+                json!({"data":[{"model":"codex-model","displayName":"Codex Fixture Model","description":"fixture","hidden":false,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[]}]}),
+            ),
+            Some("turn/start") => {
+                turn += 1;
+                reply(
+                    json!({"turn":{"id":format!("turn-{turn}"),"status":"inProgress","items":[]}}),
+                );
+                if msg["params"]["input"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("codex-first")
+                {
+                    emit(
+                        json!({"id":101,"method":"item/commandExecution/requestApproval","params":{"threadId":"w3-thread","turnId":"turn-1","itemId":"approval","cwd":cwd,"command":"echo review-only-fixture","reason":"No command will execute"}}),
+                    );
+                } else {
+                    finish(turn);
+                }
+            }
+            None if id == 101 => {
+                assert_eq!(msg["result"]["decision"], "decline");
+                finish(turn);
+                std::thread::spawn(|| {
+                    gate("release-stale");
+                    emit(
+                        json!({"method":"item/completed","params":{"threadId":"w3-thread","turnId":"turn-1","item":{"id":"stale","type":"agentMessage","text":"RETIRED-CODEX-EVENT"}}}),
+                    );
+                    log("codex", json!({"stale":true}));
+                });
+            }
+            _ => panic!("unexpected Codex input: {msg}"),
+        }
+    }
+}
+
+fn main() {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|arg| arg == "app-server") {
+        codex();
+    } else {
+        pi(&args);
+    }
+}

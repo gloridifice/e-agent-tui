@@ -178,6 +178,7 @@ pub(crate) fn markdown(config: &crate::Config) -> String {
         "help.mouse_copy",
         "help.mouse_resize",
         "help.side_sessions",
+        "help.agent",
         "help.e_resume",
         "help.config",
     ] {

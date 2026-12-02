@@ -10,7 +10,7 @@ pub struct ModelMark {
     pub model: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Vec<ModelMark>", into = "Vec<ModelMark>")]
 pub struct ModelMarks(Vec<ModelMark>);
 

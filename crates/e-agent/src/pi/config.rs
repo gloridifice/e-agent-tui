@@ -15,6 +15,12 @@ pub fn config_dir() -> PathBuf {
 }
 
 pub(crate) fn user_config_dir() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("EAGENT_CONFIG_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Some(path);
+    }
     directories::BaseDirs::new().map(|dirs| {
         if cfg!(target_os = "macos") {
             dirs.home_dir().join(".config/e")

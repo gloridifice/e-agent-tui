@@ -19,6 +19,7 @@ pub(crate) struct LiveTranscript {
     session: String,
     frontend: FrontendKind,
     native_input: Option<Input>,
+    context: Option<ContextReference>,
     pi_inputs: VecDeque<String>,
     pi_run: Option<RunId>,
     outcome: Option<RunOutcome>,
@@ -33,6 +34,37 @@ struct Input {
     text: String,
     state: DeliveryState,
     buffered: Vec<RecordContent>,
+    wire_text: String,
+    artifacts: Vec<storage::ArtifactId>,
+    context: Option<storage::OperationId>,
+}
+
+pub(crate) struct ContextReference {
+    pub watermark: storage::Watermark,
+    pub export: e_agent::history::HandoffExport,
+    pub prepared: Option<storage::HandoffId>,
+}
+
+impl ContextReference {
+    async fn prepare(
+        &self,
+        conversation: &Conversation,
+        binding: &BindingId,
+    ) -> storage::Result<storage::HandoffId> {
+        let id = storage::HandoffId::random()?;
+        conversation
+            .prepare_handoff(storage::Handoff {
+                id: id.clone(),
+                target: binding.clone(),
+                watermark: self.watermark,
+                selected: self.export.selected.clone(),
+                omitted: self.export.omitted.clone(),
+                history_index: Some(self.export.revision.clone()),
+                instruction_version: Some(1),
+            })
+            .await?;
+        Ok(id)
+    }
 }
 
 impl LiveTranscript {
@@ -41,6 +73,9 @@ impl LiveTranscript {
         frontend: FrontendKind,
         attached: &AttachedSession,
         continuation: Option<e_runtime::NativeContinuation>,
+        compatibility: String,
+        reuse: Option<BindingId>,
+        mut context: Option<ContextReference>,
     ) -> anyhow::Result<Self> {
         let native = if let Some(continuation) = continuation {
             anyhow::ensure!(
@@ -56,19 +91,23 @@ impl LiveTranscript {
             None
         };
         let expected = conversation.info().await?.active_binding;
-        let binding = BindingId::random()?;
-        conversation
-            .add_binding(storage::Binding {
-                id: binding.clone(),
-                agent_instance: frontend.label().into(),
-                compatibility: if native.is_some() {
-                    format!("{}-native-v1", frontend.label())
-                } else {
-                    "application-capture-v1; no native resume".into()
-                },
-                native,
-            })
-            .await?;
+        let binding = if let Some(binding) = reuse {
+            binding
+        } else {
+            let binding = BindingId::random()?;
+            conversation
+                .add_binding(storage::Binding {
+                    id: binding.clone(),
+                    agent_instance: frontend.label().into(),
+                    compatibility,
+                    native,
+                })
+                .await?;
+            binding
+        };
+        if let Some(context) = &mut context {
+            context.prepared = Some(context.prepare(&conversation, &binding).await?);
+        }
         conversation
             .activate(expected, binding.clone(), RecordId::random()?)
             .await?;
@@ -78,6 +117,7 @@ impl LiveTranscript {
             session: attached.id.clone(),
             frontend,
             native_input: None,
+            context,
             pi_inputs: VecDeque::new(),
             pi_run: None,
             outcome: None,
@@ -85,8 +125,65 @@ impl LiveTranscript {
         })
     }
 
+    pub(crate) async fn save_native(&self, native: storage::NativeSession) -> storage::Result<()> {
+        self.conversation
+            .attach_native(self.binding.clone(), native)
+            .await
+    }
+
     pub(crate) fn session(&self) -> &str {
         &self.session
+    }
+
+    pub(crate) fn has_pending_context(&self) -> bool {
+        self.context.is_some()
+    }
+
+    pub(crate) fn switch_ready(&self) -> bool {
+        !self.failed
+            && self.native_input.is_none()
+            && self.pi_inputs.is_empty()
+            && self.pi_run.is_none()
+    }
+
+    pub(crate) fn admitted(&self) -> bool {
+        self.native_input
+            .as_ref()
+            .is_some_and(|input| input.state == DeliveryState::Accepted)
+    }
+
+    pub(crate) async fn pi_rejection(
+        &mut self,
+        event: &AgentEvent,
+    ) -> storage::Result<Option<String>> {
+        let AgentEvent::Interaction(InteractionEvent::PromptRejected {
+            request_id,
+            session_id,
+        }) = event
+        else {
+            return Ok(None);
+        };
+        let Some(op) = self.native_input.as_ref().map(|input| input.op) else {
+            return Ok(None);
+        };
+        if !self.matches(Some(op), request_id, session_id) {
+            return Ok(None);
+        }
+        self.rejection(Some(op), RuntimeErrorKind::Rejected).await
+    }
+
+    pub(crate) fn original_echo(&self, event: &mut AgentEvent) {
+        let Some(input) = &self.native_input else {
+            return;
+        };
+        if let AgentEvent::Timeline(TimelineEvent::Append(record)) = event {
+            if let TimelineFact::UserMessage { text, content, .. } = &mut record.fact {
+                if *text == input.wire_text && *text != input.text {
+                    text.clone_from(&input.text);
+                    content.clear();
+                }
+            }
+        }
     }
 
     pub(crate) fn owns(&self, operation: Option<OperationId>) -> bool {
@@ -98,7 +195,8 @@ impl LiveTranscript {
     pub(crate) async fn before_send(
         &mut self,
         op: OperationId,
-        request: &AgentRequest,
+        request: &mut AgentRequest,
+        artifacts: Vec<storage::ArtifactId>,
     ) -> storage::Result<Option<String>> {
         if self.failed
             && matches!(
@@ -112,7 +210,20 @@ impl LiveTranscript {
                 "transcript write failed; recover before submitting more input",
             ));
         }
-        if self.tracks_native_admission() {
+        if self.context.is_some()
+            && matches!(
+                request.unwrapped(),
+                AgentRequest::Input { .. }
+                    | AgentRequest::Steer { .. }
+                    | AgentRequest::NewInput { .. }
+            )
+            && !matches!(request, AgentRequest::Input { .. })
+        {
+            return Err(storage::Error::Conflict("Send an ordinary prompt without a temporary model route to deliver the pending history reference"));
+        }
+        let regular_pi = self.frontend == FrontendKind::Pi
+            && matches!(request, AgentRequest::Input { prompt } if prompt.plain_text().is_some_and(|text| !text.trim_start().starts_with('/')));
+        if self.tracks_native_admission() || regular_pi {
             let AgentRequest::Input { prompt } = request else {
                 return Ok(None);
             };
@@ -132,14 +243,44 @@ impl LiveTranscript {
                     "input exceeds the transcript byte limit",
                 ));
             }
+            let text = text.to_owned();
+            let (context, wire_text) = if let Some(context) = &mut self.context {
+                let handoff = match context.prepared.take() {
+                    Some(id) => {
+                        self.conversation
+                            .verify_index(context.export.revision.clone())
+                            .await?;
+                        id
+                    }
+                    None => context.prepare(&self.conversation, &self.binding).await?,
+                };
+                let operation = storage::OperationId::random()?;
+                self.conversation
+                    .prepare_delivery(Delivery {
+                        operation: operation.clone(),
+                        binding: self.binding.clone(),
+                        kind: DeliveryKind::Context { handoff },
+                        state: DeliveryState::Prepared,
+                    })
+                    .await?;
+                (
+                    Some(operation),
+                    format!("{text}\n\n{}", context.export.reference),
+                )
+            } else {
+                (None, text.clone())
+            };
             let input = Input {
                 op,
                 delivery: storage::OperationId::random()?,
                 run: RunId::random()?,
                 request_id: None,
-                text: text.into(),
+                text,
                 state: DeliveryState::Uncertain,
                 buffered: Vec::new(),
+                wire_text: wire_text.clone(),
+                artifacts,
+                context,
             };
             self.conversation
                 .prepare_delivery(Delivery {
@@ -152,10 +293,17 @@ impl LiveTranscript {
                 })
                 .await?;
             let delivery = input.delivery.clone();
+            let context = input.context.clone();
             self.native_input = Some(input);
             self.conversation
                 .transition_delivery(delivery, DeliveryState::Prepared, DeliveryState::Uncertain)
                 .await?;
+            if let Some(context) = context {
+                self.conversation
+                    .transition_delivery(context, DeliveryState::Prepared, DeliveryState::Uncertain)
+                    .await?;
+            }
+            *prompt = e_runtime::PromptInput::text(wire_text);
         } else if matches!(self.frontend, FrontendKind::Pi | FrontendKind::Dsh) {
             // Pi steering/Records can be deferred inside the adapter. This is only
             // attribution for observed finalized messages, not an admission ledger.
@@ -169,6 +317,19 @@ impl LiveTranscript {
                 .map(String::from));
         }
         Ok(None)
+    }
+
+    pub(crate) async fn verify_dispatch_artifacts(&self, op: OperationId) -> storage::Result<()> {
+        if let Some(input) = self
+            .native_input
+            .as_ref()
+            .filter(|input| input.op == op && !input.artifacts.is_empty())
+        {
+            self.conversation
+                .paste_paths(input.artifacts.clone())
+                .await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn observe_enqueued_input(&mut self, text: String) {
@@ -199,6 +360,15 @@ impl LiveTranscript {
                     DeliveryState::Rejected,
                 )
                 .await?;
+            if let Some(context) = &input.context {
+                self.conversation
+                    .transition_delivery(
+                        context.clone(),
+                        DeliveryState::Uncertain,
+                        DeliveryState::Rejected,
+                    )
+                    .await?;
+            }
             return Ok(self.native_input.take().map(|input| input.text));
         }
         Ok(None)
@@ -229,8 +399,17 @@ impl LiveTranscript {
             AgentEvent::Interaction(InteractionEvent::PromptDispatched {
                 request_id,
                 session_id,
-                ..
-            }) if self.owns(op) && *session_id == self.session => {
+                record_id,
+            }) if *session_id == self.session
+                && (self.owns(op)
+                    || (self.frontend == FrontendKind::Pi
+                        && record_id.is_none()
+                        && request_id.starts_with("pie-prompt-")
+                        && self
+                            .native_input
+                            .as_ref()
+                            .is_some_and(|input| input.request_id.is_none()))) =>
+            {
                 self.native_input.as_mut().unwrap().request_id = Some(request_id.clone());
             }
             AgentEvent::Interaction(InteractionEvent::PromptAdmission {
@@ -238,46 +417,104 @@ impl LiveTranscript {
                 session_id,
                 expects_run: true,
             }) if self.matches(op, request_id, session_id) => {
-                let mut input = self.native_input.take().unwrap();
-                let user = self.record(
-                    Some(input.run.clone()),
-                    RecordContent::User {
-                        text: std::mem::take(&mut input.text),
-                    },
-                )?;
-                self.conversation
-                    .accept_input(input.delivery.clone(), user)
-                    .await?;
-                input.state = DeliveryState::Accepted;
-                for record in std::mem::take(&mut input.buffered) {
-                    self.append(Some(input.run.clone()), record).await?;
-                }
-                self.native_input = Some(input);
+                self.accept().await?;
             }
             AgentEvent::Interaction(InteractionEvent::PromptSettlement {
                 request_id,
                 session_id,
                 confirmed: true,
             }) if self.matches(op, request_id, session_id) => {
-                let input = self.native_input.as_ref().unwrap();
-                if input.state == DeliveryState::Accepted {
-                    self.conversation
-                        .transition_delivery(
-                            input.delivery.clone(),
-                            DeliveryState::Accepted,
-                            DeliveryState::Settled,
-                        )
-                        .await?;
-                    self.native_input = None;
+                self.settle().await?;
+            }
+            AgentEvent::Timeline(TimelineEvent::Append(record)) => {
+                if self.frontend == FrontendKind::Pi && self.native_input.is_some() {
+                    if matches!(&record.fact, TimelineFact::UserMessage { text, source_kind, .. } if source_kind.as_deref() == Some("user") && self.native_input.as_ref().is_some_and(|input| *text == input.wire_text))
+                    {
+                        return self.accept().await;
+                    }
+                    self.fact(&record.fact).await?;
+                    if matches!(record.fact, TimelineFact::RunFinished) {
+                        self.settle().await?;
+                    }
+                } else {
+                    self.fact(&record.fact).await?;
+                    if self.frontend == FrontendKind::Pi
+                        && self.context.is_none()
+                        && matches!(record.fact, TimelineFact::RunFinished)
+                    {
+                        self.conversation
+                            .cover_current(self.binding.clone())
+                            .await?;
+                    }
                 }
             }
-            AgentEvent::Timeline(TimelineEvent::Append(record)) => self.fact(&record.fact).await?,
             AgentEvent::Session(SessionEvent::Status(e_runtime::agent::AgentStatus::Idle))
                 if self.frontend == FrontendKind::Pi =>
             {
                 self.pi_inputs.clear()
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    async fn accept(&mut self) -> storage::Result<()> {
+        let mut input = self.native_input.take().expect("matched input");
+        if input.state == DeliveryState::Uncertain {
+            let mut user = self.record(
+                Some(input.run.clone()),
+                RecordContent::User {
+                    text: input.text.clone(),
+                },
+            )?;
+            user.attachments = std::mem::take(&mut input.artifacts);
+            self.conversation
+                .accept_input(input.delivery.clone(), user)
+                .await?;
+            if let Some(context) = &input.context {
+                self.conversation
+                    .transition_delivery(
+                        context.clone(),
+                        DeliveryState::Uncertain,
+                        DeliveryState::Consumed,
+                    )
+                    .await?;
+                self.context = None;
+            }
+            input.state = DeliveryState::Accepted;
+            for record in std::mem::take(&mut input.buffered) {
+                self.append(Some(input.run.clone()), record).await?;
+            }
+        }
+        self.native_input = Some(input);
+        Ok(())
+    }
+
+    async fn settle(&mut self) -> storage::Result<()> {
+        let Some(input) = &self.native_input else {
+            return Ok(());
+        };
+        if input.state == DeliveryState::Accepted {
+            if let Some(context) = &input.context {
+                self.conversation
+                    .transition_delivery(
+                        context.clone(),
+                        DeliveryState::Consumed,
+                        DeliveryState::Settled,
+                    )
+                    .await?;
+            }
+            self.conversation
+                .cover_current(self.binding.clone())
+                .await?;
+            self.conversation
+                .transition_delivery(
+                    input.delivery.clone(),
+                    DeliveryState::Accepted,
+                    DeliveryState::Settled,
+                )
+                .await?;
+            self.native_input = None;
         }
         Ok(())
     }
@@ -303,7 +540,10 @@ impl LiveTranscript {
         let content = match fact {
             TimelineFact::RunStarted => {
                 self.outcome = None;
-                if self.frontend == FrontendKind::Pi && self.pi_run.is_none() {
+                if self.frontend == FrontendKind::Pi
+                    && self.pi_run.is_none()
+                    && self.native_input.is_none()
+                {
                     self.pi_run = Some(RunId::random()?);
                 }
                 return Ok(());

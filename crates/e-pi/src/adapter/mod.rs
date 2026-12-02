@@ -175,6 +175,18 @@ impl PiAdapter {
             && self.configuration_request.is_none()
     }
 
+    pub(crate) fn switch_idle(&self) -> bool {
+        self.can_change_credentials()
+            && self.deferred_requests.is_empty()
+            && self.pending_btw.is_empty()
+            && self.pending_skill_prompt.is_none()
+            && self.pending_command_prompt.is_none()
+            && self.pending_prompt_state.is_none()
+            && self.pending_queue.prompts.is_empty()
+            && self.pending_queue.operation.is_none()
+            && self.extension_ui.is_empty()
+    }
+
     pub fn native_session_id(&self) -> &str {
         &self.session_id
     }

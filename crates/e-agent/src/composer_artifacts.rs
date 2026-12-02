@@ -126,6 +126,13 @@ async fn read(owner: &Conversation, reference: PasteRef) -> Result<String> {
 }
 
 async fn check(owner: &Conversation, submission: &PasteSubmission) -> Result<()> {
+    resolve(owner, submission).await.map(|_| ())
+}
+
+pub(crate) async fn resolve(
+    owner: &Conversation,
+    submission: &PasteSubmission,
+) -> Result<(Vec<ArtifactId>, Vec<String>)> {
     if submission.chips.len() > e_agent::storage::MAX_RECORD_ARTIFACTS {
         return Err(Error::Limit("input has too many paste references"));
     }
@@ -133,7 +140,7 @@ async fn check(owner: &Conversation, submission: &PasteSubmission) -> Result<()>
         .chips
         .iter()
         .map(|(_, reference)| artifact(owner, reference))
-        .collect::<Result<_>>()?;
-    owner.paste_paths(ids).await?;
-    Ok(())
+        .collect::<Result<Vec<_>>>()?;
+    let paths = owner.paste_paths(ids.clone()).await?;
+    Ok((ids, paths))
 }

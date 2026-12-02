@@ -18,7 +18,6 @@ pub(crate) struct LocalConversation {
     pub cwd: PathBuf,
     pub agent: BackendId,
     title: String,
-    can_start: bool,
     before: Option<Watermark>,
     draft: Option<SavedComposer>,
     initial: Vec<TimelineRecord>,
@@ -64,7 +63,6 @@ impl LocalConversation {
             cwd: info.workspace,
             agent,
             title: info.title,
-            can_start: bindings.is_empty() && initial.is_empty(),
             before,
             draft: draft.map(|draft| draft.composer),
             initial,
@@ -89,14 +87,10 @@ impl LocalConversation {
         if !self.cwd.is_dir() {
             state.push_error_message("Saved workspace unavailable. Reading and editing are local; restore the workspace before sending.");
         }
-        if !self.can_start {
-            state.push_system_message("Native continuation is not qualified for this conversation. Use /new to start fresh; nothing will be copied or replayed.");
-        }
         Ok(())
     }
 
     pub fn qualify(&self, prompt: &PromptInput) -> anyhow::Result<()> {
-        anyhow::ensure!(self.can_start, "Cannot verify native continuation. Use /new for a separate conversation; your draft was not sent.");
         anyhow::ensure!(
             self.cwd.is_dir(),
             "Saved workspace unavailable; restore it before sending"

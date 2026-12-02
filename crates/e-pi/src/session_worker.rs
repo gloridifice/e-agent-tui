@@ -45,11 +45,12 @@ pub struct SessionWorker {
     retry_config: watch::Sender<bool>,
     cancellation: watch::Sender<Option<SideCreation>>,
     events: mpsc::Receiver<SessionEnvelope<SessionWorkerEvent>>,
+    switch_idle: watch::Receiver<bool>,
 }
 
 impl SessionWorker {
     pub fn start_seeded(
-        id: SessionId,
+        binding: Binding,
         launch: PiLaunchOptions,
         compaction_path: Option<std::path::PathBuf>,
         observe: impl FnMut(&mut AgentEvent) -> Option<String> + Send + 'static,
@@ -60,10 +61,8 @@ impl SessionWorker {
         let (retry_config, retry_rx) = watch::channel(error_auto_retry);
         let (cancellation, cancel_rx) = watch::channel(None);
         let (event_tx, events) = mpsc::channel(16);
-        let binding = Binding {
-            instance: id.0,
-            epoch: 1,
-        };
+        let (idle_tx, switch_idle) = watch::channel(false);
+        let id = SessionId(binding.instance);
         let runtime = start_runtime(
             binding,
             launch,
@@ -75,6 +74,7 @@ impl SessionWorker {
                 retry_config: retry_rx,
                 cancellation: cancel_rx,
                 events: event_tx,
+                switch_idle: idle_tx,
             },
         );
         Self {
@@ -84,7 +84,12 @@ impl SessionWorker {
             retry_config,
             cancellation,
             events,
+            switch_idle,
         }
+    }
+
+    pub fn switch_idle(&self) -> bool {
+        *self.switch_idle.borrow()
     }
 
     pub fn requests(&self) -> mpsc::Sender<CommandEnvelope> {
@@ -123,6 +128,7 @@ impl SessionWorker {
                 }
                 event = self.runtime.recv() => {
                     let event = event?;
+                    if event.binding != self.runtime.binding() { continue; }
                     let payload = match event.kind {
                         RuntimeEventKind::Agent(value) => SessionWorkerEvent::Agent(Box::new(value)),
                         RuntimeEventKind::Ready(_) => SessionWorkerEvent::Ready,
@@ -150,6 +156,7 @@ struct SidePorts {
     retry_config: watch::Receiver<bool>,
     cancellation: watch::Receiver<Option<SideCreation>>,
     events: mpsc::Sender<SessionEnvelope<SessionWorkerEvent>>,
+    switch_idle: watch::Sender<bool>,
 }
 
 fn start_runtime(
@@ -186,7 +193,7 @@ fn start_runtime(
                                 .map_err(|_| "Side session initialization timed out".to_owned())??;
                         }
                         run(&mut runtime, &mut auth, &mut io, WorkerInbox {
-                            requests: endpoint.commands, preparations: side.preparations, retry_config: side.retry_config, cancellation: side.cancellation,
+                            requests: endpoint.commands, preparations: side.preparations, retry_config: side.retry_config, cancellation: side.cancellation, switch_idle: side.switch_idle,
                         }).await
                     } => result,
                 };
@@ -253,6 +260,7 @@ impl e_runtime::RuntimeFactory for PiFactory {
                 retry_config,
                 cancellation,
                 events,
+                switch_idle: watch::Sender::new(false),
             },
         ))
     }
@@ -429,6 +437,7 @@ pub async fn route_auth_action(
 }
 
 struct WorkerInbox {
+    switch_idle: watch::Sender<bool>,
     requests: mpsc::Receiver<CommandEnvelope>,
     preparations: mpsc::Receiver<SideCreation>,
     retry_config: watch::Receiver<bool>,
@@ -442,6 +451,7 @@ async fn run(
     inbox: WorkerInbox,
 ) -> Result<(), String> {
     let WorkerInbox {
+        switch_idle,
         mut requests,
         mut preparations,
         mut retry_config,
@@ -467,6 +477,16 @@ async fn run(
         let retry = *retry_config.borrow_and_update();
         io.output(runtime.adapter.set_error_auto_retry(retry), &rpc)
             .await?;
+        let idle = attached
+            && runtime.adapter.switch_idle()
+            && requests.is_empty()
+            && creation.is_none()
+            && materializing.is_none();
+        switch_idle.send_if_modified(|previous| {
+            let changed = *previous != idle;
+            *previous = idle;
+            changed
+        });
         while let Some(event) = io.pending.pop_front() {
             attached |= matches!(&event, AgentEvent::Session(SessionEvent::Attached(_)));
             history |= matches!(&event, AgentEvent::Timeline(TimelineEvent::Snapshot { .. }));
@@ -489,6 +509,7 @@ async fn run(
         }
         if !initialized && attached && history && commands && models {
             initialized = true;
+            switch_idle.send_replace(runtime.adapter.switch_idle() && requests.is_empty());
             let available = || Support::Available {
                 constraints: Vec::new(),
             };
@@ -525,6 +546,9 @@ async fn run(
                         return Err(if stderr.trim().is_empty() { format!("Pi RPC exited ({status})") } else { format!("Pi RPC exited ({status}): {}", stderr.trim()) });
                     }
                 };
+                if !matches!(record.string("command"), Some("get_session_stats")) {
+                    switch_idle.send_replace(false);
+                }
                 if let Some(result) = runtime.side.record(&record, runtime.adapter.native_session_id(), Instant::now()) {
                     if let Some(creation) = creation.take() {
                         if let SidePreparationResult::Ready(mut seed) = result {
@@ -572,6 +596,7 @@ async fn run(
                 }
             }
             request = requests.recv(), if initialized => {
+                switch_idle.send_replace(false);
                 let Some(request) = request else { return Ok(()); };
                 let RuntimeCommand::Agent(request_body) = request.command else {
                     io.runtime_events.send(Some(request.operation), RuntimeEventKind::Error(RuntimeError::new(RuntimeErrorKind::Unsupported, "Pi does not expose application host tools"))).await.map_err(|error| error.to_string())?;

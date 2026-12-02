@@ -215,6 +215,7 @@ impl ViewportState {
 }
 
 pub enum PageEffect {
+    SelectAgent(e_runtime::BackendId),
     Send(AgentRequest),
     WriteClipboard(String),
     ConfigChanged,

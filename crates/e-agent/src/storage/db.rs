@@ -14,7 +14,7 @@ use crate::artifacts::{self, Artifact, ArtifactId, ArtifactKind};
 use super::{model::*, root, Error, Result};
 
 const APPLICATION_ID: i64 = 0x45414754;
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 pub(super) struct Database {
     pub(super) sql: Connection,
@@ -45,6 +45,11 @@ impl Database {
                     conversation TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
                     body TEXT NOT NULL
                 ) STRICT;",
+                )?;
+            }
+            if version < 4 {
+                tx.execute_batch(
+                    "ALTER TABLE bindings ADD COLUMN covered_seq INTEGER NOT NULL DEFAULT 0;",
                 )?;
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -118,7 +123,7 @@ impl Database {
     pub(super) fn bindings(&self, id: &ConversationId) -> Result<Vec<Binding>> {
         let mut query = self.sql.prepare(
             "SELECT id, agent_instance, compatibility, resume_ref, source_id
-            FROM bindings WHERE conversation = ? ORDER BY id LIMIT ?",
+            FROM bindings WHERE conversation = ? ORDER BY rowid DESC LIMIT ?",
         )?;
         let rows = query.query_map(params![id, MAX_BINDINGS as i64 + 1], |row| {
             Ok(Binding {
@@ -190,12 +195,11 @@ impl Database {
     ) -> Result<Watermark> {
         let dir = self.artifact_dir(id)?;
         let tx = self.sql.transaction_with_behavior(Immediate)?;
-        if expected.as_ref() == Some(&target)
-            || tx.execute(
-                "UPDATE conversations SET active_binding = ?
+        if tx.execute(
+            "UPDATE conversations SET active_binding = ?
             WHERE id = ? AND deleted = 0 AND active_binding IS ?",
-                params![target, id, expected],
-            )? != 1
+            params![target, id, expected],
+        )? != 1
         {
             return Err(Error::Conflict(
                 "active binding changed or already selected",

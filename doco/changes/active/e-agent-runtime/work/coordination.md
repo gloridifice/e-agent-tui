@@ -15,7 +15,7 @@ This file coordinates the six active changes. It does not supersede their accept
 
 No dependency cycle: task coordination does not depend on the switch engine; the switch engine consumes a task-settlement/barrier view. UI/store integration is serialized after private modules are ready.
 
-## Execution settings and file ownership
+## Initial execution settings and file ownership
 
 The user requested Pi subprocesses using provider openai-codex, model gpt-6.2-sol, thinking high. The installed model catalog includes the exact route and native auth readiness reported ready without printing credentials.
 
@@ -26,7 +26,7 @@ Four one-shot JSON-mode children were launched with explicit model/thinking, no 
 - Codex and Antigravity each own only their new crate and change work documents. They consume the foundation API after publication, not by inventing incompatible shared interfaces.
 - No worker edits the original worktree, root README, another worker's scope, or test content. No worker commits, rebases, completes or archives. New tests still require user authorization.
 
-## Integration gates
+## Initial integration gates
 
 1. Foundation publishes its real runtime API for adapter integration; source-preserving migration and Cargo dependency checks must establish that adapters no longer import e-tui.
 2. Private modules compile against that API and workspace manifest registration is serialized by the foundation/integration owner.
@@ -37,4 +37,8 @@ Four one-shot JSON-mode children were launched with explicit model/thinking, no 
 
 ## Current execution state
 
-All five workers exited. The integration child reached its wait deadline before foundation exited and did not execute wave 2. The [acceptance review](acceptance.md) independently confirmed a buildable single executable, the normal dependency graph and the packaged-source builds, but rejected overall delivery: both new backends are unavailable in the executable and application switching, file-backed composer integration and cross-agent delegation are not delivered. All changes remain active.
+The initial workers exited and the integration child timed out before running the original wave 2. The [initial](acceptance.md) and [round 2](acceptance-round-2.md) reviews describe earlier checkouts, not the current feature branch.
+
+Delivery-04 Wave 1 started from `feat/e-agent` at `a972f44`. The current `eagent` opens new or saved e conversations detached. An eligible send can activate Pi, DSH or Codex when its prerequisites are met; Antigravity remains blocked before activation. Local conversation reopen and composer paste-file publication, Preview and recovery are implemented. Native paste-file delivery, attached-backend switching and application-owned cross-agent delegation are not delivered.
+
+Wave 1 restored the existing cycle and leaf gate, fixed local draft rejection on a closed command channel, and removed stale executable references. See [tasks](tasks.md) for verification and open issues. No native qualification was performed in this wave. All six changes remain active.

@@ -85,7 +85,7 @@ fn visible_input_rows(layout: &InputLayout, height: u16) -> std::ops::Range<usiz
 }
 
 pub(super) fn record_selection(
-    selection: &mut super::selection::SelectionLayout,
+    selection: &mut crate::selection_layout::SelectionLayout,
     area: ratatui::layout::Rect,
     input: &InputState,
     padding: u16,

@@ -830,7 +830,7 @@ mod tests {
         let mut settings = InputPageSession::settings(SettingsState::default());
         if let InputPage::Settings(page) = &mut settings.page {
             page.category = 1;
-            page.pos[1] = 1; // language
+            page.pos[1] = 0; // language
             page.editing = Some(crate::settings::Edit::Choice { cursor: 1 });
         }
         settings.rebuild_focus();

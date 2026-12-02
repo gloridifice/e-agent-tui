@@ -44,7 +44,7 @@ cargo build --release
 cargo build --release --features tracy
 ```
 
-`eagent --agent codex` opens the installed Codex app-server with its native authentication and permission settings. Use `--cwd <dir>` and, if discovery fails, `--executable <absolute path>`. The UI supports ordinary text input and a read-only `/model` catalog; command approvals requiring complete review are declined. `eagent --agent antigravity` attempts native `agy acp` startup and exposes only the catalog if initialization succeeds. In-place `/agent` switching and application-ID resume are not provided.
+`eagent --agent codex` selects Codex for the detached conversation. The first eligible send starts the installed Codex app-server with its native authentication and permission settings. Use `--cwd <dir>` and, if discovery fails, `--executable <absolute path>`. Once attached, the UI supports ordinary text input and a read-only `/model` catalog; command approvals requiring complete review are declined. `eagent --agent antigravity` selects Antigravity, but the frontend refuses activation before native startup because prompt and permission handling are not qualified. Switching an attached conversation is not available.
 
 Use `eagent history list` to find application history IDs, `eagent history read <id>` to read captured records, `eagent history index <id>` to publish a bounded local index with readable records, and `eagent history pending <id>` to inspect unresolved delivery metadata. `eagent history guidance <id>` prints optional reference instructions for manual use with an agent that already has access to the index and its parts. Supply the same `--state-dir <absolute path>` prefix used when starting the application, if any. These commands do not read a native session, change permissions, or submit model work.
 
@@ -60,7 +60,7 @@ Provider discovery uses Pi's SDK service catalog, including providers registered
 
 ### Fork, clone, and resume
 
-Use `/fork` to branch before a selected earlier user message and restore its text to the composer, or `/clone` to duplicate the current branch with an empty composer. Both accept an optional message sent only after the replacement session is ready. `/resume` displays derived sessions beneath their parents and retains matching sessions and ancestors during search. These operations affect conversation history, not workspace files or Git branches; see [session lifecycle](../specs/interaction-and-sessions.md#session-lifecycle).
+Use `/fork` to branch before a selected earlier user message and restore its text to the composer, or `/clone` to duplicate the current branch with an empty composer. Both accept an optional message sent only after the replacement session is ready. These operations affect native conversation history, not workspace files or Git branches. `/resume` shows the CLI commands for reopening the local e conversation; see [session lifecycle](../specs/interaction-and-sessions.md#session-lifecycle).
 
 ### Herdr status
 

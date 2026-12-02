@@ -7,8 +7,6 @@ pub mod preview_resolver;
 #[cfg(test)]
 pub mod runtime_ports;
 #[cfg(test)]
-pub mod shell;
-#[cfg(test)]
 pub mod theme;
 pub mod tips;
 use e_agent::dsh_config as config;

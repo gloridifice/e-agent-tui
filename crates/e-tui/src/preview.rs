@@ -338,7 +338,7 @@ pub struct PreviewPaneState {
     pub reveal_intent: PreviewRevealIntent,
     seen_targets: HashSet<String>,
     layout: PreviewLayoutCache,
-    pub(crate) selection_layout: crate::ui::selection::SelectionLayout,
+    pub(crate) selection_layout: crate::selection_layout::SelectionLayout,
     pub(crate) command_script: crate::command_script::ScriptCache,
     next_request_id: u64,
     work: PreviewWorkStats,

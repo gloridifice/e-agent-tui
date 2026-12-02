@@ -1,9 +1,6 @@
 //! Final-buffer adaptation, committed presentation, and selection highlighting.
 
-use std::{
-    hash::{DefaultHasher, Hash, Hasher},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 use ratatui::{
     buffer::{Buffer, CellWidth},
@@ -12,39 +9,10 @@ use ratatui::{
 };
 
 use crate::{
-    app::TuiApp,
-    input_page::InputPageSession,
-    interaction::ApprovalCard,
     link_copy::NON_COPYABLE_MODIFIER,
     mouse_selection::{MouseSelection, SelectionFrame},
+    selection_layout::SelectionLayout,
 };
-
-mod layout;
-pub(crate) use layout::SelectionLayout;
-
-pub fn selection_context(
-    state: &TuiApp,
-    page: Option<&InputPageSession>,
-    approval: Option<&ApprovalCard>,
-    help_visible: bool,
-) -> u64 {
-    let mut hash = DefaultHasher::new();
-    state.session.session_id.hash(&mut hash);
-    state.viewport.hash(&mut hash);
-    state.session.new_conversation.is_some().hash(&mut hash);
-    page.map(|page| std::mem::discriminant(&page.page))
-        .hash(&mut hash);
-    page.and_then(InputPageSession::question_rpc_id)
-        .hash(&mut hash);
-    approval.map(|approval| &approval.id).hash(&mut hash);
-    help_visible.hash(&mut hash);
-    state.reading.is_some().hash(&mut hash);
-    state.history_page.is_some().hash(&mut hash);
-    state.mcp.is_some().hash(&mut hash);
-    state.message_pane_percent().hash(&mut hash);
-    state.preview_fullscreen().hash(&mut hash);
-    hash.finish()
-}
 
 /// Runner-owned presentation. Clones share immutable screen-sized artifacts.
 #[derive(Clone, Default)]

@@ -872,7 +872,7 @@ mod tests {
         s.category = 1; // 行为
         let mut config = Config::default();
         assert_eq!(config.default_mode, "standard");
-        s.pos[1] = 2; // 默认模式 (行为 category, third item after Language)
+        s.pos[1] = 1; // 默认模式 (行为 category, second item after Language)
         s.handle_key(&key(KeyCode::Enter), &mut config);
         assert_eq!(
             s.editing,

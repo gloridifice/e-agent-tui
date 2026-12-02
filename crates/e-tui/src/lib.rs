@@ -53,6 +53,7 @@ pub mod render_state;
 pub mod resume;
 pub mod reveal;
 pub mod runtime;
+mod selection_layout;
 pub mod settings;
 pub mod shell;
 pub mod syntax;

@@ -82,7 +82,7 @@ pub(crate) fn render(
     entries: &[crate::agent::DelegatedTask],
     hint: Option<BottomHint<'_>>,
     focused: bool,
-    selection: &mut super::super::selection::SelectionLayout,
+    selection: &mut crate::selection_layout::SelectionLayout,
 ) -> Option<Position> {
     let cursor = super::super::input::render_focused_input(
         frame,

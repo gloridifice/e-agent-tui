@@ -1,4 +1,5 @@
-use crate::agent::{ModelDescriptor, ModelProvider, ReasoningEffort, Skill};
+use e_runtime::agent::{ModelDescriptor, ModelProvider, ReasoningEffort, Skill};
+
 use crate::command_catalog::{rank_candidates, rank_fields, NewMode};
 
 /// Ranked fuzzy match against the `/new` modes: id-prefix matches first,

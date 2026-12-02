@@ -5,7 +5,7 @@
 
 ## Customize bindings
 
-Both `dshe` and `pie` use the embedded defaults. Create `key_mapping.toml` beside the shared `config.toml` to override either frontend. Use `/econfig` or Settings to find the actual path; platform locations are listed in the [root README](../../README.md#config).
+`eagent` uses the embedded defaults in every backend mode. Create `key_mapping.toml` beside `config.toml` to override them. Use `/econfig` or Settings to find the actual path; platform locations are listed in the [root README](../../README.md#config).
 
 ```toml
 [global]

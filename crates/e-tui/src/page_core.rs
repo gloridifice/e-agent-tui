@@ -15,7 +15,7 @@ use crate::key_mapping::{KeyMapping, Scope};
 #[cfg(test)]
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::action::AgentRequest;
+use e_runtime::AgentRequest;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {

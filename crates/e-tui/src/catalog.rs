@@ -1,12 +1,11 @@
 //! Agent-provided and built-in presentation catalogs.
 
-use crate::{
-    agent::{
-        CommandDescriptor, CredentialProvider, ModelDescriptor, ModelProvider, ModelReasoning,
-        ModelSelection, ProxyRoute, ReasoningEffort, SessionSummary, Skill,
-    },
-    command_catalog::NewMode,
+use e_runtime::agent::{
+    CommandDescriptor, CredentialProvider, ModelDescriptor, ModelProvider, ModelReasoning,
+    ModelSelection, ProxyRoute, ReasoningEffort, SessionSummary, Skill,
 };
+
+use crate::command_catalog::NewMode;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffortStatus {

@@ -52,8 +52,9 @@ pub use crate::interaction::ScrollState;
 /// Guard against pathological transcripts (huge snapshots).
 const MAX_RENDER_LINES_PER_MSG: usize = 800;
 
+pub use crate::app::selection_context;
 pub use screen::RenderOverlays;
-pub use selection::{selection_context, Presentation};
+pub use selection::Presentation;
 
 #[cfg(test)]
 pub(crate) use layout::{bottom_area_rows, input_rows, INPUT_MAX_ROWS};

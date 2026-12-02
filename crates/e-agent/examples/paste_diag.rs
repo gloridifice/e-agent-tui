@@ -3,7 +3,7 @@
 //! appends every returned event to a log file so an external driver can see
 //! whether the synthetic shortcut fires and what the terminal delivers.
 //!
-//! Run: `cargo run -p e-dsh --example paste_diag -- <log-path>`
+//! Run: `cargo run -p e-agent --example paste_diag -- <log-path>`
 //! Press Ctrl+C to quit.
 
 use std::{io::Write, time::SystemTime};

@@ -81,7 +81,7 @@ impl LiveTranscript {
         &mut self,
         op: OperationId,
         request: &AgentRequest,
-    ) -> storage::Result<()> {
+    ) -> storage::Result<Option<String>> {
         if self.failed
             && matches!(
                 request.unwrapped(),
@@ -96,7 +96,7 @@ impl LiveTranscript {
         }
         if self.frontend == FrontendKind::Codex {
             let AgentRequest::Input { prompt } = request else {
-                return Ok(());
+                return Ok(None);
             };
             if self.native_input.is_some() {
                 return Err(storage::Error::Conflict(
@@ -143,19 +143,21 @@ impl LiveTranscript {
             // attribution for observed finalized messages, not an admission ledger.
             let prompt = match request.unwrapped() {
                 AgentRequest::Input { prompt } | AgentRequest::Steer { prompt } => prompt,
-                _ => return Ok(()),
+                _ => return Ok(None),
             };
-            if let Some(text) = prompt
+            return Ok(prompt
                 .plain_text()
                 .filter(|s| !s.trim_start().starts_with('/') && s.len() <= storage::MAX_TEXT_BYTES)
-            {
-                if self.pi_inputs.len() == 64 {
-                    self.pi_inputs.pop_front();
-                }
-                self.pi_inputs.push_back(text.into());
-            }
+                .map(String::from));
         }
-        Ok(())
+        Ok(None)
+    }
+
+    pub(crate) fn observe_enqueued_input(&mut self, text: String) {
+        if self.pi_inputs.len() == 64 {
+            self.pi_inputs.pop_front();
+        }
+        self.pi_inputs.push_back(text);
     }
 
     pub(crate) async fn rejection(

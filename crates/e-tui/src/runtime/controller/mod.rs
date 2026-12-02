@@ -505,7 +505,7 @@ mod tests {
 
         let mut page = Some(InputPageSession::settings(crate::settings::SettingsState {
             category: 1,
-            pos: [0, 1, 0, 0],
+            pos: [0, 0, 0, 0],
             ..Default::default()
         }));
         page.as_mut().unwrap().rebuild_focus();

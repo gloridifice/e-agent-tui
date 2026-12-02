@@ -1,4 +1,4 @@
-//! Filesystem persistence for `pie` frontend-only configuration.
+//! Filesystem persistence for frontend configuration in Pi mode.
 
 use std::{
     io::Write,

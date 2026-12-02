@@ -1,12 +1,9 @@
-# Ultimate E2E: run the real pie (debug build, same code as the installed
-# fixed one) inside a REAL Windows Terminal window, inject a physical Ctrl+V
-# with an image-only clipboard, then check whether pie wrote a temporary
-# pi-clipboard-*.png (proof the whole chain ran: synthetic key -> ReadClipboard
-# -> arboard image -> temp PNG -> paste).
+# Run a debug eagent in Pi mode in Windows Terminal and inject Ctrl+V.
+# Uses a fresh application state directory; run in a disposable Windows profile
+# because this changes the clipboard and frontend configuration is user-scoped.
 param(
-    [string]$Pie = "G:\MyProjects\Rust\e\target\debug\pie.exe",
-    [int]$HoldMs = 300,
-    [string]$Trace = "$env:TEMP\pie_paste_trace.log"
+    [string]$Eagent = (Join-Path $PSScriptRoot '..\target\debug\eagent.exe'),
+    [int]$HoldMs = 300
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,15 +29,16 @@ function Assert-Foreground([IntPtr]$hwnd) {
         [void][NativeKeys4]::SetForegroundWindow($hwnd)
         Start-Sleep -Milliseconds 200
     }
-    throw "could not focus the pie window"
+    throw "could not focus the eagent window"
 }
 
-# clean slate
-Get-ChildItem "$env:TEMP\pi-clipboard-*.png" -ErrorAction SilentlyContinue | Remove-Item -Force
-"temp pi-clipboard files cleaned"
-Remove-Item $Trace -ErrorAction SilentlyContinue
-# inherited by wt.exe -> pie.exe
-$env:E_TUI_PASTE_TRACE = $Trace
+$Eagent = (Resolve-Path -LiteralPath $Eagent).Path
+$stateDir = Join-Path $env:TEMP "eagent-paste-$([guid]::NewGuid())"
+$pngsBefore = @(Get-ChildItem "$env:TEMP\pi-clipboard-*.png" -ErrorAction SilentlyContinue | ForEach-Object FullName)
+function Get-NewClipboardPngs {
+    Get-ChildItem "$env:TEMP\pi-clipboard-*.png" -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notin $pngsBefore }
+}
 
 # image-only clipboard
 $bitmap = New-Object System.Drawing.Bitmap 4,3
@@ -50,10 +48,9 @@ $bitmap.SetPixel(2,2,[System.Drawing.Color]::Blue)
 [System.Windows.Forms.Clipboard]::SetImage($bitmap)
 "clipboard image set"
 
-# WT rewrites the window title from the app's OSC title (pie sets it to
-# "pi"), so find the NEW WindowsTerminal process by comparing PIDs before/after.
-$wtBefore = @(Get-Process WindowsTerminal -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
-Start-Process wt.exe -ArgumentList '-w', '_new', '--title', 'PIETEST', $Pie
+# The app can change the window title, so use a unique title and suppress OSC title changes.
+$title = "EAGENT-PASTE-$([guid]::NewGuid())"
+Start-Process wt.exe -ArgumentList '-w', '_new', '--title', $title, '--suppressApplicationTitle', ('"{0}"' -f $Eagent), '--state-dir', ('"{0}"' -f $stateDir), '--agent', 'pi'
 
 $target = $null
 try {
@@ -61,7 +58,7 @@ try {
     $hwnd = [IntPtr]::Zero
     while ((Get-Date) -lt $deadline) {
         $candidate = Get-Process WindowsTerminal -ErrorAction SilentlyContinue |
-            Where-Object { $wtBefore -notcontains $_.Id } |
+            Where-Object { $_.MainWindowTitle -eq $title } |
             Select-Object -First 1
         if ($candidate -and $candidate.MainWindowHandle -ne 0) {
             $target = $candidate
@@ -70,25 +67,17 @@ try {
         }
         Start-Sleep -Milliseconds 250
     }
-    if ($hwnd -eq [IntPtr]::Zero) { throw "pie window never appeared" }
-    $target.Refresh()
-    "pie window: pid=$($target.Id) title='$($target.MainWindowTitle)'"
-
-    # let pie finish startup (pi RPC child boot)
-    Start-Sleep -Seconds 6
-    $pieProc = Get-Process pie -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Pie }
-    if ($pieProc) { "pie process running: pid=$($pieProc.Id) started=$($pieProc.StartTime.ToString('HH:mm:ss'))" }
-    else { "pie process NOT running" }
-    $target.Refresh()
-    "window title before focus: '$($target.MainWindowTitle)'"
+    if ($hwnd -eq [IntPtr]::Zero) { throw "eagent window never appeared" }
+    "eagent window: pid=$($target.Id) title='$($target.MainWindowTitle)'"
+    # The composer stays detached; this probe never submits a draft.
+    Start-Sleep -Seconds 2
     Assert-Foreground $hwnd
 
     # re-assert the image clipboard immediately before injecting; a human
     # copying text mid-test would otherwise invalidate the result silently
     $check = [System.Windows.Forms.Clipboard]::GetImage()
     if (-not $check) {
-        $clipText = [System.Windows.Forms.Clipboard]::GetText()
-        throw "clipboard is NOT an image anymore (text: '$($clipText.Substring(0, [Math]::Min(40, $clipText.Length)))') - aborting injection"
+        throw "clipboard is no longer an image; aborting injection"
     }
     "clipboard verified image right before injection: $($check.Width)x$($check.Height)"
 
@@ -127,23 +116,18 @@ try {
     "injected physical Ctrl+V with TEXT clipboard"
     Start-Sleep -Milliseconds 1200
 
-    $pastedText = Get-ChildItem "$env:TEMP\pi-clipboard-*.png" -ErrorAction SilentlyContinue
-    "temp pngs after text paste: $($pastedText.Count) (image paste wrote 1; a 2nd would mean a double read)"
+    $pasted = @(Get-NewClipboardPngs)
+    "new clipboard PNGs after both pastes: $($pasted.Count) (expected one)"
 
     "--- screenshot after text paste ---"
     cutty --pid $target.Id -r "min(0.5x, 540s)"
 
-    $pasted = Get-ChildItem "$env:TEMP\pi-clipboard-*.png" -ErrorAction SilentlyContinue
-    if ($pasted) {
-        "RESULT: PASTE CHAIN RAN - temp png written:"
-        $pasted | ForEach-Object { "  $($_.Name) ($($_.Length) bytes)" }
-    } else {
-        "RESULT: NO TEMP PNG - the chain did not run"
-    }
+    if ($pasted.Count -ne 1) { throw "expected one new clipboard PNG" }
+    $pasted | ForEach-Object { "  $($_.Name) ($($_.Length) bytes)" }
 
     $target.Refresh()
     "window title after paste: '$($target.MainWindowTitle)'"
 } finally {
-    if ($target) { Stop-Process -Id $target.Id -Force -ErrorAction SilentlyContinue }
-    Get-Process pie -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Pie } | Stop-Process -Force -ErrorAction SilentlyContinue
+    if ($target -and -not $target.HasExited) { [void]$target.CloseMainWindow() }
+    "Probe state directory: $stateDir"
 }

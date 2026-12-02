@@ -26,14 +26,11 @@ pub use completion::{match_efforts, match_models, match_new_modes, match_skills}
 #[cfg(test)]
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
+use e_runtime::{PromptImage, PromptInput, PromptPart};
 use unicode_script::{Script, UnicodeScript};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-#[cfg(test)]
-use crate::agent::CommandDescriptor;
-#[cfg(test)]
-use crate::agent::{ModelDescriptor, ModelProvider, ReasoningEffort, Skill};
 use crate::catalog::CatalogModel;
 pub use crate::command_catalog::NewMode;
 use crate::command_catalog::{
@@ -41,10 +38,11 @@ use crate::command_catalog::{
     CommandSource, CompletionKind,
 };
 use crate::{
-    action::{PromptImage, PromptInput, PromptPart},
     config::Config,
     i18n::{tr, tr_args, Language},
 };
+#[cfg(test)]
+use e_runtime::agent::{CommandDescriptor, ModelDescriptor, ModelProvider, ReasoningEffort, Skill};
 
 const IMAGE_MARKER: char = '\u{fffc}';
 const IMAGE_NAME_DISPLAY_WIDTH: usize = 28;

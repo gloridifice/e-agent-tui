@@ -2,7 +2,7 @@
 # window, then inject a physical Ctrl+V with an image-only clipboard (the
 # exact user scenario) and dump the probe's event log.
 param(
-    [string]$Probe = "G:\MyProjects\Rust\e\target\debug\examples\paste_diag.exe",
+    [string]$Probe = (Join-Path $PSScriptRoot '..\target\debug\examples\paste_diag.exe'),
     [string]$Log = "$env:TEMP\paste_diag.log",
     [int]$HoldMs = 300
 )
@@ -43,7 +43,7 @@ $bitmap.SetPixel(2,2,[System.Drawing.Color]::Blue)
 [System.Windows.Forms.Clipboard]::SetImage($bitmap)
 "clipboard image set: $([System.Windows.Forms.Clipboard]::GetImage().Width)x$([System.Windows.Forms.Clipboard]::GetImage().Height)"
 
-Start-Process wt.exe -ArgumentList '-w', '_new', '--title', 'DIAGPROBE', $Probe, $Log
+Start-Process wt.exe -ArgumentList '-w', '_new', '--title', 'DIAGPROBE', ('"{0}"' -f $Probe), ('"{0}"' -f $Log)
 
 $target = $null
 try {

@@ -22,7 +22,6 @@ static CLIPBOARD_IMAGE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 pub struct ProductionRuntimePorts {
     history: std::sync::Arc<std::sync::Mutex<crate::dsh::execution_history_store::HistoryRecorder>>,
-    pub shell: crate::dsh::shell::ShellRunner,
     pub(super) paste_files: crate::composer_artifacts::ComposerArtifacts,
 }
 
@@ -34,7 +33,6 @@ impl ProductionRuntimePorts {
     ) -> Self {
         Self {
             history,
-            shell: Default::default(),
             paste_files: Default::default(),
         }
     }
@@ -51,12 +49,6 @@ impl Default for ProductionRuntimePorts {
 impl UiActionPorts for ProductionRuntimePorts {
     fn start_paste(&mut self, effect: e_tui::action::PasteEffect) -> Option<e_tui::EffectResult> {
         self.paste_files.start(effect)
-    }
-    fn start_shell(&mut self, request: e_tui::shell::ShellRequest) -> Result<(), String> {
-        self.shell.start(request)
-    }
-    fn cancel_shell(&mut self, id: &e_tui::display::DisplayId) {
-        self.shell.cancel(id);
     }
     async fn validate_links(
         &mut self,

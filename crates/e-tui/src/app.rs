@@ -5,7 +5,10 @@
 //! the state guard nevertheless contains this single frontend root and every
 //! returned action owns its complete effect payload.
 
-use std::time::Instant;
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    time::Instant,
+};
 
 use ratatui::style::Color;
 
@@ -17,8 +20,8 @@ use crate::{
     display::{CardRole, DisplayItem, TranscriptFormat},
     event::InputEvent,
     input::InputState,
-    input_page::InputPage,
-    interaction::{InteractionModel, ScrollState},
+    input_page::{InputPage, InputPageSession},
+    interaction::{ApprovalCard, InteractionModel, ScrollState},
     preview::{
         PreviewContent, PreviewKey, PreviewPaneState, PreviewPolicy, PreviewRef,
         PreviewRevealIntent, PreviewRevision, PreviewTarget,
@@ -30,6 +33,30 @@ use crate::{
 };
 
 mod shell;
+
+pub fn selection_context(
+    state: &TuiApp,
+    page: Option<&InputPageSession>,
+    approval: Option<&ApprovalCard>,
+    help_visible: bool,
+) -> u64 {
+    let mut hash = DefaultHasher::new();
+    state.session.session_id.hash(&mut hash);
+    state.viewport.hash(&mut hash);
+    state.session.new_conversation.is_some().hash(&mut hash);
+    page.map(|page| std::mem::discriminant(&page.page))
+        .hash(&mut hash);
+    page.and_then(InputPageSession::question_rpc_id)
+        .hash(&mut hash);
+    approval.map(|approval| &approval.id).hash(&mut hash);
+    help_visible.hash(&mut hash);
+    state.reading.is_some().hash(&mut hash);
+    state.history_page.is_some().hash(&mut hash);
+    state.mcp.is_some().hash(&mut hash);
+    state.message_pane_percent().hash(&mut hash);
+    state.preview_fullscreen().hash(&mut hash);
+    hash.finish()
+}
 
 pub const BREATH_CYCLE_MS: u128 = 1600;
 pub const ACTIVITY_SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -1113,7 +1140,7 @@ mod tests {
             document.blocks.as_slice(),
             [ReadingBlock {
                 preview: PreviewRef::Inline {
-                    content: PreviewContent::PlainText(text),
+                    content: PreviewContent::Markdown(text),
                     ..
                 },
                 ..

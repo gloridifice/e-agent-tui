@@ -1,4 +1,4 @@
-use e_runtime::{AgentRequest, CommandEnvelope, OperationId, RuntimeCommand};
+use e_runtime::{AgentRequest, CommandEnvelope, OperationId, RuntimeCommand, RuntimeErrorKind};
 use e_tui::runtime::AgentRequestPort;
 use tokio::sync::mpsc;
 
@@ -113,6 +113,13 @@ fn rejection_code(request: &AgentRequest) -> &'static str {
     }
 }
 
+fn channel_rejection<T>(error: &mpsc::error::TrySendError<T>) -> &'static str {
+    match error {
+        mpsc::error::TrySendError::Full(_) => "Runtime request queue is full",
+        mpsc::error::TrySendError::Closed(_) => "Runtime request channel is closed",
+    }
+}
+
 impl AgentRequestPort for CommandPort {
     async fn send_agent_request(&mut self, request: AgentRequest) -> Result<(), String> {
         let reject = |request, message: String| Rejection {
@@ -132,34 +139,51 @@ impl AgentRequestPort for CommandPort {
             .checked_add(1)
             .ok_or("Runtime operation IDs exhausted")?;
         let operation = OperationId(self.operation);
-        // Reserve local capacity first; no ledger transition on mere enqueue.
-        let permit = match self
-            .sender
-            .as_ref()
-            .expect("validated sender")
-            .try_reserve()
-        {
-            Ok(permit) => permit,
+        let sender = self.sender.as_ref().expect("validated sender");
+        // Preflight before writing the fence, but don't hold a permit across
+        // the write: Permit::send cannot report a receiver that has gone away.
+        match sender.try_reserve() {
+            Ok(permit) => drop(permit),
             Err(error) => {
-                let message = match error {
-                    mpsc::error::TrySendError::Full(_) => "Runtime request queue is full",
-                    mpsc::error::TrySendError::Closed(_) => "Runtime request channel is closed",
-                };
+                let message = channel_rejection(&error);
                 self.rejection = Some(reject(request, message.into()));
                 return Err(message.into());
             }
-        };
-        if let Some(log) = &mut self.transcript {
-            if let Err(error) = log.before_send(operation, &request).await {
-                let message = format!("Input not sent: {error}");
-                self.rejection = Some(reject(request, message.clone()));
-                return Err(message);
-            }
         }
-        permit.send(CommandEnvelope {
+        let observation = if let Some(log) = &mut self.transcript {
+            match log.before_send(operation, &request).await {
+                Ok(observation) => observation,
+                Err(error) => {
+                    let message = format!("Input not sent: {error}");
+                    self.rejection = Some(reject(request, message.clone()));
+                    return Err(message);
+                }
+            }
+        } else {
+            None
+        };
+        if let Err(error) = sender.try_send(CommandEnvelope {
             operation,
             command: RuntimeCommand::Agent(request),
-        });
+        }) {
+            let mut message = channel_rejection(&error).to_owned();
+            let RuntimeCommand::Agent(request) = error.into_inner().command else {
+                unreachable!("only agent requests are sent here");
+            };
+            if let Some(log) = &mut self.transcript {
+                if let Err(error) = log
+                    .rejection(Some(operation), RuntimeErrorKind::Rejected)
+                    .await
+                {
+                    message.push_str(&format!("; could not record delivery rejection: {error}"));
+                }
+            }
+            self.rejection = Some(reject(request, message.clone()));
+            return Err(message);
+        }
+        if let (Some(log), Some(text)) = (&mut self.transcript, observation) {
+            log.observe_enqueued_input(text);
+        }
         Ok(())
     }
 }

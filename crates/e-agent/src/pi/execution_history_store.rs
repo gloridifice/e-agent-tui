@@ -46,10 +46,6 @@ pub struct HistoryStore {
 }
 
 impl HistoryStore {
-    pub fn open(identity: TraceIdentity) -> Result<Self, String> {
-        Self::open_at(identity, &workspace::root()?)
-    }
-
     fn open_at(identity: TraceIdentity, root: &Path) -> Result<Self, String> {
         let path = trace_path(root, &identity)?;
         let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
@@ -104,7 +100,8 @@ impl HistoryStore {
             })
     }
 
-    pub fn snapshot(&self, limit: usize) -> Result<HistorySnapshot, String> {
+    #[cfg(test)]
+    fn snapshot(&self, limit: usize) -> Result<HistorySnapshot, String> {
         self.snapshot_page(0, None, limit)
     }
 
@@ -529,11 +526,13 @@ impl HistoryRecorder {
         e_tui::execution_capture::enrich_historical_tool_metrics(event, &self.resume_metrics);
     }
 
-    pub fn path(&self) -> Option<&Path> {
+    #[cfg(test)]
+    fn path(&self) -> Option<&Path> {
         self.store.as_ref().map(HistoryStore::path)
     }
 
-    pub fn snapshot(&self, limit: usize) -> Result<HistorySnapshot, String> {
+    #[cfg(test)]
+    fn snapshot(&self, limit: usize) -> Result<HistorySnapshot, String> {
         self.store
             .as_ref()
             .ok_or_else(|| "execution history is unavailable for this session".to_owned())?

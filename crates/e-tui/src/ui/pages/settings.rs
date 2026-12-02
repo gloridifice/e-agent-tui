@@ -261,8 +261,8 @@ mod tests {
         config.language = crate::Language::SimplifiedChinese;
         let mut settings = SettingsState::default();
         settings.category = 1;
-        settings.pos[1] = 1;
-        let focus_key = crate::settings::items_in(1)[1].key;
+        settings.pos[1] = 0;
+        let focus_key = crate::settings::items_in(1)[0].key;
         let theme = Theme::ferra();
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
 
@@ -293,6 +293,6 @@ mod tests {
         assert!(compact.contains("语言"));
         assert!(compact.contains("英语"));
         assert_eq!(focus_key, "language");
-        assert_eq!(settings.pos[1], 1);
+        assert_eq!(settings.pos[1], 0);
     }
 }

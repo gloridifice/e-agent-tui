@@ -31,7 +31,7 @@ pub struct RenderState {
     pub activity_frame: usize,
     pub(crate) status_flashes: status_flash::StatusFlashes,
     pub(crate) tips: crate::tips::TipRotation,
-    pub(crate) selection_layout: crate::ui::selection::SelectionLayout,
+    pub(crate) selection_layout: crate::selection_layout::SelectionLayout,
 }
 
 impl Default for RenderState {

@@ -61,6 +61,7 @@ id!(RunId);
 id!(RecordId);
 id!(HandoffId);
 id!(OperationId);
+id!(TaskId);
 
 pub const MAX_TEXT_BYTES: usize = 128 * 1024;
 pub const MAX_SUMMARY_BYTES: usize = 16 * 1024;

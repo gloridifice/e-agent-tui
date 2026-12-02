@@ -3,9 +3,11 @@ mod db;
 pub(crate) mod error;
 pub(crate) mod model;
 pub(crate) mod root;
+mod tasks;
 
 pub use error::{Error, Result};
 pub use model::*;
+pub use tasks::{AppTask, TaskAdmission, TaskChildState, TaskDeliveryState};
 
 use std::{
     collections::{HashMap, HashSet},

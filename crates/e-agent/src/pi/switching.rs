@@ -337,8 +337,20 @@ impl Conversation {
         .await
     }
 
-    // Wave 4 can include application-owned tasks and result deliveries here.
-    pub(super) fn switch_barrier(&mut self, side_preparing: bool) -> anyhow::Result<()> {
+    async fn task_switch_barrier(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.local.lease.has_unsettled_tasks().await?,
+            "Unsettled application tasks or results block switching; inspect /tasks"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn switch_barrier(&mut self, side_preparing: bool) -> anyhow::Result<()> {
+        self.task_switch_barrier().await?;
+        self.idle_source_barrier(side_preparing)
+    }
+
+    pub(super) fn idle_source_barrier(&mut self, side_preparing: bool) -> anyhow::Result<()> {
         anyhow::ensure!(!self.native_children_unverified, "Cannot verify that native collaboration is settled. Keep this binding or use a separate /new conversation");
         anyhow::ensure!(
             !self.command_port.pi_branch_pending(),
@@ -405,6 +417,7 @@ impl Conversation {
             anyhow::bail!("{reason}");
         }
         if pending {
+            self.task_switch_barrier().await?;
             anyhow::ensure!(self.local.lease.unsettled(None).await?.is_empty(),
                 "Unsettled native delivery. Inspect `eagent history pending <e-id>` after closing; do not replay uncertain input");
             // A failed startup is retired by the runner before resetting the detached pane.
@@ -427,7 +440,7 @@ impl Conversation {
             ),
             "Switch-away is not qualified for this backend; use a separate /new conversation"
         );
-        self.switch_barrier(side_preparing)?;
+        self.switch_barrier(side_preparing).await?;
         let plan = LaunchPlan::reserve(self, options, target, false).await?;
         self.candidate = Some(self.spawn(options, config, plan, None).await?);
         self.state
@@ -559,7 +572,7 @@ impl Conversation {
             )
             .map_err(anyhow::Error::msg)?;
         let context = self.prepare_context(&candidate.plan).await?;
-        self.switch_barrier(side_preparing)?;
+        self.switch_barrier(side_preparing).await?;
         anyhow::ensure!(
             self.active_plan
                 .as_ref()

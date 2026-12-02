@@ -33,7 +33,7 @@ impl Drop for Token {
     }
 }
 
-pub(super) fn private_directory(path: &Path) -> Result<()> {
+pub(super) fn private_directory(path: &Path, create: bool) -> Result<()> {
     let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     if name[..name.len() - 1].contains(&0) {
         return Err(Error::UnsafePath(path.into()));
@@ -92,7 +92,7 @@ pub(super) fn private_directory(path: &Path) -> Result<()> {
             lpSecurityDescriptor: expected.0,
             bInheritHandle: 0,
         };
-        if CreateDirectoryW(name.as_ptr(), &attrs) == 0 {
+        if create && CreateDirectoryW(name.as_ptr(), &attrs) == 0 {
             let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::AlreadyExists {
                 return Err(error.into());

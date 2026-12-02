@@ -6,7 +6,7 @@ use std::{
 };
 
 use rusqlite::{
-    params, Connection, OptionalExtension, Transaction, TransactionBehavior::Immediate,
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior::Immediate,
 };
 
 use crate::artifacts::{self, Artifact, ArtifactId, ArtifactKind};
@@ -14,7 +14,7 @@ use crate::artifacts::{self, Artifact, ArtifactId, ArtifactKind};
 use super::{model::*, root, Error, Result};
 
 const APPLICATION_ID: i64 = 0x45414754;
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 pub(super) struct Database {
     pub(super) sql: Connection,
@@ -52,11 +52,26 @@ impl Database {
                     "ALTER TABLE bindings ADD COLUMN covered_seq INTEGER NOT NULL DEFAULT 0;",
                 )?;
             }
+            if version < 5 {
+                tx.execute_batch(include_str!("app-tasks.sql"))?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             root::sync_parent(&root.join("history.sqlite3"))?;
         }
         Ok(Self { sql, root })
+    }
+
+    pub(super) fn open_read_only(path: Option<PathBuf>) -> Result<(Self, i64)> {
+        let root = root::existing(path)?;
+        let sql = Connection::open_with_flags(
+            root.join("history.sqlite3"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        sql.busy_timeout(Duration::from_millis(750))?;
+        sql.pragma_update(None, "trusted_schema", false)?;
+        let version = schema_version(&sql)?;
+        Ok((Self { sql, root }, version))
     }
 
     pub(super) fn acquire(&self, id: &ConversationId) -> Result<fs::File> {

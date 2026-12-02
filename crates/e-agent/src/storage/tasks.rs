@@ -1,0 +1,301 @@
+use std::path::PathBuf;
+
+use rusqlite::{
+    params,
+    types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
+    OptionalExtension, Row, ToSql, TransactionBehavior,
+};
+use serde::Serialize;
+
+use super::{
+    label, BindingId, Conversation, ConversationId, Error, Result, RunId, Store, TaskId,
+    MAX_SUMMARY_BYTES, PAGE_SIZE,
+};
+
+const ACTIVE_LIMIT: i64 = 3;
+const MAX_ERROR_BYTES: usize = 2048;
+const COLUMNS: &str =
+    "id, conversation, parent_binding, parent_epoch, parent_run, target_agent, depth,
+    child_state, delivery_state, prompt_summary, result_summary, error_reason, created_unix_ms,
+    updated_unix_ms, dismissed_unix_ms";
+const BLOCKING: &str = "dismissed_unix_ms IS NULL AND delivery_state <> 'Consumed'";
+
+macro_rules! state {
+    ($name:ident { $($variant:ident),+ }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+        pub enum $name { $($variant),+ }
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => stringify!($variant)),+ }
+            }
+        }
+        impl FromSql for $name {
+            fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+                match value.as_str()? {
+                    $(stringify!($variant) => Ok(Self::$variant),)+
+                    _ => Err(FromSqlError::Other(Box::new(Error::Invalid("invalid persisted task state")))),
+                }
+            }
+        }
+        impl ToSql for $name {
+            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> { Ok(self.as_str().into()) }
+        }
+    };
+}
+
+state!(TaskChildState {
+    Queued,
+    Running,
+    Cancelling,
+    Completed,
+    Failed,
+    Cancelled,
+    Uncertain
+});
+state!(TaskDeliveryState {
+    Pending,
+    Delivered,
+    Consumed,
+    Unreconciled
+});
+
+#[derive(Debug, Serialize)]
+pub struct AppTask {
+    pub id: TaskId,
+    pub conversation: ConversationId,
+    pub parent_binding: BindingId,
+    pub parent_epoch: i64,
+    pub parent_run: Option<RunId>,
+    pub target_agent: String,
+    pub depth: i64,
+    pub child_state: TaskChildState,
+    pub delivery_state: TaskDeliveryState,
+    pub prompt_summary: String,
+    pub result_summary: Option<String>,
+    pub error_reason: Option<String>,
+    pub created_unix_ms: i64,
+    pub updated_unix_ms: i64,
+    pub dismissed_unix_ms: Option<i64>,
+}
+
+pub struct TaskAdmission {
+    pub id: TaskId,
+    pub parent_binding: BindingId,
+    pub parent_epoch: i64,
+    pub parent_run: Option<RunId>,
+    pub target_agent: String,
+    pub prompt_summary: String,
+}
+
+impl Store {
+    /// One ID-ordered page, without leasing, migrating or reconciling the store.
+    pub async fn inspect_tasks(
+        root: Option<PathBuf>,
+        id: ConversationId,
+        after: Option<TaskId>,
+    ) -> Result<Vec<AppTask>> {
+        tokio::task::spawn_blocking(move || {
+            let (db, version) = super::Database::open_read_only(root)?;
+            db.active(&id)?;
+            if version < 5 {
+                return Ok(Vec::new());
+            }
+            let mut query = db.sql.prepare(&format!(
+                "SELECT {COLUMNS} FROM app_tasks WHERE conversation = ? AND id > ? ORDER BY id LIMIT ?"
+            ))?;
+            let rows = query.query_map(params![id, after.as_ref().map_or("", TaskId::as_str), PAGE_SIZE as i64], task_row)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        }).await.map_err(|_| Error::Closed)?
+    }
+}
+
+impl Conversation {
+    /// Call once for an interactive reopen, under the exclusive lease and before startup.
+    pub async fn recover_tasks(&self) -> Result<usize> {
+        self.request(|db, id| {
+            Ok(db.sql.execute(
+                "UPDATE app_tasks
+                 SET child_state = CASE WHEN child_state IN ('Queued', 'Running', 'Cancelling')
+                        THEN 'Uncertain' ELSE child_state END,
+                     error_reason = CASE WHEN child_state IN ('Queued', 'Running', 'Cancelling')
+                        THEN 'Application reopened before confirming child settlement' ELSE error_reason END,
+                     delivery_state = 'Unreconciled', updated_unix_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+                 WHERE conversation = ? AND delivery_state IN ('Pending', 'Delivered')", [id])?)
+        }).await
+    }
+
+    /// One page for interactive inspection; switch blockers come first.
+    pub async fn tasks(&self) -> Result<Vec<AppTask>> {
+        self.request(|db, id| {
+            let mut query = db.sql.prepare(&format!(
+                "SELECT {COLUMNS} FROM app_tasks WHERE conversation = ?
+                 ORDER BY ({BLOCKING}) DESC, created_unix_ms DESC, id LIMIT ?"
+            ))?;
+            let rows = query.query_map(params![id, PAGE_SIZE as i64], task_row)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    pub async fn task(&self, task: TaskId) -> Result<Option<AppTask>> {
+        self.request(move |db, id| {
+            Ok(db
+                .sql
+                .query_row(
+                    &format!("SELECT {COLUMNS} FROM app_tasks WHERE conversation = ? AND id = ?"),
+                    params![id, task],
+                    task_row,
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    pub async fn has_unsettled_tasks(&self) -> Result<bool> {
+        self.request(|db, id| {
+            Ok(db.sql.query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM app_tasks WHERE conversation = ? AND {BLOCKING})"
+                ),
+                [id],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
+    /// Reserve a ledger slot before launching work. The caller still owns policy
+    /// qualification, authorization and worker lifespan.
+    pub async fn queue_task(&self, entry: TaskAdmission) -> Result<()> {
+        label(&entry.target_agent, 256)?;
+        if entry.parent_epoch <= 0
+            || entry.prompt_summary.trim().is_empty()
+            || entry.prompt_summary.len() > MAX_SUMMARY_BYTES
+        {
+            return Err(Error::Invalid("invalid task epoch or prompt summary"));
+        }
+        self.request(move |db, id| {
+            let tx = db.sql.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if tx.query_row("SELECT active_binding FROM conversations WHERE id = ? AND deleted = 0",
+                [id], |row| row.get::<_, Option<BindingId>>(0))? != Some(entry.parent_binding.clone()) {
+                return Err(Error::Conflict("task parent binding is not active"));
+            }
+            let active: i64 = tx.query_row("SELECT count(*) FROM app_tasks WHERE child_state IN ('Queued', 'Running', 'Cancelling')",
+                [], |row| row.get(0))?;
+            if active >= ACTIVE_LIMIT {
+                return Err(Error::Limit("three application tasks are already active"));
+            }
+            tx.execute(
+                "INSERT INTO app_tasks (id, conversation, parent_binding, parent_epoch, parent_run,
+                    target_agent, depth, child_state, delivery_state, prompt_summary, created_unix_ms, updated_unix_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, 1, 'Queued', 'Pending', ?,
+                    CAST(unixepoch('subsec') * 1000 AS INTEGER), CAST(unixepoch('subsec') * 1000 AS INTEGER))",
+                params![entry.id, id, entry.parent_binding, entry.parent_epoch, entry.parent_run,
+                    entry.target_agent, entry.prompt_summary],
+            )?;
+            tx.commit()?;
+            Ok(())
+        }).await
+    }
+
+    /// Persist native outcome before handing the result to the parent.
+    pub async fn transition_task_child(
+        &self,
+        task: TaskId,
+        expected: TaskChildState,
+        next: TaskChildState,
+        result: Option<String>,
+        reason: Option<String>,
+    ) -> Result<()> {
+        use TaskChildState::*;
+        if !matches!(
+            (expected, next),
+            (Queued, Running | Cancelling | Failed | Uncertain)
+                | (Running, Cancelling | Completed | Failed | Uncertain)
+                | (Cancelling, Completed | Failed | Cancelled | Uncertain)
+        ) || (matches!(next, Running | Cancelling) && (result.is_some() || reason.is_some()))
+            || result
+                .as_ref()
+                .is_some_and(|value| value.len() > MAX_SUMMARY_BYTES)
+            || reason
+                .as_ref()
+                .is_some_and(|value| value.len() > MAX_ERROR_BYTES)
+        {
+            return Err(Error::Invalid("invalid task outcome or transition"));
+        }
+        self.request(move |db, id| {
+            changed(db.sql.execute(
+                "UPDATE app_tasks SET child_state = ?, result_summary = ?, error_reason = ?,
+                    delivery_state = CASE WHEN ? = 'Uncertain' THEN 'Unreconciled' ELSE delivery_state END,
+                    updated_unix_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+                 WHERE conversation = ? AND id = ? AND child_state = ?",
+                params![next, result, reason, next, id, task, expected])?)
+        }).await
+    }
+
+    /// The owner must correlate both delivery and consumption to the live parent.
+    /// Neither a child outcome nor a status read counts as acknowledgment.
+    pub async fn transition_task_delivery(
+        &self,
+        task: TaskId,
+        expected: TaskDeliveryState,
+        next: TaskDeliveryState,
+    ) -> Result<()> {
+        use TaskDeliveryState::*;
+        if !matches!(
+            (expected, next),
+            (Pending, Delivered | Unreconciled) | (Delivered, Consumed | Unreconciled)
+        ) {
+            return Err(Error::Invalid("invalid task delivery transition"));
+        }
+        self.request(move |db, id| {
+            changed(db.sql.execute(
+                "UPDATE app_tasks SET delivery_state = ?, updated_unix_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+                 WHERE conversation = ? AND id = ? AND delivery_state = ?
+                   AND child_state IN ('Completed', 'Failed', 'Cancelled')
+                   AND parent_binding = (SELECT active_binding FROM conversations WHERE id = ? AND deleted = 0)",
+                params![next, id, task, expected, id])?)
+        }).await
+    }
+
+    /// Explicitly dispose of an unresolved delivery without claiming consumption.
+    pub async fn dismiss_task(&self, task: TaskId) -> Result<()> {
+        self.request(move |db, id| {
+            changed(db.sql.execute(
+                "UPDATE app_tasks SET dismissed_unix_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER),
+                    updated_unix_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+                 WHERE conversation = ? AND id = ? AND delivery_state = 'Unreconciled' AND dismissed_unix_ms IS NULL",
+                params![id, task])?)
+        }).await
+    }
+}
+
+fn changed(count: usize) -> Result<()> {
+    if count == 1 {
+        Ok(())
+    } else {
+        Err(Error::Conflict(
+            "no matching application task in the expected state",
+        ))
+    }
+}
+
+fn task_row(row: &Row<'_>) -> rusqlite::Result<AppTask> {
+    Ok(AppTask {
+        id: row.get(0)?,
+        conversation: row.get(1)?,
+        parent_binding: row.get(2)?,
+        parent_epoch: row.get(3)?,
+        parent_run: row.get(4)?,
+        target_agent: row.get(5)?,
+        depth: row.get(6)?,
+        child_state: row.get(7)?,
+        delivery_state: row.get(8)?,
+        prompt_summary: row.get(9)?,
+        result_summary: row.get(10)?,
+        error_reason: row.get(11)?,
+        created_unix_ms: row.get(12)?,
+        updated_unix_ms: row.get(13)?,
+        dismissed_unix_ms: row.get(14)?,
+    })
+}

@@ -48,6 +48,8 @@ pub enum CommandAction {
     PromptMacro,
     Side,
     Agent,
+    Tasks,
+    Delegate,
     Quit,
 }
 
@@ -210,6 +212,14 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         default_subcommand: Some(FixedSubcommandAction::HistoryShow),
     },
     command!("agent", "command.agent.description", None, None, Agent),
+    command!("tasks", "command.tasks.description", None, None, Tasks),
+    command!(
+        "delegate",
+        "command.delegate.description",
+        None,
+        None,
+        Delegate
+    ),
     command!("exit", "command.quit.description", None, None, Quit),
     command!("q", "command.quit.description", None, None, Quit),
     command!("quit", "command.quit.description", None, None, Quit),

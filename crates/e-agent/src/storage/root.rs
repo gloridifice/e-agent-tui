@@ -6,6 +6,14 @@ use std::{
 use super::{Error, Result};
 
 pub(super) fn open(override_path: Option<PathBuf>) -> Result<PathBuf> {
+    resolve(override_path, true)
+}
+
+pub(super) fn existing(override_path: Option<PathBuf>) -> Result<PathBuf> {
+    resolve(override_path, false)
+}
+
+fn resolve(override_path: Option<PathBuf>, create: bool) -> Result<PathBuf> {
     let default_root = override_path.is_none();
     let path = match override_path {
         Some(path) => path,
@@ -39,15 +47,17 @@ pub(super) fn open(override_path: Option<PathBuf>) -> Result<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
         .collect();
     for parent in parents.into_iter().rev() {
-        if default_root && !check_if_exists(parent, true)? {
-            private_directory(parent)?;
+        if create && default_root && !check_if_exists(parent, true)? {
+            private_directory(parent, true)?;
         } else {
             check(parent, true)?;
         }
     }
-    private_directory(&path)?;
-    for child in ["artifacts", "locks"] {
-        ensure_directory(&path.join(child))?;
+    private_directory(&path, create)?;
+    if create {
+        for child in ["artifacts", "locks"] {
+            ensure_directory(&path.join(child))?;
+        }
     }
     for file in [
         "history.sqlite3",
@@ -113,12 +123,14 @@ pub(crate) fn sync_parent(path: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn private_directory(path: &Path) -> Result<()> {
+fn private_directory(path: &Path, create: bool) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    match fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => sync_parent(path)?,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-        Err(e) => return Err(e.into()),
+    if create {
+        match fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => sync_parent(path)?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.into()),
+        }
     }
     check(path, true)?;
     let metadata = fs::symlink_metadata(path)?;
@@ -135,7 +147,7 @@ mod windows;
 use windows::private_directory;
 
 #[cfg(not(any(unix, windows)))]
-fn private_directory(_: &Path) -> Result<()> {
+fn private_directory(_: &Path, _: bool) -> Result<()> {
     Err(Error::Invalid(
         "private history storage is unsupported on this platform",
     ))

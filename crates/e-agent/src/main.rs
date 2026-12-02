@@ -9,7 +9,7 @@ mod pi;
 mod transcript;
 
 use anyhow::{bail, Context};
-use e_agent::storage::{ArtifactId, ConversationId, Store};
+use e_agent::storage::{ArtifactId, ConversationId, Store, TaskId};
 use e_runtime::BackendId;
 
 const HELP: &str = "eagent [--state-dir <path>] [--agent pi|dsh|codex|antigravity] [native options]\n\n\
@@ -23,7 +23,8 @@ const HELP: &str = "eagent [--state-dir <path>] [--agent pi|dsh|codex|antigravit
                             eagent [--state-dir <path>] --resume|-r <e-id>\n\n\
     History: eagent [--state-dir <path>] history list [after-id]\n\
              eagent [--state-dir <path>] history read|index|guidance|pending|pastes <conversation-id>\n\
-             eagent [--state-dir <path>] history paste <conversation-id> <artifact-id>\n\n\
+             eagent [--state-dir <path>] history paste <conversation-id> <artifact-id>\n\
+             eagent [--state-dir <path>] history tasks <conversation-id> [after-task-id]\n\n\
     Maintenance: eagent dsh setup | eagent dsh clean";
 
 fn main() -> anyhow::Result<()> {
@@ -93,7 +94,14 @@ async fn run() -> anyhow::Result<()> {
             [command, id, artifact] if command == "paste" => {
                 transcript::paste(&Store::open(state_dir).await?, ConversationId::parse(id)?, ArtifactId::parse(artifact)?).await
             }
-            _ => bail!("expected `history list [after-id]`, `history read|index|guidance|pending|pastes <conversation-id>`, or `history paste <conversation-id> <artifact-id>`"),
+            [command, id] | [command, id, _] if command == "tasks" => {
+                let after = args.get(2).map(|id| TaskId::parse(id)).transpose()?;
+                for task in Store::inspect_tasks(state_dir, ConversationId::parse(id)?, after).await? {
+                    println!("{}", serde_json::to_string(&task)?);
+                }
+                Ok(())
+            }
+            _ => bail!("expected `history list [after-id]`, `history read|index|guidance|pending|pastes <conversation-id>`, `history paste <conversation-id> <artifact-id>`, or `history tasks <conversation-id> [after-task-id]`"),
         };
     }
     if args.peek().is_some_and(|value| value == "dsh") {

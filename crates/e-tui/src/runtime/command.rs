@@ -173,6 +173,8 @@ pub(crate) fn command_mutates_backend(line: &str) -> bool {
                 | CommandAction::PromptMacro
                 | CommandAction::Side
                 | CommandAction::Agent
+                | CommandAction::Tasks
+                | CommandAction::Delegate
         )
     })
 }
@@ -329,6 +331,8 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
                 "help"
                     | "read"
                     | "history"
+                    | "tasks"
+                    | "delegate"
                     | "settings"
                     | "theme"
                     | "econfig"
@@ -772,6 +776,35 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
                 _ => "Unknown agent. Use pi, dsh, codex or antigravity at startup".into(),
             };
             push_error(context.state, reason);
+        }
+        CommandAction::Tasks => {
+            use super::state::AppTaskAction;
+            let mut app = context.state.lock().unwrap();
+            if !app.application_conversation {
+                app.push_error_message(tr(context.language, "command.tasks.unavailable"));
+            } else {
+                match raw_input.split_whitespace().collect::<Vec<_>>().as_slice() {
+                    [] => app.app_task_action = Some(AppTaskAction::List),
+                    ["dismiss", id] => {
+                        app.app_task_action = Some(AppTaskAction::Dismiss((*id).into()))
+                    }
+                    ["cancel", _] => app.push_error_message(tr(
+                        context.language,
+                        "command.tasks.cancel_unavailable",
+                    )),
+                    _ => {
+                        app.push_error_message(tr(context.language, "command.tasks.usage"));
+                        outcome.restore_input = true;
+                    }
+                }
+            }
+        }
+        CommandAction::Delegate => {
+            push_error(
+                context.state,
+                tr(context.language, "command.delegate.unavailable"),
+            );
+            outcome.restore_input = true;
         }
         CommandAction::Quit => {
             if !reject_arguments(&context, name, raw_input) {

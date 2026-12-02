@@ -49,6 +49,11 @@ pub use crate::{
     SessionStatus as AgentStatus,
 };
 
+pub enum AppTaskAction {
+    List,
+    Dismiss(String),
+}
+
 pub struct RuntimeState {
     /// Kernel-neutral application root. Existing field-style callers are
     /// temporarily forwarded through `Deref` while lifecycle owners move.
@@ -57,6 +62,7 @@ pub struct RuntimeState {
     pub first_send: Option<e_runtime::PromptInput>,
     pub awaiting_first_admission: bool,
     pub open_new_conversation: bool,
+    pub app_task_action: Option<AppTaskAction>,
     pub side_sessions_available: bool,
     pub side_commands: std::collections::VecDeque<super::sessions::SideSessionCommand>,
     #[cfg(test)]
@@ -85,6 +91,7 @@ impl Default for RuntimeState {
             first_send: None,
             awaiting_first_admission: false,
             open_new_conversation: false,
+            app_task_action: None,
             side_sessions_available: false,
             side_commands: Default::default(),
             #[cfg(test)]

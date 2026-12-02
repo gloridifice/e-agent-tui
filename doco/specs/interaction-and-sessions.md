@@ -81,6 +81,8 @@
 
 Pi conversations start with delegation on. <code>/subagent</code> toggles the current conversation; <code>/subagent on</code> and <code>/subagent off</code> are idempotent. Invalid arguments do not change the mode. Enabling exposes delegation and alias lookup tools rather than opening another conversation pane. A user can name an existing model letter mark in a natural-language delegation request; the parent looks it up before dispatching and does not change the main conversation's model or effort. Disabling withdraws both tools and cancels outstanding children. Resource reload, session replacement and application restart restore the enabled default without restoring task entries.
 
+`/subagent` controls native Pi delegation only. `/tasks` lists application-owned task records, even while detached; `/tasks dismiss <task-id>` releases an unreconciled task's switch hold without claiming that its result was consumed or that a worker stopped. Inspection alone does not release a hold. `/delegate` and `/tasks cancel` are unavailable until an application child route is qualified.
+
 ## Parallel conversations
 
 - Side-session support is capability-gated and initially provided by Pi. DSH MUST retain single-session behavior and MUST NOT advertise unsupported side creation. The workspace permits one main and one side conversation, sharing the same working directory without filesystem isolation or a Git worktree. Main/side are frontend roles, not native session identities.

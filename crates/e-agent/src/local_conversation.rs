@@ -1,11 +1,14 @@
 use std::path::PathBuf;
 
-use e_agent::storage::{Conversation, ConversationId, RecordContent, Store, Watermark};
+use e_agent::storage::{Conversation, ConversationId, RecordContent, Store, TaskId, Watermark};
 use e_runtime::{
     agent::{AgentStatus, TimelineFact, TimelineRecord},
     BackendId, PromptInput,
 };
-use e_tui::{input::SavedComposer, runtime::RuntimeState};
+use e_tui::{
+    input::SavedComposer,
+    runtime::{state::AppTaskAction, RuntimeState},
+};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Draft {
@@ -31,7 +34,11 @@ impl LocalConversation {
         agent: BackendId,
     ) -> anyhow::Result<Self> {
         let lease = match id {
-            Some(id) => store.acquire(id).await?,
+            Some(id) => {
+                let lease = store.acquire(id).await?;
+                lease.recover_tasks().await?;
+                lease
+            }
             None => {
                 let cwd = std::path::absolute(&cwd)?;
                 anyhow::ensure!(cwd.is_dir(), "workspace is not a directory");
@@ -121,6 +128,38 @@ impl LocalConversation {
             }
             Err(error) => {
                 state.push_error_message(format!("Cannot read more conversation history: {error}"))
+            }
+        }
+    }
+
+    pub async fn task_command(&self, action: AppTaskAction) -> anyhow::Result<String> {
+        match action {
+            AppTaskAction::List => {
+                let tasks = self.lease.tasks().await?;
+                if tasks.is_empty() {
+                    return Ok("No application tasks (native Pi tasks are separate).".into());
+                }
+                let mut lines = vec!["Application tasks (native Pi tasks are separate):".into()];
+                for task in tasks {
+                    lines.push(format!(
+                        "{} · {} · {} / {}{}",
+                        task.id.as_str(),
+                        task.target_agent,
+                        task.child_state.as_str(),
+                        task.delivery_state.as_str(),
+                        if task.dismissed_unix_ms.is_some() {
+                            " (dismissed)"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+                Ok(lines.join("\n"))
+            }
+            AppTaskAction::Dismiss(raw) => {
+                let task = TaskId::parse(&raw)?;
+                self.lease.dismiss_task(task).await?;
+                Ok(format!("Application task {raw} dismissed, not consumed."))
             }
         }
     }

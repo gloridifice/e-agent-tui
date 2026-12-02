@@ -754,7 +754,7 @@ impl Conversation {
         submission: &e_tui::input::PasteSubmission,
         expected: Option<&PromptInput>,
     ) -> anyhow::Result<()> {
-        self.switch_barrier(false)?;
+        self.idle_source_barrier(false)?;
         let (ids, paths) =
             crate::composer_artifacts::resolve(&self.local.lease, submission).await?;
         let prompt = self.file_prompt(submission, paths)?;
@@ -1049,7 +1049,17 @@ impl Conversation {
             self.presentation.selection_frame(),
             &mut ui,
         );
-        self.state.lock().unwrap().interaction = interaction;
+        let task_action = {
+            let mut state = self.state.lock().unwrap();
+            state.interaction = interaction;
+            state.app_task_action.take()
+        };
+        if let Some(action) = task_action {
+            match self.local.task_command(action).await {
+                Ok(message) => self.state.lock().unwrap().push_system_message(message),
+                Err(error) => self.error(error.to_string()),
+            }
+        }
         let execution = self.effects(actions, scheduler).await;
         for result in execution.completed {
             match result {

@@ -17,7 +17,7 @@ const HELP: &str = "eagent [--state-dir <path>] [--agent pi|dsh|codex|antigravit
     Pi (default): --cwd <dir>, --approve | --no-approve, --pi <executable>\n\
     DSH:         --url <ws-url>\n\
     Codex:       --cwd <dir>, --executable <absolute path>\n\
-    Antigravity: --cwd <dir>, --executable <absolute path> (prompt handling unavailable)\n\n\
+    Antigravity: --cwd <dir>, --executable <absolute path> (requires installed agy; live ACP unverified)\n\n\
     --state-dir <absolute path>  Override the private application storage root\n\n\
     Recent conversations: eagent [--state-dir <path>] resume\n\
     Open an e conversation: eagent [--state-dir <path>] resume <e-id>\n\

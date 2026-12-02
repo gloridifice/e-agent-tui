@@ -142,9 +142,9 @@ impl LocalConversation {
                 let mut lines = vec!["Application tasks (native Pi tasks are separate):".into()];
                 for task in tasks {
                     lines.push(format!(
-                        "{} · {} · {} / {}{}",
+                        "{} {} · {} / {}{}",
+                        crate::delegation::label(&task.id, &task.target_agent),
                         task.id.as_str(),
-                        task.target_agent,
                         task.child_state.as_str(),
                         task.delivery_state.as_str(),
                         if task.dismissed_unix_ms.is_some() {
@@ -160,6 +160,9 @@ impl LocalConversation {
                 let task = TaskId::parse(&raw)?;
                 self.lease.dismiss_task(task).await?;
                 Ok(format!("Application task {raw} dismissed, not consumed."))
+            }
+            AppTaskAction::Delegate { .. } | AppTaskAction::Cancel(_) => {
+                anyhow::bail!("Application task execution requires the workspace runner")
             }
         }
     }

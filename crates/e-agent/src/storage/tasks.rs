@@ -151,6 +151,22 @@ impl Conversation {
         .await
     }
 
+    pub async fn pending_task_result(
+        &self,
+        binding: BindingId,
+        epoch: i64,
+    ) -> Result<Option<AppTask>> {
+        self.request(move |db, id| {
+            Ok(db.sql.query_row(
+                &format!("SELECT {COLUMNS} FROM app_tasks WHERE conversation = ? AND parent_binding = ?
+                    AND parent_epoch = ? AND child_state IN ('Completed', 'Failed', 'Cancelled')
+                    AND delivery_state = 'Pending' AND dismissed_unix_ms IS NULL
+                    ORDER BY updated_unix_ms, id LIMIT 1"),
+                params![id, binding, epoch], task_row,
+            ).optional()?)
+        }).await
+    }
+
     pub async fn has_unsettled_tasks(&self) -> Result<bool> {
         self.request(|db, id| {
             Ok(db.sql.query_row(
@@ -184,6 +200,11 @@ impl Conversation {
                 [], |row| row.get(0))?;
             if active >= ACTIVE_LIMIT {
                 return Err(Error::Limit("three application tasks are already active"));
+            }
+            // A native continuation can delegate before its first transcript record.
+            if let Some(run) = &entry.parent_run {
+                tx.execute("INSERT OR IGNORE INTO runs (conversation, binding, id) VALUES (?, ?, ?)",
+                    params![id, entry.parent_binding, run])?;
             }
             tx.execute(
                 "INSERT INTO app_tasks (id, conversation, parent_binding, parent_epoch, parent_run,

@@ -1,28 +1,25 @@
 # Execution tasks
 
-- [ ] 1.1 Implement durable task identity, admission, policy and concurrency.
-  - Design: [implementation](implement.md)
-  - Acceptance: scoped authority and bounded depth/global limits; requires doco:e-agent-runtime and doco:e-agent-history.
-  - Delivered: v5 ledger, binding-scoped storage reservation, depth-one constraint, and a three-active-task cap per state root.
-  - Blocked: no launch authority is enabled. The live Pi parent does not publish a comparable effective policy, and Pi rejects constrained launch as a child.
-- [ ] 1.2 Implement asynchronous child lifecycle, approvals, cancellation and result delivery.
-  - Dependencies: 1.1
-  - Acceptance: native completion versus parent consumption distinguished; uncertain work never replayed; no pane allocation.
-  - Delivered: separate child and delivery transitions and leased restart recovery. No child executes.
-  - Blocked: the qualified Codex child policy uses `approvalPolicy: never` and the worker declines approval requests for constrained children. The native approval test covers a regular binding, not a constrained child. Correlated foreground turn completion is not proof of native descendant settlement.
-- [ ] 1.3 Integrate qualified host tools, task UI and switch barriers.
-  - Dependencies: 1.2
-  - Acceptance: actual/native origins clear; per-task control and /subagent scope truthful; doco:e-agent-switching cannot bypass pending tasks/delivery.
-  - Delivered: `history tasks`, local <code>/tasks</code> and explicit dismissal, localized Help, and the ledger guard on pending selection and on attached switch reservation/commit. <code>/delegate</code> and cancellation report unavailable. Native Pi delegation is unchanged.
-  - Blocked: no authenticated Pi callback and no qualified parent result-consumption acknowledgment. Do not expose application tools without live run ownership and a qualified child route.
-- [ ] 2.1 Verify cross-agent round trips and synchronize delivered contracts.
-  - Dependencies: 1.3
-  - Acceptance: actual supported pair matrix and race/recovery evidence recorded; unsupported native controls explicit; no test edits.
+## Wave 4c: attached Pi → read-only Codex
+
+- [x] 1.1 Admit and persist application tasks.
+  - Acceptance: verified parent binding, depth one, v5 ledger, and a cap of three active tasks per state root.
+- [x] 1.2 Implement asynchronous child lifecycle and receipt delivery.
+  - Acceptance: ephemeral `ReadOnly` / `Never` child, no change of panes, and a settled outcome persisted before delivery. An interrupt reply alone cannot settle cancellation.
+- [x] 1.3 Connect interactive commands and authenticated Pi tools.
+  - Acceptance: <code>/delegate</code> and <code>/tasks cancel</code> are separate from native `spawn_agent`. A correlated receipt or explicit dismissal of an unreconciled result releases the application-task switch hold.
+- [x] 2.1 Verify the first route and synchronize current contracts.
+  - Acceptance: the Windows ConPTY gate covers the supported pair with scripted workers and the materialized companion.
+
+## Policy decision
+
+Wave 4c authorizes only the same-workspace, native-ambient-read, network-disabled sandbox with `ApprovalCeiling::Never`. The application supplies identical requested and parent ceilings. The Codex adapter does not map `AskOnce` to `on-request`: [Codex allows an approval to authorize actions outside the sandbox](https://developers.openai.com/codex/agent-approvals-security). An approval reviewer identifies who decides, not where the action runs. Write-capable or approval-escalating application routes remain disabled until independent confinement is available.
+
+Other parent/target pairs, model or effort overrides, scoped artifact references and separate result artifacts were not delivered by this wave. The initial route persists a bounded summary in SQLite. No live paid model turns or independent OS sandbox qualification were run.
 
 ## Verification
 
-- <code>python tools/wave4-conpty.py</code> passed against the built Windows executable with scripted native workers and **seeded task rows**. It verified read-only v4 inspection, non-destructive v5 migration, active/result holds at switch reservation and commit, and recovery/dismissal after killing the application. It did not exercise an actual application child or parent consumption.
-- An isolated storage API smoke verified reservation scope, the cross-conversation database cap, retention of the slot through `Cancelling`, distinct outcome and delivery transitions, and recovery scoped to one conversation.
-- <code>python tools/wave3-conpty.py</code> passed all switching and paste scenarios. Offline locked build and tests passed: DSH architecture 11/11, Pi architecture 2/2, TUI library 623, eagent binary 61, and both native adapter fixtures. Workspace Clippy passed with warnings. Formatting and companion syntax checks passed.
-
-Blocked: the round-trip gate assumed the Wave 2 child path could surface and honor native approvals. Its verified read-only path is non-escalating and cannot do that. Decide whether to qualify an initial **no-approval** child route, or first define an enforceable consent mechanism that cannot elevate the child's sandbox, network, or read scope. Either path still needs a comparable live parent policy, a child settlement fence, and an authenticated Pi callback and result acknowledgment tied to the live binding/run. Do not use a scripted callback or successful foreground turn to claim native qualification. No paid/live model turns ran; neither direction is qualified.
+- <code>python tools/wave4-conpty.py</code> passed against the built Windows executable in disposable homes with a scripted Codex app-server and a scripted Pi JSONL runtime that loaded the materialized companion. It checked policy confirmation, no side pane, binding/run-scoped admission and idempotency, HTTP 401/403, absence of bridge environment in Codex, persisted outcome before offer, rejection of a mismatched receipt, and switch release after Pi acknowledged the correlated result. It also checked the three-task cap through `Cancelling`, both cancel paths, admission during a Pi result run, rejection of a widened sandbox before <code>turn/start</code>, and transport loss and restart with no replay. The existing v4/v5 migration and switch-commit race cases also passed.
+- <code>python tools/wave3-conpty.py</code> passed all switching and paste scenarios.
+- Offline locked build and tests passed: DSH architecture 11/11, Pi architecture 2/2, Codex and Antigravity native fixtures, TUI library 623/623, and eagent binary 61/61. Workspace Clippy passed with warnings; formatting and companion syntax checks passed.
+- `doco check e-agent-delegation` and `doco check e-agent-switching` passed mechanical checks (switching retains its existing unfinished-task warning). Both changes remain active.

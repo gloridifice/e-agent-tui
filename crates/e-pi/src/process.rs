@@ -29,6 +29,27 @@ pub enum ProjectTrust {
     Reject,
 }
 
+const APP_BRIDGE_URL: &str = "PIE_APP_BRIDGE_URL";
+const APP_BRIDGE_TOKEN: &str = "PIE_APP_BRIDGE_TOKEN";
+
+#[derive(Clone)]
+pub struct PiAppBridge {
+    url: String,
+    token: String,
+}
+
+impl PiAppBridge {
+    pub fn new(url: String, token: String) -> Self {
+        Self { url, token }
+    }
+}
+
+impl std::fmt::Debug for PiAppBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PiAppBridge { .. }")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PiLaunchOptions {
     pub cwd: PathBuf,
@@ -41,6 +62,7 @@ pub struct PiLaunchOptions {
     /// Explicit Pi extension assets owned by this host process.
     pub extension_paths: Vec<PathBuf>,
     pub model_aliases_file: Option<PathBuf>,
+    pub app_bridge: Option<PiAppBridge>,
 }
 
 impl PiLaunchOptions {
@@ -54,6 +76,7 @@ impl PiLaunchOptions {
             executable_args: Vec::new(),
             extension_paths: Vec::new(),
             model_aliases_file: None,
+            app_bridge: None,
         }
     }
 
@@ -127,6 +150,14 @@ impl PiProcess {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        command
+            .env_remove(APP_BRIDGE_URL)
+            .env_remove(APP_BRIDGE_TOKEN);
+        if let Some(bridge) = &options.app_bridge {
+            command
+                .env(APP_BRIDGE_URL, &bridge.url)
+                .env(APP_BRIDGE_TOKEN, &bridge.token);
+        }
         if let Some(path) = &options.model_aliases_file {
             command.env("PIE_MODEL_ALIASES_FILE", path);
         }

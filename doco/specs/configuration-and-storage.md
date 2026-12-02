@@ -51,8 +51,8 @@
 
 ## Application task ledger
 
-- Schema v5 adds `app_tasks` in the application database without rewriting prior conversation data. Rows have opaque task IDs, conversation and parent binding/epoch, optional parent run, target, depth fixed at one, bounded summaries, timestamps, and separate child and delivery states. The storage reservation limit is three active rows per state root. This is not a capability to launch a child.
-- A confirmed child outcome is recorded before delivery; consumption is a separate transition from delivered. Interactive reopen, under the conversation lease, changes unfinished children to `Uncertain` and pending or delivered results to `Unreconciled`. Reopen never replays tasks. Explicit dismissal records a timestamp without recording consumption or changing the child outcome.
+- Schema v5 adds `app_tasks` in the application database without rewriting prior conversation data. Rows have opaque task IDs, conversation and parent binding/epoch, optional parent run, target, depth fixed at one, bounded summaries, timestamps, and separate child and delivery states. Reservation is durable before child launch, with a global limit of three active rows per state root (`Queued`, `Running`, or `Cancelling`). A ledger row is not a launch capability.
+- A confirmed child outcome is recorded before delivery; `Delivered` means that the application offered the result to the parent bridge, not that Pi accepted it. `Consumed` requires a matching native receipt. Clean close retires the bridge, requests owned child cancellation, and reclassifies any remaining unconfirmed work. Interactive reopen, under the conversation lease, changes unfinished children to `Uncertain` and pending or delivered results to `Unreconciled`. Reopen never replays tasks. Explicit dismissal records a timestamp without recording consumption or changing the child outcome.
 - `eagent [--state-dir <path>] history tasks <conversation-id> [after-task-id]` reads a bounded page of JSON lines ordered by task ID. It does not lease the conversation, migrate the store, reconcile tasks, or start a backend. A supported pre-v5 store has no task rows.
 
 ## Composer text files

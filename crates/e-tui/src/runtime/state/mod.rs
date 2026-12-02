@@ -52,6 +52,8 @@ pub use crate::{
 pub enum AppTaskAction {
     List,
     Dismiss(String),
+    Cancel(String),
+    Delegate { agent: String, prompt: String },
 }
 
 pub struct RuntimeState {

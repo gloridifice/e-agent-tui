@@ -135,6 +135,18 @@ impl LiveTranscript {
         &self.session
     }
 
+    pub(crate) fn task_parent(&self, epoch: u64) -> crate::delegation::Parent {
+        crate::delegation::Parent {
+            binding: self.binding.clone(),
+            epoch,
+            run: self
+                .native_input
+                .as_ref()
+                .map(|input| input.run.clone())
+                .or_else(|| self.pi_run.clone()),
+        }
+    }
+
     pub(crate) fn has_pending_context(&self) -> bool {
         self.context.is_some()
     }

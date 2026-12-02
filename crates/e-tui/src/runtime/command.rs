@@ -788,10 +788,9 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
                     ["dismiss", id] => {
                         app.app_task_action = Some(AppTaskAction::Dismiss((*id).into()))
                     }
-                    ["cancel", _] => app.push_error_message(tr(
-                        context.language,
-                        "command.tasks.cancel_unavailable",
-                    )),
+                    ["cancel", id] => {
+                        app.app_task_action = Some(AppTaskAction::Cancel((*id).into()))
+                    }
                     _ => {
                         app.push_error_message(tr(context.language, "command.tasks.usage"));
                         outcome.restore_input = true;
@@ -800,11 +799,25 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
             }
         }
         CommandAction::Delegate => {
-            push_error(
-                context.state,
-                tr(context.language, "command.delegate.unavailable"),
-            );
-            outcome.restore_input = true;
+            use super::state::AppTaskAction;
+            let mut app = context.state.lock().unwrap();
+            let pair = raw_input.trim().split_once(char::is_whitespace);
+            match (app.application_conversation, pair) {
+                (false, _) => {
+                    app.push_error_message(tr(context.language, "command.delegate.unavailable"));
+                    outcome.restore_input = true;
+                }
+                (true, Some((agent, prompt))) if !prompt.trim().is_empty() => {
+                    app.app_task_action = Some(AppTaskAction::Delegate {
+                        agent: agent.into(),
+                        prompt: prompt.trim().into(),
+                    });
+                }
+                _ => {
+                    app.push_error_message(tr(context.language, "command.delegate.usage"));
+                    outcome.restore_input = true;
+                }
+            }
         }
         CommandAction::Quit => {
             if !reject_arguments(&context, name, raw_input) {

@@ -3,6 +3,7 @@
 mod backends;
 mod command_port;
 mod composer_artifacts;
+mod delegation;
 mod dsh;
 mod local_conversation;
 mod pi;

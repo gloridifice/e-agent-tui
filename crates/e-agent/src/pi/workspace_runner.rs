@@ -1,5 +1,5 @@
 use super::*;
-use crate::local_conversation::LocalConversation;
+use crate::{delegation, local_conversation::LocalConversation};
 use crossterm::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use e_runtime::{AgentEvent, AgentRequest, BackendId, PromptInput};
 use e_tui::runtime::sessions::{
@@ -12,6 +12,9 @@ use ratatui::layout::Rect;
 #[path = "switching.rs"]
 mod switching;
 use switching::{Candidate, LaunchPlan};
+
+#[path = "delegation_tasks.rs"]
+mod delegation_tasks;
 
 struct Settings<'a> {
     config: &'a mut Config,
@@ -91,6 +94,8 @@ struct Conversation {
     projection_run: u32,
     active_plan: Option<LaunchPlan>,
     candidate: Option<Candidate>,
+    bridge: Option<delegation::Bridge>,
+    delegation: delegation::Delegation,
     native_children_unverified: bool,
     first_files: Option<(e_tui::input::PasteSubmission, PromptInput)>,
     file_recovery: Option<e_tui::input::InputState>,
@@ -152,6 +157,8 @@ impl Conversation {
             projection_run: 0,
             active_plan: None,
             candidate: None,
+            bridge: None,
+            delegation: Default::default(),
             native_children_unverified: false,
             first_files: None,
             file_recovery: None,
@@ -201,6 +208,7 @@ impl Conversation {
         let backend = plan.backend;
         let binding = plan.binding;
         let mut model_aliases = None;
+        let mut bridge = None;
         let history = if backend == BackendId::Pi {
             Arc::new(std::sync::Mutex::new(HistoryRecorder::Pi(
                 execution_history_store::HistoryRecorder::new("e-pi"),
@@ -222,6 +230,13 @@ impl Conversation {
                             .map(|native| native.resume_ref.clone())
                     });
                 launch.session_dir = plan.pi_dir.clone();
+                if seed.is_none() {
+                    let server = delegation::Bridge::start()
+                        .await
+                        .context("Start the Pi application task bridge")?;
+                    launch.app_bridge = Some(server.launch.clone());
+                    bridge = Some(server);
+                }
                 let aliases = config::ModelAliasSnapshot::new(&config.for_backend(backend.name()))
                     .await
                     .context("prepare subagent model aliases")?;
@@ -267,6 +282,7 @@ impl Conversation {
                 .map_or(0, |active| active.binding.epoch),
             plan,
             worker,
+            bridge,
             aliases: model_aliases,
             history,
             events: Vec::new(),
@@ -283,6 +299,7 @@ impl Conversation {
         self.active_plan = Some(candidate.plan);
         self.projection_run = 0;
         self.worker = Some(candidate.worker);
+        self.bridge = candidate.bridge;
         self.model_aliases = candidate.aliases;
         if self.frontend == e_tui::FrontendKind::Pi {
             self.ports.history = candidate.history;
@@ -379,6 +396,18 @@ impl Conversation {
                 self.error(format!("Draft not sent: {error}"));
             }
             scheduler.request(DirtyReason::Interactive, Instant::now());
+        }
+        if self.bridge.is_some() && actions.iter().any(changes_pi_session) {
+            match self.local.lease.has_unsettled_tasks().await {
+                Ok(false) => self.delegation.drop_receiver(),
+                result => {
+                    actions.retain(|action| !changes_pi_session(action));
+                    self.error(match result {
+                        Ok(_) => "Unsettled application tasks or results block native branch changes and reload; inspect /tasks".into(),
+                        Err(error) => format!("Could not check application tasks before changing Pi resources: {error}"),
+                    });
+                }
+            }
         }
         for action in &mut actions {
             if let e_tui::UiAction::PersistConfig(config) = action {
@@ -991,6 +1020,7 @@ impl Conversation {
         event: Event,
         size: TerminalSize,
         settings: Settings<'_>,
+        options: &LaunchOptions,
         scheduler: &mut FrameScheduler,
     ) -> Result<bool, String> {
         let Settings {
@@ -1055,7 +1085,7 @@ impl Conversation {
             state.app_task_action.take()
         };
         if let Some(action) = task_action {
-            match self.local.task_command(action).await {
+            match self.app_task_command(action, options).await {
                 Ok(message) => self.state.lock().unwrap().push_system_message(message),
                 Err(error) => self.error(error.to_string()),
             }
@@ -1126,6 +1156,8 @@ impl Conversation {
         self.error(error.clone());
         self.failure = Some(error);
         self.failed = true;
+        self.bridge = None;
+        self.delegation.stop();
         if let Some(worker) = &self.worker {
             worker.request_shutdown();
         }
@@ -1155,6 +1187,8 @@ impl Conversation {
     }
 
     async fn shutdown(mut self) -> WorkerCleanup {
+        self.bridge = None;
+        self.delegation.stop();
         self.ports.shell.shutdown().await;
         if let Some(mut candidate) = self.candidate.take() {
             let _ = candidate.worker.shutdown().await;
@@ -1166,13 +1200,25 @@ impl Conversation {
             },
             None => Ok(()),
         };
+        self.delegation.shutdown().await;
+        let recovery = self.local.lease.recover_tasks().await.map_err(|error| {
+            e_runtime::RuntimeError::new(
+                e_runtime::RuntimeErrorKind::Uncertain,
+                format!("Could not reconcile application tasks on close: {error}"),
+            )
+        });
         let history = Arc::clone(&self.ports.history);
         let _ = tokio::task::spawn_blocking(move || history.lock().unwrap().shutdown()).await;
         if let Some(artifact) = self.artifact {
             artifact.cleanup().await;
         }
-        result
+        result.and(recovery.map(|_| ()))
     }
+}
+
+fn changes_pi_session(action: &e_tui::UiAction) -> bool {
+    matches!(action, e_tui::UiAction::Agent(request) if matches!(request.unwrapped(), AgentRequest::Command { line, .. }
+        if matches!(line.split_whitespace().next(), Some("/fork" | "/clone" | "/reload"))))
 }
 
 type WorkerCleanup = Result<(), e_runtime::RuntimeError>;
@@ -1189,6 +1235,8 @@ enum Inbound {
     Worker(Option<e_tui::runtime::sessions::SessionEnvelope<SessionWorkerEvent>>),
     Native(Option<e_runtime::RuntimeEvent>),
     Effect(EffectResult),
+    TaskBridge(delegation::Request),
+    TaskProgress(delegation::Progress),
     Candidate {
         epoch: u64,
         inbound: Option<Box<Inbound>>,
@@ -1209,6 +1257,8 @@ async fn next_inbound(conversations: &mut [Conversation]) -> (SessionId, Inbound
         }, if first.candidate.is_some() => (first.id, value),
         value = first.ports.shell.next() => (first.id, Inbound::Effect(value)),
         value = first.ports.paste_files.next() => (first.id, Inbound::Effect(value)),
+        value = async { first.bridge.as_mut().expect("guarded bridge").recv().await }, if first.bridge.is_some() => (first.id, Inbound::TaskBridge(value)),
+        value = first.delegation.next() => (first.id, Inbound::TaskProgress(value)),
         value = Box::pin(next_inbound(rest)) => value,
     }
 }
@@ -1483,6 +1533,8 @@ pub(super) async fn run_frontend(
                     Inbound::Effect(result) => {
                         RuntimeController::apply_effect_result(result, &slot.state, Instant::now());
                     }
+                    Inbound::TaskBridge(request) => slot.bridge_request(request, &options).await,
+                    Inbound::TaskProgress(progress) => slot.task_progress(progress).await,
                 }
                 if let Some(creation) = workspace.pending().filter(|creation| slot.failed && creation.session() == id) {
                     let reason = slot.failure.as_deref().unwrap_or("unknown failure");
@@ -1562,7 +1614,7 @@ pub(super) async fn run_frontend(
                     let cancelled = matches!(&event, Event::Key(key) if key.code == KeyCode::Esc && key.kind != KeyEventKind::Release)
                         && slot.cancel_switch(&mut cleanup);
                     if !focus_changed && !cancelled {
-                        match Box::pin(slot.terminal(event, size, Settings { config: &mut config, themes: &mut themes, theme: &mut theme }, &mut scheduler)).await {
+                        match Box::pin(slot.terminal(event, size, Settings { config: &mut config, themes: &mut themes, theme: &mut theme }, &options, &mut scheduler)).await {
                             Ok(true) => close = Some(target),
                             Err(error) => slot.fail(error),
                             _ => {}

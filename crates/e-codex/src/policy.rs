@@ -57,11 +57,15 @@ impl ChildPolicy {
         params["approvalPolicy"] = json!("never");
         params["approvalsReviewer"] = json!("user");
         params["ephemeral"] = json!(true);
-        if self.mode == SandboxMode::WorkspaceWrite {
-            params["config"] = json!({"sandbox_workspace_write":{
+        params["config"] = match self.mode {
+            SandboxMode::ReadOnly => json!({
+                "web_search": "disabled", "mcp_servers": {},
+                "features.multi_agent": false, "features.apps": false, "features.plugins": false
+            }),
+            SandboxMode::WorkspaceWrite => json!({"sandbox_workspace_write":{
                 "writable_roots":[],"network_access":false,"exclude_tmpdir_env_var":true,"exclude_slash_tmp":true
-            }});
-        }
+            }}),
+        };
     }
 
     pub(crate) fn confirm_thread(&self, reply: &Value) -> Result<(), RuntimeError> {

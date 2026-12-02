@@ -329,7 +329,7 @@ impl Actor {
             resume: if persistent { available("Exact thread and verified workspace; persisted native thread required") } else { Support::Unsupported },
             history_export: if persistent { available("Idle persisted branch; bounded finalized text only") } else { Support::Unsupported },
             approvals: if self.command_approvals && persistent { available("Explicit one-time commands and patches; supported permissions for this turn only") } else { unqualified("Complete review is disabled for this binding") },
-            questions: available("Non-secret questions only"),
+            questions: if persistent { available("Non-secret questions only") } else { Support::Unsupported },
             host_tools: unqualified("Dynamic registration and callbacks are unqualified"),
             native_child_observation: unqualified("Native-child liveness and identity have not been qualified"),
             ..Capabilities::default()
@@ -793,8 +793,8 @@ impl Actor {
                 })
                 && self.pending.is_none()
                 && self.interrupt.is_none()
-                && (method == "item/tool/requestUserInput"
-                    || (self.command_approvals && self.child_policy.is_none()))
+                && self.child_policy.is_none()
+                && (method == "item/tool/requestUserInput" || self.command_approvals)
         }) {
             self.next_interaction = self
                 .next_interaction

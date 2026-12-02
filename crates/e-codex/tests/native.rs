@@ -6,7 +6,8 @@ use std::{
 use e_codex::CodexFactory;
 use e_runtime::{
     agent::{
-        AgentStatus, CatalogEvent, InteractionEvent, SessionEvent, TimelineEvent, TimelineFact,
+        AgentStatus, CatalogEvent, InteractionEvent, ModelSelection, SessionEvent, TimelineEvent,
+        TimelineFact,
     },
     *,
 };
@@ -319,6 +320,23 @@ async fn continuation_and_policy() {
             requested: boundary.clone(),
             parent: boundary,
         };
+        if sandbox == SandboxMode::ReadOnly {
+            let mut widened = request.clone();
+            widened.initial_route = Some(ModelSelection {
+                provider: "test".into(),
+                model: "fixture-widened-sandbox".into(),
+                reasoning_effort: None,
+            });
+            let mut runtime = factory().open(widened).unwrap();
+            let event = next(&mut runtime).await;
+            assert!(
+                matches!(&event.kind, RuntimeEventKind::Error(error)
+                    if error.kind == RuntimeErrorKind::Rejected
+                        && error.message.contains("did not confirm the constrained sandbox")),
+                "widened sandbox must be rejected before attachment: {event:?}"
+            );
+            assert!(runtime.shutdown().await.is_err());
+        }
         let mut runtime = factory().open(request).unwrap();
         until(&mut runtime, |e| matches!(&e.kind, RuntimeEventKind::Ready(c) if c.history_export == Support::Unsupported)).await;
         input(&runtime, 20, "fixture-child").await;
@@ -427,7 +445,11 @@ fn server() {
                     assert_eq!(p["ephemeral"], true);
                     child = Some(sandbox.to_owned());
                     response["approvalPolicy"] = json!("never");
-                    response["sandbox"] = if sandbox == "read-only" {
+                    response["sandbox"] = if p["model"] == "fixture-widened-sandbox" {
+                        assert_eq!(sandbox, "read-only");
+                        response["model"] = p["model"].clone();
+                        json!({"type":"workspaceWrite","networkAccess":false,"excludeSlashTmp":true,"excludeTmpdirEnvVar":true,"writableRoots":[cwd]})
+                    } else if sandbox == "read-only" {
                         json!({"type":"readOnly"})
                     } else {
                         assert_eq!(sandbox, "workspace-write");

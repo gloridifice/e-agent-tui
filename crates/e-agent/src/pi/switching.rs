@@ -16,6 +16,7 @@ pub(super) struct Candidate {
     pub source_epoch: u64,
     pub plan: LaunchPlan,
     pub worker: Worker,
+    pub bridge: Option<delegation::Bridge>,
     pub aliases: Option<config::ModelAliasSnapshot>,
     pub history: Arc<std::sync::Mutex<HistoryRecorder>>,
     pub events: Vec<AgentEvent>,
@@ -475,6 +476,7 @@ impl Conversation {
                 Ok(false)
             }
             Ok(Some(log)) => {
+                self.delegation.drop_receiver();
                 if let Some(worker) = self.worker.take() {
                     retire(worker, cleanup);
                 }

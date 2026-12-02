@@ -44,6 +44,8 @@ impl Process {
         let mut cmd = Command::new(executable);
         cmd.args(["app-server", "--listen", "stdio://"])
             .current_dir(cwd)
+            .env_remove("PIE_APP_BRIDGE_URL")
+            .env_remove("PIE_APP_BRIDGE_TOKEN")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // Never mix native diagnostics (which may contain secrets) with frontend events.

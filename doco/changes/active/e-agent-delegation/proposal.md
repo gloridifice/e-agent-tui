@@ -13,7 +13,7 @@ Make cross-agent children application-owned asynchronous tasks, separately compa
 - Keep native and application task origins distinct; expose only supported native controls. /subagent off must not promise control over unqualified native children.
 - Provide explicit per-task cancellation and identity-labelled approval/question routing. Pending child work or result delivery blocks parent /agent switching. No automatic replay after uncertain crash.
 - Shared workspace is explicit and non-isolated; no automatic worktrees, remote execution or process pooling in this change.
-- No test edits, root README edits, completion or archive.
+- Only explicitly authorized fixture changes; no root README edits, completion or archive.
 
 ## Result
 

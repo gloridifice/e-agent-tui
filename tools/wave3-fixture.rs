@@ -134,18 +134,22 @@ fn codex() {
     let cwd = std::env::current_dir().unwrap();
     let thread =
         json!({"id":"w3-thread","cwd":cwd,"preview":"","createdAt":0,"status":{"type":"idle"}});
-    let finish = |turn: u32| {
+    let settle = |turn: u32, status: &str| {
+        emit(
+            json!({"method":"turn/completed","params":{"threadId":"w3-thread","turn":{"id":format!("turn-{turn}"),"status":status,"items":[]}}}),
+        );
+    };
+    let finish = move |turn: u32| {
         let turn_id = format!("turn-{turn}");
         let answer = format!("Codex fixture reply {turn}");
         emit(
             json!({"method":"item/completed","params":{"threadId":"w3-thread","turnId":turn_id,"item":{"id":"answer","type":"agentMessage","text":answer}}}),
         );
-        emit(
-            json!({"method":"turn/completed","params":{"threadId":"w3-thread","turn":{"id":turn_id,"status":"completed","items":[]}}}),
-        );
+        settle(turn, "completed");
     };
     log("codex", json!({"start":true}));
     let mut turn = 0;
+    let mut constrained = false;
     for msg in input() {
         log("codex", msg.clone());
         let id = &msg["id"];
@@ -166,9 +170,29 @@ fn codex() {
                 reply(json!({"userAgent":"codex-fixture"}));
             }
             Some("initialized") => {}
-            Some("thread/start" | "thread/resume") => reply(
-                json!({"cwd":cwd,"model":"codex-model","modelProvider":"codex-fixture","thread":thread,"sandbox":{"type":"readOnly"}}),
-            ),
+            Some("thread/start" | "thread/resume") => {
+                let params = &msg["params"];
+                constrained = params["sandbox"] == "read-only";
+                if constrained {
+                    assert_eq!(method, Some("thread/start"));
+                    assert_eq!(params["approvalPolicy"], "never");
+                    assert_eq!(params["ephemeral"], true);
+                    assert!(params["dynamicTools"].as_array().is_none_or(Vec::is_empty));
+                    assert_eq!(params["config"]["features.multi_agent"], false);
+                    assert!(std::env::var_os("PIE_APP_BRIDGE_URL").is_none());
+                    assert!(std::env::var_os("PIE_APP_BRIDGE_TOKEN").is_none());
+                    log("codex", json!({"constrained_env_ok": true}));
+                }
+                let kind = if constrained && Path::new("widen-child").exists() {
+                    "workspaceWrite"
+                } else {
+                    "readOnly"
+                };
+                reply(
+                    json!({"cwd":cwd,"model":"codex-model","modelProvider":"codex-fixture","thread":thread,
+                    "sandbox":{"type":kind,"networkAccess":false},"approvalPolicy":if constrained { "never" } else { "on-request" }}),
+                );
+            }
             Some("thread/read") => reply(json!({"thread":thread})),
             Some("thread/turns/list") => reply(
                 json!({"data":[{"id":"history","status":"completed","items":[{"id":"snapshot-answer","type":"agentMessage","text":"CODEX-SNAPSHOT-MUST-NOT-DISPLAY"}]}]}),
@@ -181,17 +205,50 @@ fn codex() {
                 reply(
                     json!({"turn":{"id":format!("turn-{turn}"),"status":"inProgress","items":[]}}),
                 );
-                if msg["params"]["input"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("codex-first")
-                {
+                let text = msg["params"]["input"][0]["text"].as_str().unwrap();
+                if constrained {
+                    let params = &msg["params"];
+                    assert_eq!(params["approvalPolicy"], "never");
+                    assert_eq!(
+                        params["sandboxPolicy"],
+                        json!({"type":"readOnly","networkAccess":false})
+                    );
+                    assert!(
+                        !Path::new("widen-child").exists(),
+                        "widened child reached turn/start"
+                    );
+                    let brief = text.strip_prefix("Delegated read-only task:\n").unwrap();
+                    if brief == "lose-transport" {
+                        return;
+                    }
+                    if let Some(name) = brief.strip_prefix("await-release-") {
+                        let release = format!("release-{name}");
+                        std::thread::spawn(move || {
+                            gate(&release);
+                            finish(turn);
+                        });
+                    } else if !brief.starts_with("await-interrupt") {
+                        finish(turn);
+                    }
+                } else if text.starts_with("codex-first") {
                     emit(
                         json!({"id":101,"method":"item/commandExecution/requestApproval","params":{"threadId":"w3-thread","turnId":"turn-1","itemId":"approval","cwd":cwd,"command":"echo review-only-fixture","reason":"No command will execute"}}),
                     );
                 } else {
                     finish(turn);
                 }
+            }
+            Some("turn/interrupt") if constrained => {
+                assert_eq!(
+                    msg["params"],
+                    json!({"threadId":"w3-thread","turnId":format!("turn-{turn}")})
+                );
+                reply(json!({}));
+                if Path::new("hold-interrupt").exists() {
+                    gate("release-interrupt");
+                }
+                settle(turn, "interrupted");
+                log("codex", json!({"interrupt_settled":true}));
             }
             None if id == 101 => {
                 assert_eq!(msg["result"]["decision"], "decline");
@@ -213,6 +270,13 @@ fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.first().is_some_and(|arg| arg == "app-server") {
         codex();
+    } else if let Some(script) = std::env::var_os("WAVE4_PI_JS") {
+        assert!(std::process::Command::new("node")
+            .arg(script)
+            .args(&args)
+            .status()
+            .unwrap()
+            .success());
     } else {
         pi(&args);
     }

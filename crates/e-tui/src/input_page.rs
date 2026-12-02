@@ -103,6 +103,12 @@ impl InputPageSession {
         Self::new(InputPage::Model(ModelPage::loading()))
     }
 
+    pub fn model_catalog() -> Self {
+        let mut model = ModelPage::loading();
+        model.read_only = true;
+        Self::new(InputPage::Model(model))
+    }
+
     pub fn compaction_model() -> Self {
         let mut model = ModelPage::loading();
         model.for_compaction = true;
@@ -156,7 +162,7 @@ impl InputPageSession {
     }
 
     pub fn handle_key(&mut self, key: &KeyEvent, config: &mut Config) -> PageOutcome {
-        let key = if matches!(self.page, InputPage::Model(_)) {
+        let key = if matches!(&self.page, InputPage::Model(model) if !model.read_only) {
             config.key_mapping.model_input(key)
         } else {
             config.key_mapping.input(self.key_scope(), key)
@@ -192,6 +198,7 @@ impl InputPageSession {
             },
             InputPage::Model(model) => match key {
                 Command(Action::Back | Action::Close) => PageOutcome::close(),
+                _ if model.read_only => PageOutcome::default(),
                 Command(Action::Confirm) => model.activate(&mut self.focus, config),
                 MappedKey::MarkModel(letter) => model.mark(letter, &self.focus, config),
                 MappedKey::SelectModel(letter) => model.select_mark(letter, config),

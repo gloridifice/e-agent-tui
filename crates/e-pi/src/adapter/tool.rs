@@ -1,12 +1,12 @@
 //! Pi tool projection and Preview helpers.
 
 use crate::protocol::RpcRecord;
-use e_tui::{
+use e_runtime::{
     agent::{
         timeline::TimelineFact,
         tool::{ActivityState, ToolActivity, ToolCapability, ToolReference},
     },
-    preview::{
+    tool_data::{
         LineSelection, MutationDiff, MutationHunk, ToolMetrics, ToolPreview, ToolPreviewPrimary,
     },
 };
@@ -27,8 +27,8 @@ pub(super) struct PreparingTool {
 }
 
 fn preparation(tool: &PreparingTool, state: ActivityState) -> AdapterOutput {
-    AdapterOutput::event(e_tui::AgentEvent::Timeline(
-        e_tui::agent::TimelineEvent::Append(e_tui::agent::timeline::TimelineRecord {
+    AdapterOutput::event(e_runtime::AgentEvent::Timeline(
+        e_runtime::agent::TimelineEvent::Append(e_runtime::agent::timeline::TimelineRecord {
             sequence: None,
             time_ms: None,
             surface: None,

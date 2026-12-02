@@ -3,7 +3,7 @@
 > Status: Current
 > Authority: DSH profile setup, bridge deployment, and upgrade workflow. Exact setup state and launcher behavior remain governed by [current contracts](../specs/dsh-bridge.md#deployment), source, and tests.
 
-`dshe.exe` embeds the production bridge package and canonical protocol contract at build time. The bridge runs inside a dedicated DSH profile named `e`; replacing files in the repository does not update that deployed copy or a running DSH service.
+`eagent` embeds the production bridge package and canonical protocol contract at build time. The bridge runs inside a dedicated DSH profile named `e`; replacing files in the repository does not update that deployed copy or a running DSH service.
 
 ## DSH home and profiles
 
@@ -11,7 +11,7 @@ A non-empty `DSH_HOME` selects the DSH home. When it is unset, empty, or whitesp
 
 The relevant profiles are:
 
-- `e` — the profile provisioned and launched by `dshe`.
+- `e` — the profile provisioned and launched by `eagent --agent dsh`.
 - `web` — an optional development profile supported by the mount script.
 - `dshe` — the legacy dedicated profile name.
 
@@ -23,17 +23,17 @@ The normal source-install and update flow is:
 
 ```powershell
 node tools/sync-release-assets.mjs   # required after changing bridge/
-cargo install --path crates/e-dsh --locked
-dshe setup
+cargo install --path crates/e-agent --locked
+eagent dsh setup
 ```
 
-`dshe setup` checks that pnpm is executable before modifying the profile, materializes the embedded bridge, registers it in the profile, runs the DSH plugin installer, validates the installation, and only then records successful setup. Restart any running DSH service after setup so it loads the new bridge.
+`eagent dsh setup` checks that pnpm is executable before modifying the profile, materializes the embedded bridge, registers it in the profile, runs the DSH plugin installer, validates the installation, and only then records successful setup. Restart any running DSH service after setup so it loads the new bridge.
 
 Use this packaged flow when validating the bridge embedded in the executable. It does not depend on the source checkout after installation.
 
 ## Development mount
 
-For faster bridge iteration without rebuilding `dshe`, mirror the checkout into a selected profile:
+For faster bridge iteration without rebuilding `eagent`, mirror the checkout into a selected profile:
 
 ```powershell
 .\tools\mount-bridge.ps1 -Profile e    # or: -Profile web
@@ -46,12 +46,12 @@ Keep `tools/mount-bridge.ps1` compatible with Windows PowerShell 5.1. PowerShell
 
 ## Setup readiness
 
-Successful setup is recorded at `%DSH_HOME%\profiles\e\.dshe-setup.json`. The record identifies the setup schema, profile, embedded bridge digest, and wire protocol. Normal `dshe` startup checks that the record matches the executable and that required profile structure still exists before starting DSH or entering the terminal.
+Successful setup is recorded at `%DSH_HOME%\profiles\e\.dshe-setup.json`. The record identifies the setup schema, profile, embedded bridge digest, and wire protocol. On the first eligible send, `eagent` checks that the record matches the executable and that the required profile structure exists before acquiring the service. Opening and closing a detached DSH pane does not check the setup or start DSH.
 
 A missing, outdated, malformed, or structurally damaged setup is repaired by rerunning:
 
 ```powershell
-dshe setup
+eagent dsh setup
 ```
 
 Then restart DSH. Do not hand-edit the setup record.

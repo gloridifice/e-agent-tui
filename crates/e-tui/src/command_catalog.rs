@@ -4,12 +4,7 @@
 //! fuzzy ranking, and argument-completion metadata. It does not depend on
 //! input state, application state, pages, copy mode, or async senders.
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandDescriptor {
-    pub name: String,
-    pub description: String,
-    pub input_hint: Option<String>,
-}
+pub use e_runtime::agent::CommandDescriptor;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewMode {
@@ -52,6 +47,7 @@ pub enum CommandAction {
     History,
     PromptMacro,
     Side,
+    Agent,
     Quit,
 }
 
@@ -213,6 +209,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         subcommands: HISTORY_SUBCOMMANDS,
         default_subcommand: Some(FixedSubcommandAction::HistoryShow),
     },
+    command!("agent", "command.agent.description", None, None, Agent),
     command!("exit", "command.quit.description", None, None, Quit),
     command!("q", "command.quit.description", None, None, Quit),
     command!("quit", "command.quit.description", None, None, Quit),

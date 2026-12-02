@@ -1,0 +1,139 @@
+#![deny(clippy::significant_drop_in_scrutinee)]
+
+mod backends;
+mod command_port;
+mod composer_artifacts;
+mod dsh;
+mod local_conversation;
+mod pi;
+mod transcript;
+
+use anyhow::{bail, Context};
+use e_agent::storage::{ArtifactId, ConversationId, Store};
+use e_runtime::BackendId;
+
+const HELP: &str = "eagent [--state-dir <path>] [--agent pi|dsh|codex|antigravity] [native options]\n\n\
+    Pi (default): --cwd <dir>, --approve | --no-approve, --pi <executable>\n\
+    DSH:         --url <ws-url>\n\
+    Codex:       --cwd <dir>, --executable <absolute path>\n\
+    Antigravity: --cwd <dir>, --executable <absolute path> (prompt handling unavailable)\n\n\
+    --state-dir <absolute path>  Override the private application storage root\n\n\
+    Recent conversations: eagent [--state-dir <path>] resume\n\
+    Open an e conversation: eagent [--state-dir <path>] resume <e-id>\n\
+                            eagent [--state-dir <path>] --resume|-r <e-id>\n\n\
+    History: eagent [--state-dir <path>] history list [after-id]\n\
+             eagent [--state-dir <path>] history read|index|guidance|pending|pastes <conversation-id>\n\
+             eagent [--state-dir <path>] history paste <conversation-id> <artifact-id>\n\n\
+    Maintenance: eagent dsh setup | eagent dsh clean";
+
+fn main() -> anyhow::Result<()> {
+    // Nested frontend reducers and render state need more than the Windows
+    // process entry thread's default stack, particularly in debug builds.
+    std::thread::Builder::new()
+        .name("eagent-main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run)?
+        .join()
+        .map_err(|_| anyhow::anyhow!("application thread panicked"))?
+}
+
+#[tokio::main]
+async fn run() -> anyhow::Result<()> {
+    let mut args = std::env::args().skip(1).peekable();
+    let state_dir = if args.peek().is_some_and(|arg| arg == "--state-dir") {
+        args.next();
+        Some(std::path::PathBuf::from(
+            args.next()
+                .context("--state-dir requires an absolute path")?,
+        ))
+    } else {
+        None
+    };
+    if args
+        .peek()
+        .is_some_and(|arg| matches!(arg.as_str(), "resume" | "--resume" | "-r"))
+    {
+        let verb = args.next().unwrap();
+        let Some(id) = args.next() else {
+            if verb != "resume" {
+                bail!("{verb} requires an e conversation ID");
+            }
+            for item in Store::open(state_dir).await?.recent().await? {
+                println!("{}", serde_json::to_string(&item)?);
+            }
+            return Ok(());
+        };
+        if args.next().is_some() {
+            bail!("resume accepts only an e conversation ID");
+        }
+        return pi::entry(
+            BackendId::Pi,
+            Vec::new(),
+            state_dir,
+            Some(ConversationId::parse(&id)?),
+        )
+        .await;
+    }
+    if args.peek().is_some_and(|arg| arg == "history") {
+        args.next();
+        let args: Vec<_> = args.collect();
+        return match args.as_slice() {
+            [command] if command == "list" => transcript::list(&Store::open(state_dir).await?, None).await,
+            [command, id] if command == "list" => transcript::list(&Store::open(state_dir).await?, Some(ConversationId::parse(id)?)).await,
+            [command, id] if command == "read" => transcript::read(&Store::open(state_dir).await?, ConversationId::parse(id)?).await,
+            [command, id] if command == "index" || command == "guidance" => {
+                transcript::index(&Store::open(state_dir).await?, ConversationId::parse(id)?, command == "guidance").await
+            }
+            [command, id] if command == "pending" => {
+                transcript::pending(&Store::open(state_dir).await?, ConversationId::parse(id)?).await
+            }
+            [command, id] if command == "pastes" => {
+                transcript::pastes(&Store::open(state_dir).await?, ConversationId::parse(id)?).await
+            }
+            [command, id, artifact] if command == "paste" => {
+                transcript::paste(&Store::open(state_dir).await?, ConversationId::parse(id)?, ArtifactId::parse(artifact)?).await
+            }
+            _ => bail!("expected `history list [after-id]`, `history read|index|guidance|pending|pastes <conversation-id>`, or `history paste <conversation-id> <artifact-id>`"),
+        };
+    }
+    if args.peek().is_some_and(|value| value == "dsh") {
+        if state_dir.is_some() {
+            bail!("--state-dir does not apply to DSH maintenance");
+        }
+        args.next();
+        let command = args
+            .next()
+            .context("expected `eagent dsh setup` or `eagent dsh clean`")?;
+        if !matches!(command.as_str(), "setup" | "clean") || args.next().is_some() {
+            bail!("expected `eagent dsh setup` or `eagent dsh clean`");
+        }
+        return dsh::entry(vec![command]);
+    }
+    let mut agent = None;
+    let mut native = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--agent" {
+            if agent.is_some() {
+                bail!("--agent may only be supplied once");
+            }
+            agent = Some(args.next().context("--agent requires a backend")?);
+        } else {
+            native.push(arg);
+        }
+    }
+    let agent = agent.as_deref().unwrap_or(BackendId::Pi.name());
+    let backend = BackendId::from_name(agent)
+        .with_context(|| format!("unknown backend `{agent}`\n\n{HELP}"))?;
+    match native.as_slice() {
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("{HELP}");
+            return Ok(());
+        }
+        [flag] if flag == "--version" || flag == "-V" => {
+            println!("eagent {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => {}
+    }
+    pi::entry(backend, native, state_dir, None).await
+}

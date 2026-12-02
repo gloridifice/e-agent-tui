@@ -2,9 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-use e_tui::{
+use e_runtime::{
     agent::ModelSelection,
-    runtime::sessions::{SidePreparationResult, SideSessionKind, SideSessionSeed},
+    side::{SidePreparationResult, SideSessionKind, SideSessionSeed},
 };
 use serde::Deserialize;
 

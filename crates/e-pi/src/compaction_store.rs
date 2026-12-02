@@ -1,7 +1,7 @@
 //! Shared user-wide compaction route; no session or project state.
 use std::{io::Write, path::Path};
 
-use e_tui::config::CompactionModel;
+use e_runtime::CompactionModel;
 
 pub fn load(path: &Path) -> Result<Option<CompactionModel>, String> {
     let text = match std::fs::read_to_string(path) {

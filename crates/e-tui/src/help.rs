@@ -152,7 +152,6 @@ pub(crate) fn markdown(config: &crate::Config) -> String {
             (Scope::Page, Some("help.context.page")),
             (Scope::PageEdit, Some("help.context.page_edit")),
             (Scope::PageChoice, Some("help.context.page_choice")),
-            (Scope::PageResume, Some("help.context.resume")),
             (Scope::PageQuestion, Some("help.context.question")),
             (Scope::PageQuestionEdit, Some("help.context.question_edit")),
             (Scope::Approval, Some("help.context.approval")),
@@ -179,6 +178,7 @@ pub(crate) fn markdown(config: &crate::Config) -> String {
         "help.mouse_copy",
         "help.mouse_resize",
         "help.side_sessions",
+        "help.e_resume",
         "help.config",
     ] {
         output.push_str("- ");

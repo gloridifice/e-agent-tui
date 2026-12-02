@@ -1,0 +1,311 @@
+use std::{fmt, path::PathBuf};
+
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
+
+use crate::{agent::ModelSelection, AgentEvent, AgentRequest};
+
+/// No periodic wakeup when the worker has no pending deadline.
+pub async fn wait_for_deadline(deadline: Option<std::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BackendId {
+    Pi,
+    Dsh,
+    Codex,
+    Antigravity,
+}
+
+impl BackendId {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Pi => "pi",
+            Self::Dsh => "dsh",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Pi, Self::Dsh, Self::Codex, Self::Antigravity]
+            .into_iter()
+            .find(|backend| backend.name() == name)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Binding {
+    pub instance: u64,
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OperationId(pub u64);
+
+#[derive(Debug, Clone)]
+pub struct LaunchRequest {
+    pub binding: Binding,
+    pub cwd: PathBuf,
+    /// Adapter-owned token, meaningful only with the named backend.
+    pub continuation: Option<NativeContinuation>,
+    pub initial_route: Option<ModelSelection>,
+    /// Native settings remain authoritative; never lower the approval boundary.
+    pub policy: LaunchPolicy,
+    pub host_tools: Vec<HostTool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeContinuation {
+    pub backend: BackendId,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LaunchPolicy {
+    #[default]
+    NativeDefault,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostTool {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema for the application-owned arguments.
+    pub input_schema: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostToolRequest {
+    pub call_id: String,
+    pub run_id: String,
+    pub name: String,
+    pub arguments_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostToolResponse {
+    pub call_id: String,
+    pub run_id: String,
+    pub result: Result<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Support {
+    /// Not implemented in this adapter.
+    #[default]
+    Unsupported,
+    /// Implemented, but not available on this live binding.
+    Unavailable(String),
+    /// Available within the listed constraints, if any.
+    Available { constraints: Vec<String> },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub resume: Support,
+    pub history_export: Support,
+    pub handoff: Support,
+    pub steering: Support,
+    pub questions: Support,
+    pub approvals: Support,
+    pub native_child_observation: Support,
+    pub native_child_control: Support,
+    pub host_tools: Support,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeErrorKind {
+    Unsupported,
+    Rejected,
+    Transport,
+    Cancelled,
+    Uncertain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeError {
+    pub kind: RuntimeErrorKind,
+    pub message: String,
+}
+
+impl RuntimeError {
+    pub fn new(kind: RuntimeErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RuntimeError {}
+
+#[derive(Debug, Clone)]
+pub enum RuntimeCommand {
+    Agent(AgentRequest),
+    HostToolResponse(HostToolResponse),
+}
+
+#[derive(Debug, Clone)]
+pub struct CommandEnvelope {
+    pub operation: OperationId,
+    pub command: RuntimeCommand,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeEvent {
+    pub binding: Binding,
+    /// None for unsolicited updates; causal replies retain their operation ID.
+    pub operation: Option<OperationId>,
+    pub kind: RuntimeEventKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum RuntimeEventKind {
+    Agent(AgentEvent),
+    Ready(Capabilities),
+    CapabilitiesChanged(Capabilities),
+    HostTool(HostToolRequest),
+    Error(RuntimeError),
+}
+
+/// Factory validation is synchronous; native startup belongs in the spawned
+/// worker. Readiness is sent only after authoritative initialization.
+pub trait RuntimeFactory: Send + Sync {
+    fn backend(&self) -> BackendId;
+    fn open(&self, launch: LaunchRequest) -> Result<RuntimeHandle, RuntimeError>;
+}
+
+pub const COMMAND_CAPACITY: usize = 64;
+pub const EVENT_CAPACITY: usize = 256;
+
+pub struct RuntimeHandle {
+    binding: Binding,
+    commands: mpsc::Sender<CommandEnvelope>,
+    events: mpsc::Receiver<RuntimeEvent>,
+    stop: watch::Sender<bool>,
+    task: Option<JoinHandle<Result<(), RuntimeError>>>,
+}
+
+impl RuntimeHandle {
+    pub fn binding(&self) -> Binding {
+        self.binding
+    }
+
+    pub fn command_sender(&self) -> mpsc::Sender<CommandEnvelope> {
+        self.commands.clone()
+    }
+
+    pub async fn recv(&mut self) -> Option<RuntimeEvent> {
+        self.events.recv().await
+    }
+
+    pub fn try_recv(&mut self) -> Result<RuntimeEvent, mpsc::error::TryRecvError> {
+        self.events.try_recv()
+    }
+
+    pub fn request_shutdown(&self) {
+        self.stop.send_replace(true);
+    }
+
+    pub async fn shutdown(&mut self) -> Result<(), RuntimeError> {
+        self.request_shutdown();
+        if let Some(task) = &mut self.task {
+            let result = task.await;
+            self.task = None;
+            result.map_err(|err| {
+                RuntimeError::new(
+                    RuntimeErrorKind::Uncertain,
+                    format!("Runtime cleanup task failed: {err}"),
+                )
+            })?
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for RuntimeHandle {
+    fn drop(&mut self) {
+        self.request_shutdown();
+    }
+}
+
+pub struct RuntimeEndpoint {
+    pub commands: mpsc::Receiver<CommandEnvelope>,
+    pub shutdown: watch::Receiver<bool>,
+    pub events: RuntimeEventSender,
+}
+
+#[derive(Clone)]
+pub struct RuntimeEventSender {
+    binding: Binding,
+    events: mpsc::Sender<RuntimeEvent>,
+    shutdown: watch::Receiver<bool>,
+}
+
+impl RuntimeEventSender {
+    pub async fn send(
+        &self,
+        operation: Option<OperationId>,
+        kind: RuntimeEventKind,
+    ) -> Result<(), RuntimeError> {
+        let mut stop = self.shutdown.clone();
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|stop| *stop) => Err(RuntimeError::new(RuntimeErrorKind::Cancelled, "Runtime is shutting down")),
+            result = self.events.send(RuntimeEvent { binding: self.binding, operation, kind }) => result.map_err(|_| RuntimeError::new(RuntimeErrorKind::Cancelled, "Runtime event receiver closed")),
+        }
+    }
+}
+
+/// Spawn in an active Tokio runtime. The worker must observe shutdown even
+/// during native waits, and must clean up resources before returning.
+pub fn spawn_runtime<F, Fut>(binding: Binding, run: F) -> RuntimeHandle
+where
+    F: FnOnce(RuntimeEndpoint) -> Fut,
+    Fut: std::future::Future<Output = Result<(), RuntimeError>> + Send + 'static,
+{
+    let (commands, command_rx) = mpsc::channel(COMMAND_CAPACITY);
+    let (event_tx, events) = mpsc::channel(EVENT_CAPACITY);
+    let (stop, shutdown) = watch::channel(false);
+    let event_sender = RuntimeEventSender {
+        binding,
+        events: event_tx,
+        shutdown: shutdown.clone(),
+    };
+    let endpoint = RuntimeEndpoint {
+        commands: command_rx,
+        shutdown,
+        events: event_sender.clone(),
+    };
+    let future = run(endpoint);
+    let task = tokio::spawn(async move {
+        let result = future.await;
+        if let Err(error) = &result {
+            let _ = event_sender
+                .send(None, RuntimeEventKind::Error(error.clone()))
+                .await;
+        }
+        result
+    });
+    RuntimeHandle {
+        binding,
+        commands,
+        events,
+        stop,
+        task: Some(task),
+    }
+}

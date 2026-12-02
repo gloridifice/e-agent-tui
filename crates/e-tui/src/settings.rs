@@ -169,19 +169,6 @@ pub static ITEMS: &[ItemDef] = &[
     },
     ItemDef {
         category: 1,
-        key: "remember_last_session",
-        label: "settings.item.remember_last_session.label",
-        desc: "settings.item.remember_last_session.desc",
-        kind: ItemKind::Choice {
-            options: BOOL_OPTIONS,
-        },
-        get: |c| bool_value(c.remember_last_session),
-        apply: |c, v| {
-            c.remember_last_session = v == "on";
-        },
-    },
-    ItemDef {
-        category: 1,
         key: "language",
         label: "settings.item.language.label",
         desc: "settings.item.language.desc",
@@ -218,6 +205,19 @@ pub static ITEMS: &[ItemDef] = &[
         apply: |c, v| {
             if let Ok(n) = v.parse() {
                 c.paste_placeholder_chars = n;
+            }
+        },
+    },
+    ItemDef {
+        category: 1,
+        key: "paste_file_bytes",
+        label: "settings.item.paste_file_bytes.label",
+        desc: "settings.item.paste_file_bytes.desc",
+        kind: ItemKind::Input,
+        get: |c| c.paste_file_bytes.to_string(),
+        apply: |c, v| {
+            if let Ok(n) = v.parse() {
+                c.paste_file_bytes = n;
             }
         },
     },

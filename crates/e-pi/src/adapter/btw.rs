@@ -2,7 +2,7 @@
 
 use super::{AdapterOutput, PiAdapter};
 use crate::protocol::{RpcCommand, RpcRecord};
-use e_tui::agent::{AgentEvent, InteractionEvent};
+use e_runtime::agent::{AgentEvent, InteractionEvent};
 use serde::Deserialize;
 
 pub(super) const COMMAND: &str = "__pie_btw_v1";

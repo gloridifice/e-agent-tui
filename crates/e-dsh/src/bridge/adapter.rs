@@ -1,7 +1,7 @@
 //! Conversion between DSH wire values and kernel-neutral frontend contracts.
 
 use base64::Engine;
-use e_tui::{
+use e_runtime::{
     action::{AgentRequest, PromptInput, PromptPart, QuestionAnswer as UiQuestionAnswer},
     agent::{
         timeline::{
@@ -14,7 +14,7 @@ use e_tui::{
         ModelSelection, Preset, ProxyRoute, Question, QuestionOption, ReasoningEffort,
         SessionEvent, SessionSummary, Skill, TimelineEvent,
     },
-    preview::{LineSelection, MutationHunk, ToolMetrics, ToolPreview, ToolPreviewPrimary},
+    tool_data::{LineSelection, MutationHunk, ToolMetrics, ToolPreview, ToolPreviewPrimary},
 };
 use serde_json::Value;
 
@@ -28,7 +28,7 @@ use crate::protocol::{
 
 fn protocol_mismatch_fatal(detail: &str) -> String {
     format!(
-        "bridge protocol mismatch: {detail}. Update the client and bridge from the same checkout: remount with `tools\\mount-bridge.ps1 -Profile {profile}`, run `dsh plugin --profile {profile} install`, rebuild/reinstall `dshe`, and restart DSH",
+        "bridge protocol mismatch: {detail}. Update the client and bridge from the same checkout: remount with `tools\\mount-bridge.ps1 -Profile {profile}`, run `dsh plugin --profile {profile} install`, rebuild/reinstall `eagent`, and restart DSH",
         profile = crate::dsh_env::PROFILE_NAME,
     )
 }
@@ -201,8 +201,8 @@ pub fn normalize_server_message(message: ServerMessage) -> AgentEvent {
             error,
         } => {
             let operation = match operation.as_deref() {
-                Some("submit") => Some(e_tui::agent::AsapQueueOperation::Submit),
-                Some("clear") => Some(e_tui::agent::AsapQueueOperation::Clear),
+                Some("submit") => Some(e_runtime::agent::AsapQueueOperation::Submit),
+                Some("clear") => Some(e_runtime::agent::AsapQueueOperation::Clear),
                 None => None,
                 Some(other) => {
                     return AgentEvent::Interaction(InteractionEvent::Error {
@@ -237,7 +237,7 @@ fn prompt_to_wire(prompt: PromptInput) -> Vec<WirePromptPart> {
         .collect()
 }
 
-fn image_to_wire(image: e_tui::PromptImage) -> WirePromptImage {
+fn image_to_wire(image: e_runtime::PromptImage) -> WirePromptImage {
     WirePromptImage {
         media_type: image.media_type,
         data: base64::engine::general_purpose::STANDARD.encode(image.data),
@@ -1392,7 +1392,7 @@ mod tests {
             AgentEvent::Interaction(InteractionEvent::Error { code, message })
                 if code == "fatal"
                     && message.contains("bridge protocol mismatch")
-                    && message.contains("dshe")
+                    && message.contains("rebuild/reinstall `eagent`")
         ));
     }
 }

@@ -2,34 +2,29 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use e_tui::{
+use e_runtime::{
     agent::{AuthOutcomeKind, CatalogEvent, InteractionEvent, SessionEvent, TimelineEvent},
-    runtime::{
-        sessions::{
-            SessionEnvelope, SessionId, SideCreation, SidePreparationResult, SideSessionSeed,
-        },
-        RuntimeState,
-    },
-    AgentEvent, AgentRequest,
+    side::{SessionEnvelope, SessionId, SideCreation, SidePreparationResult, SideSessionSeed},
+    spawn_runtime, AgentEvent, AgentRequest, Binding, Capabilities, CommandEnvelope,
+    RuntimeCommand, RuntimeError, RuntimeErrorKind, RuntimeEventKind, RuntimeEventSender,
+    RuntimeHandle, Support,
 };
 use tokio::sync::{mpsc, watch};
 
 use crate::{
     adapter::{AdapterOutput, AUTH_REFRESH_COMMAND},
     auth::{control_from_record, AuthAction, AuthAssets, AuthControl, AuthManager},
-    execution_history_store::HistoryRecorder,
     process::{PiLaunchOptions, PiProcessEvent},
     protocol::RpcCommand,
     session_runtime::PiSessionRuntime,
     side::PreparedSideFile,
-    tips::Availability,
+    Availability,
 };
 
-const CHANNEL_CAPACITY: usize = 256;
+type EventObserver = dyn FnMut(&mut AgentEvent) -> Option<String> + Send;
 
 pub enum SessionWorkerEvent {
     Agent(Box<AgentEvent>),
@@ -45,96 +40,55 @@ pub enum SessionWorkerEvent {
 
 pub struct SessionWorker {
     id: SessionId,
-    requests: mpsc::Sender<AgentRequest>,
+    runtime: RuntimeHandle,
     preparations: mpsc::Sender<SideCreation>,
     retry_config: watch::Sender<bool>,
     cancellation: watch::Sender<Option<SideCreation>>,
-    stop: watch::Sender<bool>,
     events: mpsc::Receiver<SessionEnvelope<SessionWorkerEvent>>,
-    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl SessionWorker {
-    pub fn start(
-        id: SessionId,
-        launch: PiLaunchOptions,
-        state: Arc<Mutex<RuntimeState>>,
-        history: Arc<Mutex<HistoryRecorder>>,
-        error_auto_retry: bool,
-    ) -> Self {
-        Self::start_seeded(id, launch, state, history, error_auto_retry, None)
-    }
-
     pub fn start_seeded(
         id: SessionId,
         launch: PiLaunchOptions,
-        state: Arc<Mutex<RuntimeState>>,
-        history: Arc<Mutex<HistoryRecorder>>,
+        compaction_path: Option<std::path::PathBuf>,
+        observe: impl FnMut(&mut AgentEvent) -> Option<String> + Send + 'static,
         error_auto_retry: bool,
         seed: Option<SideSessionSeed>,
     ) -> Self {
-        let (requests, request_rx) = mpsc::channel(CHANNEL_CAPACITY);
         let (preparations, preparation_rx) = mpsc::channel(1);
         let (retry_config, retry_rx) = watch::channel(error_auto_retry);
         let (cancellation, cancel_rx) = watch::channel(None);
-        let (stop, mut stop_rx) = watch::channel(false);
-        let (event_tx, events) = mpsc::channel(CHANNEL_CAPACITY);
-        let task = tokio::spawn(async move {
-            let prepared = tokio::select! {
-                biased;
-                _ = stop_rx.wait_for(|stop| *stop) => return,
-                prepared = tokio::time::timeout(Duration::from_secs(30), prepare(launch)) => prepared.unwrap_or_else(|_| Err("Pi process startup timed out".into())),
-            };
-            let result = match prepared {
-                Ok((mut runtime, mut auth)) => {
-                    let mut io = WorkerIo {
-                        id,
-                        events: &event_tx,
-                        history,
-                        reported_history_error: None,
-                        pending: VecDeque::new(),
-                    };
-                    let result = tokio::select! {
-                        biased;
-                        _ = stop_rx.wait_for(|stop| *stop) => Ok(()),
-                        result = async {
-                            if let Some(seed) = seed {
-                                tokio::time::timeout(Duration::from_secs(30), initialize_seed(&mut runtime, &mut auth, seed)).await
-                                    .map_err(|_| "Side session initialization timed out".to_owned())??;
-                            }
-                            run(&mut runtime, &mut auth, state, &mut io, WorkerInbox {
-                                requests: request_rx, preparations: preparation_rx, retry_config: retry_rx, cancellation: cancel_rx,
-                            }).await
-                        } => result,
-                    };
-                    auth.shutdown().await;
-                    runtime.process.shutdown().await;
-                    result
-                }
-                Err(error) => Err(error),
-            };
-            if let Err(error) = result {
-                tokio::select! {
-                    biased;
-                    _ = stop_rx.wait_for(|stop| *stop) => {},
-                    _ = event_tx.send(SessionEnvelope { session: id, payload: SessionWorkerEvent::Fatal(error) }) => {},
-                }
-            }
-        });
+        let (event_tx, events) = mpsc::channel(16);
+        let binding = Binding {
+            instance: id.0,
+            epoch: 1,
+        };
+        let runtime = start_runtime(
+            binding,
+            launch,
+            compaction_path,
+            Box::new(observe),
+            seed,
+            SidePorts {
+                preparations: preparation_rx,
+                retry_config: retry_rx,
+                cancellation: cancel_rx,
+                events: event_tx,
+            },
+        );
         Self {
             id,
-            requests,
+            runtime,
             preparations,
             retry_config,
             cancellation,
-            stop,
             events,
-            task: Some(task),
         }
     }
 
-    pub fn requests(&self) -> mpsc::Sender<AgentRequest> {
-        self.requests.clone()
+    pub fn requests(&self) -> mpsc::Sender<CommandEnvelope> {
+        self.runtime.command_sender()
     }
 
     pub fn prepare_side(&self, creation: SideCreation) -> Result<(), String> {
@@ -162,29 +116,146 @@ impl SessionWorker {
     }
 
     pub async fn recv(&mut self) -> Option<SessionEnvelope<SessionWorkerEvent>> {
-        self.events.recv().await
+        loop {
+            tokio::select! {
+                local = self.events.recv(), if !(self.events.is_closed() && self.events.is_empty()) => {
+                    if local.is_some() { return local; }
+                }
+                event = self.runtime.recv() => {
+                    let event = event?;
+                    let payload = match event.kind {
+                        RuntimeEventKind::Agent(value) => SessionWorkerEvent::Agent(Box::new(value)),
+                        RuntimeEventKind::Ready(_) => SessionWorkerEvent::Ready,
+                        RuntimeEventKind::Error(error) if event.operation.is_none() => SessionWorkerEvent::Fatal(error.to_string()),
+                        RuntimeEventKind::Error(error) => SessionWorkerEvent::Agent(Box::new(error_event("pi-request", error.to_string()))),
+                        _ => continue,
+                    };
+                    return Some(SessionEnvelope { session: self.id, payload });
+                }
+            }
+        }
     }
 
     pub fn request_shutdown(&self) {
-        self.stop.send_replace(true);
+        self.runtime.request_shutdown();
     }
 
-    pub async fn shutdown(&mut self) {
-        self.request_shutdown();
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
+    pub async fn shutdown(&mut self) -> Result<(), RuntimeError> {
+        self.runtime.shutdown().await
+    }
+}
+
+struct SidePorts {
+    preparations: mpsc::Receiver<SideCreation>,
+    retry_config: watch::Receiver<bool>,
+    cancellation: watch::Receiver<Option<SideCreation>>,
+    events: mpsc::Sender<SessionEnvelope<SessionWorkerEvent>>,
+}
+
+fn start_runtime(
+    binding: Binding,
+    launch: PiLaunchOptions,
+    compaction_path: Option<std::path::PathBuf>,
+    observe: Box<EventObserver>,
+    seed: Option<SideSessionSeed>,
+    side: SidePorts,
+) -> RuntimeHandle {
+    spawn_runtime(binding, |endpoint| async move {
+        let mut stop_rx = endpoint.shutdown;
+        let prepared = tokio::select! {
+            biased;
+            _ = stop_rx.wait_for(|stop| *stop) => return Ok(()),
+            prepared = tokio::time::timeout(Duration::from_secs(30), prepare(launch, compaction_path)) => prepared.unwrap_or_else(|_| Err("Pi process startup timed out".into())),
+        };
+        let result = match prepared {
+            Ok((mut runtime, mut auth)) => {
+                let mut io = WorkerIo {
+                    id: SessionId(binding.instance),
+                    events: &side.events,
+                    runtime_events: endpoint.events,
+                    observe,
+                    reported_history_error: None,
+                    pending: VecDeque::new(),
+                };
+                let result = tokio::select! {
+                    biased;
+                    _ = stop_rx.wait_for(|stop| *stop) => Ok(()),
+                    result = async {
+                        if let Some(seed) = seed {
+                            tokio::time::timeout(Duration::from_secs(30), initialize_seed(&mut runtime, &mut auth, seed)).await
+                                .map_err(|_| "Side session initialization timed out".to_owned())??;
+                        }
+                        run(&mut runtime, &mut auth, &mut io, WorkerInbox {
+                            requests: endpoint.commands, preparations: side.preparations, retry_config: side.retry_config, cancellation: side.cancellation,
+                        }).await
+                    } => result,
+                };
+                auth.shutdown().await;
+                runtime.process.shutdown().await;
+                result
+            }
+            Err(error) => Err(error),
+        };
+        result.map_err(|message| RuntimeError::new(RuntimeErrorKind::Transport, message))
+    })
+}
+
+/// Default Pi launch without the application's optional second-pane controls.
+#[derive(Default)]
+pub struct PiFactory {
+    pub executable: Option<String>,
+    pub compaction_path: Option<std::path::PathBuf>,
+}
+
+impl e_runtime::RuntimeFactory for PiFactory {
+    fn backend(&self) -> e_runtime::BackendId {
+        e_runtime::BackendId::Pi
+    }
+
+    fn open(&self, launch: e_runtime::LaunchRequest) -> Result<RuntimeHandle, RuntimeError> {
+        let mut options = PiLaunchOptions::for_cwd(launch.cwd);
+        if let Some(executable) = &self.executable {
+            options.executable = executable.clone();
         }
+        options.session = match launch.continuation {
+            Some(value) if value.backend == self.backend() && !value.token.is_empty() => {
+                Some(value.token)
+            }
+            None => None,
+            _ => {
+                return Err(RuntimeError::new(
+                    RuntimeErrorKind::Rejected,
+                    "invalid Pi continuation",
+                ))
+            }
+        };
+        if launch.initial_route.is_some() || !launch.host_tools.is_empty() {
+            return Err(RuntimeError::new(RuntimeErrorKind::Unsupported, "Pi does not expose an initial launch route or application host tools through this factory"));
+        }
+        let (_preparations, preparations) = mpsc::channel(1);
+        let (_retry_config, retry_config) = watch::channel(true);
+        let (_cancellation, cancellation) = watch::channel(None);
+        let (events, _event_rx) = mpsc::channel(1);
+        Ok(start_runtime(
+            launch.binding,
+            options,
+            self.compaction_path.clone(),
+            Box::new(|_| None),
+            None,
+            SidePorts {
+                preparations,
+                retry_config,
+                cancellation,
+                events,
+            },
+        ))
     }
 }
 
-impl Drop for SessionWorker {
-    fn drop(&mut self) {
-        // The detached task retains its resources until asynchronous shutdown finishes.
-        self.stop.send_replace(true);
-    }
-}
-
-async fn prepare(mut launch: PiLaunchOptions) -> Result<(PiSessionRuntime, AuthManager), String> {
+async fn prepare(
+    mut launch: PiLaunchOptions,
+    compaction_path: Option<std::path::PathBuf>,
+) -> Result<(PiSessionRuntime, AuthManager), String> {
     let assets = tokio::task::spawn_blocking(AuthAssets::materialize)
         .await
         .map_err(|error| format!("Pi companion preparation failed: {error}"))?
@@ -192,7 +263,7 @@ async fn prepare(mut launch: PiLaunchOptions) -> Result<(PiSessionRuntime, AuthM
     launch
         .extension_paths
         .push(assets.companion().to_path_buf());
-    let runtime = PiSessionRuntime::spawn(&launch)
+    let runtime = PiSessionRuntime::spawn(&launch, compaction_path)
         .await
         .map_err(|error| error.to_string())?;
     Ok((runtime, AuthManager::new(assets)))
@@ -272,13 +343,14 @@ async fn initialize_seed(
 struct WorkerIo<'a> {
     id: SessionId,
     events: &'a mpsc::Sender<SessionEnvelope<SessionWorkerEvent>>,
-    history: Arc<Mutex<HistoryRecorder>>,
+    runtime_events: RuntimeEventSender,
+    observe: Box<EventObserver>,
     reported_history_error: Option<String>,
     pending: VecDeque<AgentEvent>,
 }
 
 impl WorkerIo<'_> {
-    async fn publish(&self, payload: SessionWorkerEvent) -> Result<(), String> {
+    async fn publish(&mut self, payload: SessionWorkerEvent) -> Result<(), String> {
         self.events
             .send(SessionEnvelope {
                 session: self.id,
@@ -300,21 +372,17 @@ impl WorkerIo<'_> {
         }
         for mut event in output.events {
             let attached = matches!(&event, AgentEvent::Session(SessionEvent::Attached(_)));
-            let recorded = {
-                let mut history = self.history.lock().unwrap();
-                let result = history.observe(&event);
-                history.enrich_resume(&mut event);
-                result
-            };
+            let error = (self.observe)(&mut event);
             self.pending.push_back(event);
-            match recorded {
-                Ok(()) if attached => self.reported_history_error = None,
-                Err(error) if self.reported_history_error.as_ref() != Some(&error) => {
-                    self.reported_history_error = Some(error.clone());
-                    self.pending
-                        .push_back(error_event("history-recording", error));
-                }
-                _ => {}
+            if attached {
+                self.reported_history_error = None;
+            }
+            if let Some(error) =
+                error.filter(|error| self.reported_history_error.as_ref() != Some(error))
+            {
+                self.reported_history_error = Some(error.clone());
+                self.pending
+                    .push_back(error_event("history-recording", error));
             }
         }
         Ok(())
@@ -355,7 +423,7 @@ pub async fn route_auth_action(
 }
 
 struct WorkerInbox {
-    requests: mpsc::Receiver<AgentRequest>,
+    requests: mpsc::Receiver<CommandEnvelope>,
     preparations: mpsc::Receiver<SideCreation>,
     retry_config: watch::Receiver<bool>,
     cancellation: watch::Receiver<Option<SideCreation>>,
@@ -364,7 +432,6 @@ struct WorkerInbox {
 async fn run(
     runtime: &mut PiSessionRuntime,
     auth: &mut AuthManager,
-    state: Arc<Mutex<RuntimeState>>,
     io: &mut WorkerIo<'_>,
     inbox: WorkerInbox,
 ) -> Result<(), String> {
@@ -399,31 +466,48 @@ async fn run(
             history |= matches!(&event, AgentEvent::Timeline(TimelineEvent::Snapshot { .. }));
             commands |= matches!(&event, AgentEvent::Catalog(CatalogEvent::Commands(_)));
             models |= matches!(&event, AgentEvent::Catalog(CatalogEvent::Models { .. }));
-            io.publish(SessionWorkerEvent::Agent(Box::new(event)))
-                .await?;
+            io.runtime_events
+                .send(None, RuntimeEventKind::Agent(event))
+                .await
+                .map_err(|error| error.to_string())?;
         }
         let availability = runtime
             .adapter
             .tip_availability(auth.available_for_session(runtime.adapter.native_session_id()));
         if last_availability.as_ref() != Some(&availability) {
-            io.publish(SessionWorkerEvent::Availability(availability.clone()))
-                .await?;
+            if !io.events.is_closed() {
+                io.publish(SessionWorkerEvent::Availability(availability.clone()))
+                    .await?;
+            }
             last_availability = Some(availability);
         }
         if !initialized && attached && history && commands && models {
             initialized = true;
-            io.publish(SessionWorkerEvent::Ready).await?;
+            let available = || Support::Available {
+                constraints: Vec::new(),
+            };
+            io.runtime_events
+                .send(
+                    None,
+                    RuntimeEventKind::Ready(Capabilities {
+                        resume: available(),
+                        steering: available(),
+                        questions: available(),
+                        ..Capabilities::default()
+                    }),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
         }
-        let deadline = e_tui::reveal::earliest_deadline(
-            e_tui::reveal::earliest_deadline(
-                e_tui::reveal::earliest_deadline(
-                    runtime.adapter.retry_deadline(),
-                    runtime.adapter.mcp_deadline(),
-                ),
-                runtime.side.deadline(),
-            ),
+        let deadline = [
+            runtime.adapter.retry_deadline(),
+            runtime.adapter.mcp_deadline(),
+            runtime.side.deadline(),
             (!initialized).then_some(initialization_deadline),
-        );
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         tokio::select! {
             record = runtime.process.recv() => {
                 let record = match record {
@@ -481,13 +565,16 @@ async fn run(
                     if let Some(creation) = creation.take() { io.publish(SessionWorkerEvent::SidePrepared { creation, result: SidePreparationResult::Cancelled, artifact: None }).await?; }
                 }
             }
-            request = requests.recv() => {
+            request = requests.recv(), if initialized => {
                 let Some(request) = request else { return Ok(()); };
+                let RuntimeCommand::Agent(request_body) = request.command else {
+                    io.runtime_events.send(Some(request.operation), RuntimeEventKind::Error(RuntimeError::new(RuntimeErrorKind::Unsupported, "Pi does not expose application host tools"))).await.map_err(|error| error.to_string())?;
+                    continue;
+                };
+                let request = request_body;
                 if matches!(&request, AgentRequest::AuthGet { .. } | AgentRequest::AuthStart { .. } | AgentRequest::AuthReply { .. } | AgentRequest::AuthOpenUrl { .. } | AgentRequest::AuthCancel) {
-                    let blocked = matches!(&request, AgentRequest::AuthStart { .. }) && {
-                        let state = state.lock().unwrap();
-                        state.session.status != e_tui::SessionStatus::Idle || state.session.working
-                    };
+                    let blocked = matches!(&request, AgentRequest::AuthStart { .. })
+                        && !runtime.adapter.can_change_credentials();
                     if blocked {
                         io.pending.push_back(AgentEvent::Interaction(InteractionEvent::AuthStarted { flow_id: "blocked".into() }));
                         io.pending.push_back(AgentEvent::Interaction(InteractionEvent::AuthFinished { flow_id: "blocked".into(), outcome: AuthOutcomeKind::Failed, message: "Wait for the current Pi turn to finish before changing credentials".into() }));
@@ -505,8 +592,8 @@ async fn run(
                     io.publish(event).await?;
                 }
             }
-            requested = preparations.recv(), if initialized && materializations.is_empty() => {
-                let Some(requested) = requested else { return Ok(()); };
+            requested = preparations.recv(), if initialized && !preparations.is_closed() && materializations.is_empty() => {
+                let Some(requested) = requested else { continue; };
                 if *cancellation.borrow() == Some(requested) { continue; }
                 match runtime.prepare_side(requested.kind(), Instant::now()) {
                     Ok(command) => {
@@ -522,16 +609,16 @@ async fn run(
                     for action in auth.expire_deadlines() { route_auth_action(action, &rpc, &mut io.pending).await?; }
                 }
             }
-            changed = cancellation.changed() => {
-                if changed.is_err() { return Ok(()); }
+            changed = cancellation.changed(), if cancellation.has_changed().is_ok() => {
+                if changed.is_err() { continue; }
                 let cancelled = *cancellation.borrow_and_update();
                 if creation.is_some() && cancelled == creation {
                     if let Some(command) = runtime.side.cancel_command() { let _ = rpc.send(command).await; }
                     if let Some(creation) = creation.take() { io.publish(SessionWorkerEvent::SidePrepared { creation, result: SidePreparationResult::Cancelled, artifact: None }).await?; }
                 }
             }
-            changed = retry_config.changed() => { if changed.is_err() { return Ok(()); } }
-            _ = e_tui::runtime::wait_for_deadline(deadline) => {
+            _ = retry_config.changed(), if retry_config.has_changed().is_ok() => {}
+            _ = e_runtime::wait_for_deadline(deadline) => {
                 if !initialized && Instant::now() >= initialization_deadline {
                     return Err("Pi session initialization timed out before state, history, commands and models were ready".into());
                 }

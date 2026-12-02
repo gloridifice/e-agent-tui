@@ -67,16 +67,30 @@ pub(super) fn render_input_header(
         .as_ref()
         .map(|draft| draft.mode.as_str())
         .or(state.session.current_mode.as_deref())
-        .unwrap_or(state.config.default_mode.as_str());
+        .or_else(|| {
+            state
+                .frontend
+                .has_legacy_controls()
+                .then_some(state.config.default_mode.as_str())
+        });
     let mut left_spans = indicator;
     if state.session.session_id.is_none() {
         left_spans.push(Span::styled(" ", dim));
         left_spans.push(Span::styled(
-            crate::i18n::tr(state.config.language, "common.loading"),
+            crate::i18n::tr(
+                state.config.language,
+                if state.pending_backend.is_some() && !state.starting_backend {
+                    "status.detached"
+                } else {
+                    "common.loading"
+                },
+            ),
             dim,
         ));
     }
-    if !mode.eq_ignore_ascii_case(state.frontend.label()) {
+    if let Some(mode) = mode.filter(|mode| {
+        state.pending_backend.is_none() && !mode.eq_ignore_ascii_case(state.frontend.label())
+    }) {
         left_spans.push(Span::styled(" ", dim));
         left_spans.push(Span::styled(mode.to_owned(), dim));
     }

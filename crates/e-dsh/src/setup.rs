@@ -1,8 +1,8 @@
-//! Self-contained `dshe setup` and the startup readiness gate.
+//! Self-contained `eagent dsh setup` and the startup readiness gate.
 //!
 //! The bridge runtime (package manifest, canonical protocol contract, and
 //! production `bridge/src/*.js` modules) is embedded in this executable at
-//! build time. `dshe setup` materializes that runtime into the dedicated
+//! build time. `eagent dsh setup` materializes that runtime into the dedicated
 //! `dshe` DSH profile, registers the bridge idempotently, installs its
 //! dependencies through `dsh plugin`, and only then records a successful
 //! setup. Normal startup refuses to acquire DSH or touch the terminal until
@@ -97,21 +97,21 @@ impl std::error::Error for SetupError {}
 
 fn read_error(path: &Path, error: std::io::Error) -> SetupError {
     SetupError::new(format!(
-        "Cannot read `{}`: {error}. Check that the file exists and is accessible, then run `dshe setup` again.",
+        "Cannot read `{}`: {error}. Check that the file exists and is accessible, then run `eagent dsh setup` again.",
         path.display()
     ))
 }
 
 fn write_error(path: &Path, error: std::io::Error) -> SetupError {
     SetupError::new(format!(
-        "Cannot write `{}`: {error}. Check the directory permissions and available disk space, then run `dshe setup` again.",
+        "Cannot write `{}`: {error}. Check the directory permissions and available disk space, then run `eagent dsh setup` again.",
         path.display()
     ))
 }
 
 fn parse_error(path: &Path, detail: impl AsRef<str>) -> SetupError {
     SetupError::new(format!(
-        "Cannot update `{}` because it is not in the expected format: {}. Repair or restore that file, then run `dshe setup` again.",
+        "Cannot update `{}` because it is not in the expected format: {}. Repair or restore that file, then run `eagent dsh setup` again.",
         path.display(),
         detail.as_ref()
     ))
@@ -119,7 +119,7 @@ fn parse_error(path: &Path, detail: impl AsRef<str>) -> SetupError {
 
 fn validation_error(profile: &Path, detail: impl AsRef<str>) -> SetupError {
     SetupError::new(format!(
-        "DSH bridge installation is incomplete at {}: {}. Run `dshe setup` again to repair it, then restart any running DSH service before running `dshe`.",
+        "DSH bridge installation is incomplete at {}: {}. Run `eagent dsh setup` again to repair it, then restart any running DSH service before running `eagent --agent dsh`.",
         profile.display(),
         detail.as_ref()
     ))
@@ -222,13 +222,13 @@ pub fn require_ready(home: &Path) -> Result<(), SetupError> {
     match check_setup_status(home) {
         SetupStatus::Ready => Ok(()),
         SetupStatus::Missing => Err(SetupError::new(
-            "DSH bridge setup is missing. Run `dshe setup`, then run `dshe` again.",
+            "DSH bridge setup is missing. Run `eagent dsh setup`, then run `eagent --agent dsh` again.",
         )),
         SetupStatus::Outdated => Err(SetupError::new(
-            "The installed DSH bridge does not match this `dshe` build. Run `dshe setup` to update it, restart any running DSH service, then run `dshe` again.",
+            "The installed DSH bridge does not match this `eagent` build. Run `eagent dsh setup` to update it, restart any running DSH service, then run `eagent --agent dsh` again.",
         )),
         SetupStatus::Damaged => Err(SetupError::new(format!(
-            "DSH bridge setup is incomplete at {}. Run `dshe setup` to repair it, restart any running DSH service, then run `dshe` again.",
+            "DSH bridge setup is incomplete at {}. Run `eagent dsh setup` to repair it, restart any running DSH service, then run `eagent --agent dsh` again.",
             profile_dir(home).display()
         ))),
     }
@@ -300,13 +300,13 @@ fn migrate_legacy_profile(home: &Path) -> Result<bool, SetupError> {
     }
     if !legacy.is_dir() {
         return Err(SetupError::new(format!(
-            "Cannot migrate the legacy DSH profile at {} because it is not a directory. Repair or remove it, then run `dshe setup` again.",
+            "Cannot migrate the legacy DSH profile at {} because it is not a directory. Repair or remove it, then run `eagent dsh setup` again.",
             legacy.display()
         )));
     }
     fs::rename(&legacy, &profile).map_err(|error| {
         SetupError::new(format!(
-            "Cannot migrate the legacy DSH profile from {} to {}: {error}. Stop any DSH service using the profile, check filesystem permissions, then run `dshe setup` again.",
+            "Cannot migrate the legacy DSH profile from {} to {}: {error}. Stop any DSH service using the profile, check filesystem permissions, then run `eagent dsh setup` again.",
             legacy.display(),
             profile.display()
         ))
@@ -493,7 +493,7 @@ fn install_embedded_bridge(profile: &Path) -> Result<(), SetupError> {
     for file in embedded_files() {
         if !is_safe_relative_path(file.path) {
             return Err(SetupError::new(format!(
-                "Refusing to extract the embedded bridge: `{}` is not a safe relative path. Rebuild `dshe` from an unmodified source tree and run `dshe setup` again.",
+                "Refusing to extract the embedded bridge: `{}` is not a safe relative path. Rebuild `eagent` from an unmodified source tree and run `eagent dsh setup` again.",
                 file.path
             )));
         }
@@ -532,7 +532,7 @@ fn install_embedded_bridge(profile: &Path) -> Result<(), SetupError> {
 
 fn pnpm_error(detail: &str) -> SetupError {
     SetupError::new(format!(
-        "pnpm {detail}. Install or repair pnpm with `npm install --global pnpm`, verify it with `pnpm --version`, then run `dshe setup` again."
+        "pnpm {detail}. Install or repair pnpm with `npm install --global pnpm`, verify it with `pnpm --version`, then run `eagent dsh setup` again."
     ))
 }
 
@@ -593,7 +593,7 @@ fn plugin_install_argv() -> Option<Vec<String>> {
 
 fn missing_prerequisite() -> SetupError {
     SetupError::new(
-        "DSH is required to install the bridge, but neither `dsh` nor `npx` was found on PATH. Install DSH with `npm install --global @deepseek-ai/dsh`, then run `dshe setup` again.",
+        "DSH is required to install the bridge, but neither `dsh` nor `npx` was found on PATH. Install DSH with `npm install --global @deepseek-ai/dsh`, then run `eagent dsh setup` again.",
     )
 }
 
@@ -621,7 +621,7 @@ where
         }
         Err(error) => {
             return Err(SetupError::new(format!(
-                "Failed to start the DSH installer `{command_display}`: {error}. Ensure DSH is installed and available, then run `dshe setup` again."
+                "Failed to start the DSH installer `{command_display}`: {error}. Ensure DSH is installed and available, then run `eagent dsh setup` again."
             )));
         }
         Ok(code) => code,
@@ -629,10 +629,10 @@ where
     match exit {
         Some(0) => Ok(()),
         Some(code) => Err(SetupError::new(format!(
-            "DSH bridge installation failed: `{command_display}` exited with exit code {code}. Review the package-manager output above, fix the reported issue, then run `dshe setup` again."
+            "DSH bridge installation failed: `{command_display}` exited with exit code {code}. Review the package-manager output above, fix the reported issue, then run `eagent dsh setup` again."
         ))),
         None => Err(SetupError::new(format!(
-            "DSH bridge installation failed: `{command_display}` was terminated by a signal. Fix the reported issue, then run `dshe setup` again."
+            "DSH bridge installation failed: `{command_display}` was terminated by a signal. Fix the reported issue, then run `eagent dsh setup` again."
         ))),
     }
 }
@@ -717,7 +717,7 @@ where
     println!("Setup completed successfully.");
     println!();
     println!("You can now run:");
-    println!("  dshe");
+    println!("  eagent --agent dsh");
     println!();
     println!(
         "If a DSH service is already running, restart it first so the updated bridge is loaded."
@@ -725,7 +725,7 @@ where
     Ok(())
 }
 
-/// Run `dshe setup` against the current environment.
+/// Run `eagent dsh setup` against the current environment.
 pub fn run_setup(home: &Path) -> Result<(), SetupError> {
     let profile = profile_dir(home);
     println!("Setting up the DSH bridge...");
@@ -899,7 +899,7 @@ mod tests {
 
         let error = migrate_legacy_profile(&home).unwrap_err().to_string();
         assert!(error.contains("not a directory"), "{error}");
-        assert!(error.contains("dshe setup"), "{error}");
+        assert!(error.contains("`eagent dsh setup`"), "{error}");
         remove_tree(&home);
     }
 
@@ -993,7 +993,7 @@ mod tests {
         let error = ensure_package_json(&profile).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("package.json"));
-        assert!(message.contains("dshe setup"));
+        assert!(message.contains("`eagent dsh setup`"));
         assert!(message.contains("Repair or restore"));
         remove_tree(&home);
     }
@@ -1032,13 +1032,9 @@ mod tests {
     fn failed_install_never_records_success() {
         let home = temp_home("failed-install");
         let profile = profile_dir(&home);
-        let error = run_setup_with(&home, |_home| {
-            Err(SetupError::new(
-                "DSH bridge installation failed: `dsh plugin --profile e install` exited with exit code 1. Review the package-manager output above, fix the reported issue, then run `dshe setup` again.",
-            ))
-        })
-        .unwrap_err();
-        assert!(error.to_string().contains("dshe setup"));
+        let error =
+            run_setup_with(&home, |_home| Err(SetupError::new("installer failed"))).unwrap_err();
+        assert_eq!(error.to_string(), "installer failed");
         assert!(!setup_record_path(&profile).exists());
         assert_eq!(check_setup_status(&home), SetupStatus::Missing);
         remove_tree(&home);
@@ -1112,8 +1108,8 @@ mod tests {
         let missing = temp_home("require-missing");
         let error = require_ready(&missing).unwrap_err().to_string();
         assert!(error.contains("missing"), "{error}");
-        assert!(error.contains("`dshe setup`"), "{error}");
-        assert!(error.contains("`dshe`"), "{error}");
+        assert!(error.contains("`eagent dsh setup`"), "{error}");
+        assert!(error.contains("`eagent --agent dsh`"), "{error}");
         remove_tree(&missing);
 
         // Outdated: a valid structure but a foreign digest.
@@ -1134,7 +1130,7 @@ mod tests {
         )
         .unwrap();
         let error = require_ready(&outdated).unwrap_err().to_string();
-        assert!(error.contains("`dshe setup`"), "{error}");
+        assert!(error.contains("`eagent dsh setup`"), "{error}");
         assert!(error.contains("restart"), "{error}");
         remove_tree(&outdated);
 
@@ -1151,7 +1147,7 @@ mod tests {
         let error = require_ready(&damaged).unwrap_err().to_string();
         assert!(error.contains("incomplete"), "{error}");
         assert!(error.contains(&profile.display().to_string()), "{error}");
-        assert!(error.contains("`dshe setup`"), "{error}");
+        assert!(error.contains("`eagent dsh setup`"), "{error}");
         assert!(error.contains("restart"), "{error}");
         remove_tree(&damaged);
     }
@@ -1187,7 +1183,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("Install DSH"), "{error}");
-        assert!(error.contains("`dshe setup`"), "{error}");
+        assert!(error.contains("`eagent dsh setup`"), "{error}");
     }
 
     #[test]
@@ -1199,7 +1195,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("Failed to start"), "{error}");
-        assert!(error.contains("`dshe setup`"), "{error}");
+        assert!(error.contains("`eagent dsh setup`"), "{error}");
     }
 
     #[test]
@@ -1209,7 +1205,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("exit code 3"), "{error}");
-        assert!(error.contains("`dshe setup`"), "{error}");
+        assert!(error.contains("`eagent dsh setup`"), "{error}");
     }
 
     #[test]

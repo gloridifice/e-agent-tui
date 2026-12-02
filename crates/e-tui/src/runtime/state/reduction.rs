@@ -1,5 +1,7 @@
 //! Timeline/snapshot/history reduction and assistant/tool/activity mutation application.
 
+use crate::agent::tool::ToolPreviewExt;
+
 #[cfg(test)]
 use super::{
     breathing_color, exit_marker, legacy_file_action, settle_group, DisplayTone, FileGroup,

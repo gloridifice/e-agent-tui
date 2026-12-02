@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use e_tui::agent::{tool::ActivityState, TimelineEvent};
+use e_runtime::agent::{tool::ActivityState, TimelineEvent};
 
 use super::{
     AdapterOutput, AgentEvent, AgentRequest, AgentStatus, PiAdapter, SessionEvent, TimelineFact,

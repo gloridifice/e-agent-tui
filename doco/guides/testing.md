@@ -52,7 +52,7 @@ Bridge tests run the corresponding `--check` mode. Before a release, also verify
 node tools/verify-crate-packages.mjs
 ```
 
-The verifier packages all three crates and checks the extracted adapters against the packaged `e-tui`, so it also works before a new synchronized `e-tui` version exists on crates.io.
+The verifier packages every workspace member and builds the archives in dependency order, using only packaged sources for internal dependencies.
 
 ## Protocol changes
 
@@ -98,9 +98,9 @@ The gate checks platform-aware chords, removed defaults, disabled actions, prote
 
 ### Manual matrix
 
-Before claiming compatibility for a terminal family, test Windows Terminal and ConHost, macOS terminal applications, and xterm/VTE/kitty-compatible Linux terminals independently. Record the terminal version, keyboard protocol, configured host shortcuts, and observed events using the adapter's [`input_probe`](../../crates/e-dsh/examples/input_probe.rs) example.
+Before claiming compatibility for a terminal family, test Windows Terminal and ConHost, macOS terminal applications, and xterm/VTE/kitty-compatible Linux terminals independently. Record the terminal version, keyboard protocol, configured host shortcuts, and observed events using the application's [`input_probe`](../../crates/e-agent/examples/input_probe.rs) example.
 
-1. Exercise help, Reading entry, model, effort, settings, resume, and Preview defaults. On macOS verify whether Command combinations reach the application.
+1. Exercise help, Reading entry, model, effort, settings, application-resume guidance, save-and-close, and Preview defaults. Verify model and effort are gated while detached. On macOS verify whether Command combinations reach the application.
 2. Verify plain/Shift/osmain Enter are distinguishable and perform their configured actions without sending on pasted line breaks.
 3. Rebind a shortcut to F1, reload, and verify the old binding stops performing that action and all subsequent hints use F1.
 4. Disable application paste; verify a delivered Ctrl+V key/fallback no longer reads the clipboard, while independent bracketed text paste remains text.

@@ -22,6 +22,9 @@ pub trait AgentRequestPort {
 }
 
 pub trait UiActionPorts {
+    fn start_paste(&mut self, effect: crate::action::PasteEffect) -> Option<crate::EffectResult> {
+        Some(effect.failed("Application paste storage is unavailable".into()))
+    }
     fn start_shell(&mut self, _request: crate::shell::ShellRequest) -> Result<(), String> {
         Err("Local shell commands are unavailable".into())
     }

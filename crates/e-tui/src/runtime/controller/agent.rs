@@ -236,10 +236,13 @@ pub(super) fn apply_session(
                     } else {
                         Default::default()
                     };
-                    app.reset_transcript();
+                    let replace = app.pending_backend.is_none();
+                    if replace {
+                        app.reset_transcript();
+                    }
                     app.shell.active = active;
                     app.shell.unfolded = unfolded;
-                    for item in shells {
+                    for item in shells.into_iter().filter(|_| replace) {
                         if let crate::display::DisplayItem::Composite { detail, .. } = &item {
                             if let Some(unit) = detail.unit {
                                 app.render.units.insert(unit, detail.copy_source.clone());
@@ -283,14 +286,18 @@ pub(super) fn apply_session(
                 app.session.working = app.session.status == crate::SessionStatus::Running;
                 app.session.provider = attached.provider;
                 app.session.model = attached.model;
-                app.session.current_mode = attached
-                    .mode
-                    .or_else(|| Some(app.config.default_mode.clone()));
+                app.session.current_mode = attached.mode.or_else(|| {
+                    app.frontend
+                        .has_legacy_controls()
+                        .then(|| app.config.default_mode.clone())
+                });
                 app.session.current_mode_seq = None;
                 switched
             };
             if switched {
-                *ui.scroll = ScrollState::default();
+                if state.lock().unwrap().pending_backend.is_none() {
+                    *ui.scroll = ScrollState::default();
+                }
                 if ui
                     .input_page
                     .as_ref()

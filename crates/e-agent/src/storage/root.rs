@@ -1,0 +1,142 @@
+use std::{
+    fs, io,
+    path::{Component, Path, PathBuf},
+};
+
+use super::{Error, Result};
+
+pub(super) fn open(override_path: Option<PathBuf>) -> Result<PathBuf> {
+    let default_root = override_path.is_none();
+    let path = match override_path {
+        Some(path) => path,
+        None => directories::BaseDirs::new()
+            .ok_or(Error::Invalid(
+                "no platform local data directory; specify a state root",
+            ))?
+            .data_local_dir()
+            .join("e-agent"),
+    };
+    if !path.is_absolute()
+        || path.file_name().is_none()
+        || !path
+            .to_str()
+            .is_some_and(|text| !text.contains('\0') && text.len() <= 8192)
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(Error::Invalid(
+            "state root must be a non-root, absolute UTF-8 path without traversal",
+        ));
+    }
+    #[cfg(windows)]
+    if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+    {
+        return Err(Error::Invalid("state root must use a local drive path"));
+    }
+    let path: PathBuf = path.components().collect();
+    let parents: Vec<_> = path
+        .ancestors()
+        .skip(1)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    for parent in parents.into_iter().rev() {
+        if default_root && !check_if_exists(parent, true)? {
+            private_directory(parent)?;
+        } else {
+            check(parent, true)?;
+        }
+    }
+    private_directory(&path)?;
+    for child in ["artifacts", "locks"] {
+        ensure_directory(&path.join(child))?;
+    }
+    for file in [
+        "history.sqlite3",
+        "history.sqlite3-wal",
+        "history.sqlite3-shm",
+        "history.sqlite3-journal",
+    ] {
+        check_if_exists(&path.join(file), false)?;
+    }
+    Ok(path)
+}
+
+pub(crate) fn ensure_directory(path: &Path) -> Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => sync_parent(path)?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.into()),
+    }
+    check(path, true)
+}
+
+pub(crate) fn check(path: &Path, directory: bool) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = metadata.file_type().is_symlink();
+    if reparse
+        || (if directory {
+            !metadata.is_dir()
+        } else {
+            !metadata.is_file()
+        })
+    {
+        return Err(Error::UnsafePath(path.to_owned()));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_if_exists(path: &Path, directory: bool) -> Result<bool> {
+    match check(path, directory) {
+        Ok(()) => Ok(true),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn sync_parent(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(
+        path.parent()
+            .ok_or(Error::Invalid("missing parent directory"))?,
+    )?
+    .sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn private_directory(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => sync_parent(path)?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.into()),
+    }
+    check(path, true)?;
+    let metadata = fs::symlink_metadata(path)?;
+    // SAFETY: geteuid does not take any pointers or alter process state.
+    if metadata.mode() & 0o077 != 0 || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(Error::UnsafePath(path.to_owned()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::private_directory;
+
+#[cfg(not(any(unix, windows)))]
+fn private_directory(_: &Path) -> Result<()> {
+    Err(Error::Invalid(
+        "private history storage is unsupported on this platform",
+    ))
+}

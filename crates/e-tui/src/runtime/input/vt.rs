@@ -161,7 +161,8 @@ impl VtInputParser {
                     let content = self.buf[..index].to_vec();
                     self.buf.drain(..index + 6);
                     self.in_paste = false;
-                    self.out.push_back(Event::Paste(normalize_paste(&content)));
+                    self.out
+                        .push_back(Event::Paste(String::from_utf8_lossy(&content).into_owned()));
                     continue;
                 }
                 return;
@@ -641,10 +642,6 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// Windows clipboards and terminals deliver `\r\n` (or lone `\r`) line
 /// endings; the composer's internal newline is `\n`.
-fn normalize_paste(bytes: &[u8]) -> String {
-    crate::input::normalize_paste_text(&String::from_utf8_lossy(bytes))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1065,7 +1062,7 @@ mod tests {
     }
 
     #[test]
-    fn bracketed_paste_becomes_one_event_with_normalized_newlines() {
+    fn bracketed_paste_becomes_one_event_with_original_newlines() {
         let mut parser = parser();
         let payload = "line1\r\nline2\rline3\tend";
         let mut bytes = b"\x1b[200~".to_vec();
@@ -1074,7 +1071,7 @@ mod tests {
         let events = feed_all(&mut parser, &bytes);
         assert_eq!(
             events,
-            vec![Event::Paste("line1\nline2\nline3\tend".into())]
+            vec![Event::Paste("line1\r\nline2\rline3\tend".into())]
         );
     }
 

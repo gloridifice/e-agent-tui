@@ -1,5 +1,5 @@
 //! Correlated manual compaction transaction; automatic compaction stays native.
-use e_tui::agent::{AgentEvent, InteractionEvent};
+use e_runtime::agent::{AgentEvent, InteractionEvent};
 use serde_json::Value;
 
 use super::{AdapterOutput, PiAdapter};
@@ -90,7 +90,7 @@ pub(super) fn command(adapter: &mut PiAdapter, args: &str) -> AdapterOutput {
                 return adapter.unsupported("Unknown or ambiguous compaction model");
             }
             if let Some(path) = &adapter.compaction_model_path {
-                let route = e_tui::config::CompactionModel {
+                let route = e_runtime::CompactionModel {
                     version: 1,
                     provider: candidates[0]["provider"].as_str().unwrap().into(),
                     model: candidates[0]["id"].as_str().unwrap().into(),
@@ -368,7 +368,7 @@ fn restore_or_wait(
     if pending.session_id != adapter.session_id {
         pending.stage = Stage::Failed;
         output.merge(adapter.unsupported(
-            "Compaction belongs to a replaced session. Dependent work is held; restart pie to recover.",
+            "Compaction belongs to a replaced session. Dependent work is held; restart eagent to recover.",
         ));
         adapter.pending_compaction = Some(pending);
         return output;
@@ -466,7 +466,7 @@ pub(super) fn response(adapter: &mut PiAdapter, record: &RpcRecord) -> Option<Ad
             Stage::Abort | Stage::Snapshot => return Some(output),
             Stage::RestoreModel | Stage::RestoreEffort | Stage::Verify | Stage::Failed => {
                 pending.stage = Stage::Failed;
-                output.merge(adapter.unsupported("Could not restore the conversation model/effort. Dependent work is held; restart pie to recover."));
+                output.merge(adapter.unsupported("Could not restore the conversation model/effort. Dependent work is held; restart eagent to recover."));
                 adapter.pending_compaction = Some(pending);
                 return Some(output);
             }
@@ -553,7 +553,7 @@ pub(super) fn response(adapter: &mut PiAdapter, record: &RpcRecord) -> Option<Ad
                 if !route_matches || !effort_matches || !session_matches {
                     pending.stage = Stage::Failed;
                     adapter.pending_compaction = Some(pending);
-                    return Some(adapter.unsupported("Conversation model/effort restoration was not confirmed. Dependent work is held; restart pie to recover."));
+                    return Some(adapter.unsupported("Conversation model/effort restoration was not confirmed. Dependent work is held; restart eagent to recover."));
                 }
                 output.merge(super::session::state_response(adapter, data));
                 output.merge(super::model::available_model_catalog(adapter));

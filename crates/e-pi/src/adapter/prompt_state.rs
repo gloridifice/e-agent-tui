@@ -1,6 +1,6 @@
 //! Dispatch-time state fence, serialized behind ordinary model/session controls.
 
-use e_tui::agent::{AgentEvent, InteractionEvent, ModelSelection};
+use e_runtime::agent::{AgentEvent, InteractionEvent, ModelSelection};
 use serde_json::Value;
 
 use super::{AdapterOutput, PiAdapter};

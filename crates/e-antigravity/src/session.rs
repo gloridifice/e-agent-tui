@@ -1,0 +1,1577 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    time::Duration,
+};
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+use e_runtime::{
+    agent::{
+        ActivityState, AgentStatus, AttachedSession, ContentBlock, InteractionEvent,
+        ModelSelection, SessionEvent, TimelineEvent, TimelineFact, TimelineRecord, ToolActivity,
+        ToolCapability, ToolReference,
+    },
+    AgentEvent, AgentRequest, Capabilities, CommandEnvelope, LaunchRequest, OperationId,
+    PromptInput, PromptPart, RuntimeCommand, RuntimeEndpoint, RuntimeError, RuntimeErrorKind,
+    RuntimeEventKind, Support,
+};
+use serde_json::{json, Value};
+use tokio::time::{sleep_until, timeout, Instant};
+
+use crate::{
+    catalog::{Catalog, Field, PROVIDER},
+    transport::{error, Transport, MAX_FRAME},
+    wire::{
+        self, bounded, Frame, NativeCapabilities, Permission, PermissionOption, RpcError,
+        SessionUpdate,
+    },
+};
+
+const CONTROL_LIMIT: Duration = Duration::from_secs(12);
+const PROMPT_LIMIT: Duration = Duration::from_secs(60 * 30);
+const CANCEL_LIMIT: Duration = Duration::from_secs(15);
+const MAX_TEXT: usize = 256 * 1024;
+const MAX_OPEN_TOOLS: usize = 256;
+const MAX_PERMISSIONS: usize = 8;
+const NO_SETTLEMENT: &str = "Antigravity ACP did not verify that detached work has settled";
+
+#[derive(Default)]
+struct Replay {
+    messages: Vec<(bool, String)>,
+    used: usize,
+}
+
+impl Replay {
+    fn push(&mut self, update: &Value) {
+        let user = match update.get("sessionUpdate").and_then(Value::as_str) {
+            Some("user_message_chunk") => true,
+            Some("agent_message_chunk") => false,
+            _ => return,
+        };
+        let Some(text) = update.get("content").and_then(wire::text) else {
+            return;
+        };
+        if self.used >= MAX_TEXT || self.messages.len() >= 512 {
+            return;
+        }
+        let retained = bounded(text, MAX_TEXT - self.used);
+        self.used = self.used.saturating_add(retained.len());
+        if let Some((_, previous)) = self.messages.last_mut().filter(|(role, _)| *role == user) {
+            previous.push_str(&retained);
+        } else {
+            self.messages.push((user, retained));
+        }
+    }
+}
+
+struct Session {
+    id: String,
+    cwd: PathBuf,
+    native: NativeCapabilities,
+    catalog: Catalog,
+    permission_review: bool,
+    // Once a prompt is dispatched or a continuation loaded, ACP has no whole-session idle fence.
+    uncertain: bool,
+    prompt: Option<Prompt>,
+    tools: HashMap<String, (String, ToolCapability)>,
+    permissions: VecDeque<PendingPermission>,
+    next_permission: u64,
+}
+
+struct Prompt {
+    id: u64,
+    operation: OperationId,
+    deadline: Instant,
+    cancel: Option<OperationId>,
+    user_text: Option<String>,
+    owns_updates: bool,
+    text: String,
+    thought: String,
+}
+
+struct PendingPermission {
+    key: String,
+    id: Value,
+    operation: Option<OperationId>,
+    event: InteractionEvent,
+    allowed_once: String,
+    reject_once: Option<String>,
+}
+
+pub(crate) async fn run(
+    executable: Option<PathBuf>,
+    launch: LaunchRequest,
+    permission_review: bool,
+    mut endpoint: RuntimeEndpoint,
+) -> Result<(), RuntimeError> {
+    if *endpoint.shutdown.borrow() {
+        return Ok(());
+    }
+    let executable = executable
+        .or_else(crate::transport::discover)
+        .ok_or_else(|| {
+            error(
+                RuntimeErrorKind::Unsupported,
+                "Native agy executable not found; configure an absolute executable path",
+            )
+        })?;
+    let mut transport = Transport::spawn(&executable, &launch.cwd)?;
+    let mut shutdown = endpoint.shutdown.clone();
+    let setup = tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stop| *stop) => Ok(None),
+        result = setup(&mut transport, launch, permission_review, &endpoint) => result.map(Some),
+    };
+    let result = match setup {
+        Ok(Some(mut session)) => {
+            let result = tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stop| *stop) => Ok(()),
+                result = session.event_loop(&mut transport, &mut endpoint) => result,
+            };
+            if result.is_ok() && session.native.close() && !session.uncertain {
+                let _ = timeout(
+                    Duration::from_secs(2),
+                    exchange(
+                        &mut transport,
+                        "session/close",
+                        json!({"sessionId":session.id}),
+                        None,
+                    ),
+                )
+                .await;
+            }
+            if let Some(prompt) = &session.prompt {
+                if result.is_err() {
+                    let failed = error(RuntimeErrorKind::Uncertain, "Lost the native prompt response; the Antigravity prompt will not be replayed");
+                    let _ = session
+                        .prompt_settlement(&endpoint, prompt.id, prompt.operation)
+                        .await;
+                    if let Some(cancel) = prompt.cancel {
+                        let _ = endpoint
+                            .events
+                            .send(Some(cancel), RuntimeEventKind::Error(failed.clone()))
+                            .await;
+                    }
+                    Err(failed)
+                } else {
+                    Err(error(RuntimeErrorKind::Uncertain, "Stopped the Antigravity process before the native prompt response; detached-work settlement is unconfirmed"))
+                }
+            } else {
+                result
+            }
+        }
+        Ok(None) => Ok(()),
+        Err(err) => Err(err),
+    };
+    transport.close().await.and(result)
+}
+
+async fn setup(
+    transport: &mut Transport,
+    launch: LaunchRequest,
+    permission_review: bool,
+    endpoint: &RuntimeEndpoint,
+) -> Result<Session, RuntimeError> {
+    let initialized = wire::Initialize::parse(
+        exchange(transport, "initialize", wire::initialize(), None).await?,
+    )?;
+    let native = initialized.agent_capabilities.unwrap_or_default();
+    let mut params = json!({"cwd":launch.cwd,"mcpServers":[]});
+    let mut replay = Replay::default();
+    let method = if let Some(continuation) = &launch.continuation {
+        params["sessionId"] = json!(continuation.token);
+        if native.resume() {
+            "session/resume"
+        } else if native.load_session {
+            "session/load"
+        } else {
+            return Err(error(
+                RuntimeErrorKind::Unsupported,
+                "Antigravity did not advertise native continuation",
+            ));
+        }
+    } else {
+        "session/new"
+    };
+    let replay_source = launch
+        .continuation
+        .as_ref()
+        .map(|item| item.token.as_str())
+        .filter(|_| method == "session/load");
+    let setup = exchange(
+        transport,
+        method,
+        params,
+        replay_source.map(|id| (id, &mut replay)),
+    )
+    .await?;
+    if !setup.is_object() {
+        return Err(error(
+            RuntimeErrorKind::Transport,
+            "Malformed ACP session setup response",
+        ));
+    }
+    let returned_id = match setup.get("sessionId") {
+        Some(Value::String(id)) if wire::valid_id(id) => Some(id.as_str()),
+        None => None,
+        _ => {
+            return Err(error(
+                RuntimeErrorKind::Transport,
+                "Invalid ACP session setup ID",
+            ))
+        }
+    };
+    let id = if let Some(continuation) = launch.continuation {
+        if returned_id.is_some_and(|id| id != continuation.token) {
+            return Err(error(
+                RuntimeErrorKind::Uncertain,
+                "Antigravity returned a different native continuation ID",
+            ));
+        }
+        continuation.token
+    } else {
+        returned_id
+            .filter(|id| wire::valid_id(id))
+            .ok_or_else(|| {
+                error(
+                    RuntimeErrorKind::Transport,
+                    "Antigravity did not return a native session ID",
+                )
+            })?
+            .into()
+    };
+    let mut session = Session {
+        id,
+        cwd: launch.cwd,
+        native,
+        catalog: Catalog::from_setup(&setup),
+        permission_review,
+        uncertain: method != "session/new",
+        prompt: None,
+        tools: HashMap::new(),
+        permissions: VecDeque::new(),
+        next_permission: 1,
+    };
+    if let Some(route) = launch.initial_route {
+        let already_selected = session.catalog.route().is_some_and(|current| {
+            current.model == route.model
+                && (route.reasoning_effort.is_none()
+                    || current.reasoning_effort == route.reasoning_effort)
+        });
+        if !already_selected {
+            if session.uncertain {
+                return Err(error(RuntimeErrorKind::Uncertain, "Cannot apply a different route to an Antigravity continuation without a native idle fence"));
+            }
+            session.set_route(transport, &route, endpoint).await?;
+        }
+    }
+    let selected = session.catalog.route();
+    send(
+        endpoint,
+        None,
+        AgentEvent::Session(SessionEvent::Attached(AttachedSession {
+            id: session.id.clone(),
+            protocol_version: Some(initialized.protocol_version),
+            max_frame_bytes: Some(MAX_FRAME),
+            status: session.status(),
+            provider: selected.as_ref().map(|route| route.provider.clone()),
+            model: selected.map(|route| route.model),
+            mode: session
+                .catalog
+                .mode
+                .as_ref()
+                .map(|mode| mode.current.clone()),
+            title: None,
+            workspace: Some(session.cwd.to_string_lossy().into_owned()),
+        })),
+    )
+    .await?;
+    if method == "session/load" {
+        let records = replay
+            .messages
+            .into_iter()
+            .map(|(user, text)| {
+                record(if user {
+                    user_fact(text)
+                } else {
+                    TimelineFact::AssistantMessage {
+                        text,
+                        reasoning: String::new(),
+                        content: vec![],
+                        turn: None,
+                        step: None,
+                        usage: None,
+                    }
+                })
+            })
+            .collect();
+        send(
+            endpoint,
+            None,
+            AgentEvent::Timeline(TimelineEvent::Snapshot {
+                records,
+                truncated: true,
+            }),
+        )
+        .await?;
+    }
+    session.publish_models(endpoint, None).await?;
+    if session.uncertain {
+        session.publish_uncertainty(endpoint, None).await?;
+    }
+    endpoint
+        .events
+        .send(None, RuntimeEventKind::Ready(session.capabilities()))
+        .await?;
+
+    Ok(session)
+}
+
+async fn exchange(
+    transport: &mut Transport,
+    method: &str,
+    params: Value,
+    mut replay: Option<(&str, &mut Replay)>,
+) -> Result<Value, RuntimeError> {
+    timeout(CONTROL_LIMIT, async {
+        let expected = transport.request(method, params).await?;
+        loop {
+            match transport.recv().await? {
+                Frame::Reply { id, result } if id == expected => {
+                    return result.map_err(|e| e.report(method))
+                }
+                Frame::Reply { .. } => {
+                    return Err(error(
+                        RuntimeErrorKind::Transport,
+                        "Unexpected ACP reply ID",
+                    ))
+                }
+                Frame::Call { id, method, .. } => {
+                    refuse(transport, id, &method).await?;
+                }
+                Frame::Notification { method, params } if method == "session/update" => {
+                    if let Some((session, buffer)) = replay.as_mut() {
+                        let update: SessionUpdate = wire::decode(params, "session update")?;
+                        if update.session_id == *session {
+                            buffer.push(&update.update);
+                        }
+                    }
+                }
+                Frame::Notification { .. } => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        error(
+            RuntimeErrorKind::Uncertain,
+            format!("ACP {method} deadline exceeded"),
+        )
+    })?
+}
+
+async fn refuse(transport: &mut Transport, id: Value, method: &str) -> Result<(), RuntimeError> {
+    let response = if method == "session/request_permission" {
+        wire::permission_response(&id, None)
+    } else {
+        wire::rpc_error(
+            id,
+            -32601,
+            "This eagent client has no handler for the requested operation",
+        )
+    };
+    transport.send(&response).await
+}
+
+impl Session {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            resume: Support::Unavailable(if self.native.resume() || self.native.load_session {
+                "ACP continuation is advertised but workspace scope and settlement are unqualified".into()
+            } else {
+                "Antigravity did not advertise session/resume or session/load".into()
+            }),
+            history_export: Support::Unavailable("No qualified Antigravity export with finalized branch coverage".into()),
+            handoff: Support::Unavailable("No qualified Antigravity history/artifact read channel".into()),
+            steering: Support::Unavailable("Overlapping ACP prompts are not qualified; cancel is not steering".into()),
+            approvals: Support::Unavailable("Complete native approval review and withdrawal are not qualified".into()),
+            questions: Support::Unavailable("Antigravity ACP question mapping is not qualified".into()),
+            native_child_observation: Support::Unavailable("Only tool-call/batch labels are projected; child identity and settlement are not qualified".into()),
+            native_child_control: Support::Unsupported,
+            host_tools: Support::Unavailable("No qualified per-session MCP callback and authority binding".into()),
+        }
+    }
+
+    fn status(&self) -> AgentStatus {
+        if !self.permissions.is_empty() {
+            AgentStatus::Waiting
+        } else if self.prompt.is_some() || !self.tools.is_empty() {
+            AgentStatus::Running
+        } else if self.uncertain {
+            AgentStatus::Waiting
+        } else {
+            AgentStatus::Idle
+        }
+    }
+
+    async fn publish_status(
+        &self,
+        endpoint: &RuntimeEndpoint,
+        operation: Option<OperationId>,
+    ) -> Result<(), RuntimeError> {
+        send(
+            endpoint,
+            operation,
+            AgentEvent::Session(SessionEvent::Status(self.status())),
+        )
+        .await
+    }
+
+    async fn publish_models(
+        &self,
+        endpoint: &RuntimeEndpoint,
+        operation: Option<OperationId>,
+    ) -> Result<(), RuntimeError> {
+        send(
+            endpoint,
+            operation,
+            AgentEvent::Catalog(self.catalog.models()),
+        )
+        .await
+    }
+
+    async fn event_loop(
+        &mut self,
+        transport: &mut Transport,
+        endpoint: &mut RuntimeEndpoint,
+    ) -> Result<(), RuntimeError> {
+        loop {
+            let deadline = self.prompt.as_ref().map(|prompt| prompt.deadline);
+            tokio::select! {
+                _ = async { match deadline { Some(deadline) => sleep_until(deadline).await, None => std::future::pending().await } } => {
+                    let prompt = self.prompt.as_ref().expect("active deadline");
+                    return Err(error(RuntimeErrorKind::Uncertain, if prompt.cancel.is_some() { "Antigravity did not return a prompt result after cancellation" } else { "Antigravity prompt deadline exceeded" }));
+                }
+                command = endpoint.commands.recv() => {
+                    let Some(command) = command else { return Ok(()) };
+                    let operation = command.operation;
+                    if let Err(error) = self.command(transport, endpoint, command).await {
+                        if matches!(error.kind, RuntimeErrorKind::Uncertain | RuntimeErrorKind::Transport) {
+                            endpoint.events.send(Some(operation), RuntimeEventKind::Error(error.clone())).await?;
+                            return Err(error);
+                        }
+                        if error.kind == RuntimeErrorKind::Cancelled { return Err(error); }
+                        endpoint.events.send(Some(operation), RuntimeEventKind::Error(error)).await?;
+                    }
+                }
+                frame = transport.recv() => match frame? {
+                    Frame::Reply { id, result } => self.prompt_reply(transport, endpoint, id, result).await?,
+                    Frame::Call { id, method, params } => self.call(transport, endpoint, id, &method, params).await?,
+                    Frame::Notification { method, params } => self.notification(endpoint, &method, params).await?,
+                }
+            }
+        }
+    }
+
+    async fn command(
+        &mut self,
+        transport: &mut Transport,
+        endpoint: &RuntimeEndpoint,
+        envelope: CommandEnvelope,
+    ) -> Result<(), RuntimeError> {
+        let operation = envelope.operation;
+        let op = Some(operation);
+        let RuntimeCommand::Agent(command) = envelope.command else {
+            return Err(error(
+                RuntimeErrorKind::Unsupported,
+                "Antigravity host-tool callbacks are not supported",
+            ));
+        };
+        match command {
+            AgentRequest::Input { prompt } => self.start(transport, endpoint, operation, prompt).await,
+            AgentRequest::Interrupt => self.cancel(transport, operation).await,
+            AgentRequest::ApprovalAnswer { id, allow } => self.answer(transport, endpoint, operation, &id, allow).await,
+            AgentRequest::ModelGet => self.publish_models(endpoint, op).await,
+            AgentRequest::ModelSet { provider, model, reasoning_effort } => {
+                self.require_idle()?;
+                let result = self.set_route(transport, &ModelSelection { provider, model, reasoning_effort }, endpoint).await;
+                self.publish_models(endpoint, op).await?;
+                result
+            }
+            AgentRequest::Command { line, images } if images.is_empty() && (line == "/mode" || line.starts_with("/mode ")) => {
+                let mode = self.catalog.mode.as_ref().ok_or_else(|| error(RuntimeErrorKind::Unsupported, "Antigravity did not report session modes"))?;
+                if !line[5..].trim().is_empty() {
+                    return Err(error(RuntimeErrorKind::Unsupported, "eagent keeps Antigravity permission mode native-owned"));
+                }
+                let text = format!("Current Antigravity mode: {}\n{}", mode.current, mode.descriptions());
+                interaction(endpoint, op, InteractionEvent::CommandResult { id: format!("antigravity-mode-{}", operation.0), outcome: "success".into(), text: Some(text) }).await
+            }
+            AgentRequest::ListSessions => self.list(transport, endpoint, operation).await,
+            AgentRequest::Ping => self.publish_status(endpoint, op).await,
+            AgentRequest::AuthGet { .. } | AgentRequest::AuthStart { .. } | AgentRequest::LoginGet => Err(error(RuntimeErrorKind::Unsupported, "Antigravity sign-in is owned by the native agy CLI")),
+            AgentRequest::History { .. } => Err(error(RuntimeErrorKind::Unsupported, "Antigravity has no qualified bounded history export")),
+            AgentRequest::NewInput { .. } | AgentRequest::Attach { .. } => Err(error(RuntimeErrorKind::Unsupported, "Open a new Antigravity binding through its factory to create or resume a native session")),
+            AgentRequest::Record { .. } | AgentRequest::CapturePromptState { .. } => Err(error(RuntimeErrorKind::Unsupported, "Antigravity cannot fence temporary routes against detached work")),
+            AgentRequest::Steer { .. } => Err(error(RuntimeErrorKind::Unsupported, "Antigravity overlapping prompts are not qualified for steering")),
+            _ => Err(error(RuntimeErrorKind::Unsupported, "This request is not supported by Antigravity ACP")),
+        }
+    }
+
+    fn require_idle(&self) -> Result<(), RuntimeError> {
+        if self.status() == AgentStatus::Idle {
+            Ok(())
+        } else {
+            Err(error(
+                RuntimeErrorKind::Rejected,
+                "Antigravity cannot mutate session settings without a confirmed idle session",
+            ))
+        }
+    }
+
+    async fn set_route(
+        &mut self,
+        transport: &mut Transport,
+        route: &ModelSelection,
+        endpoint: &RuntimeEndpoint,
+    ) -> Result<(), RuntimeError> {
+        if route.provider != PROVIDER {
+            return Err(error(
+                RuntimeErrorKind::Rejected,
+                "The model route does not belong to Antigravity",
+            ));
+        }
+        self.mutate(transport, Field::Model, &route.model, endpoint)
+            .await?;
+        if let Some(effort) = &route.reasoning_effort {
+            self.mutate(transport, Field::Effort, effort, endpoint)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn mutate(
+        &mut self,
+        transport: &mut Transport,
+        field: Field,
+        target: &str,
+        endpoint: &RuntimeEndpoint,
+    ) -> Result<(), RuntimeError> {
+        let current = self.catalog.get(field).ok_or_else(|| {
+            error(
+                RuntimeErrorKind::Unsupported,
+                "Antigravity did not advertise that native catalog",
+            )
+        })?;
+        if current.current == target {
+            return Ok(());
+        }
+        let (method, params) = current.mutation(&self.id, target, field)?;
+        let value = self
+            .control(transport, endpoint, method, params)
+            .await
+            .map_err(|err| {
+                if err.kind == RuntimeErrorKind::Transport {
+                    error(
+                        RuntimeErrorKind::Uncertain,
+                        "Could not verify the Antigravity setting mutation",
+                    )
+                } else {
+                    err
+                }
+            })?;
+        self.catalog.apply_mutation(field, method, target, &value)
+    }
+
+    async fn control(
+        &mut self,
+        transport: &mut Transport,
+        endpoint: &RuntimeEndpoint,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RuntimeError> {
+        timeout(CONTROL_LIMIT, async {
+            let expected = transport.request(method, params).await?;
+            loop {
+                match transport.recv().await? {
+                    Frame::Reply { id, result } if id == expected => {
+                        return result.map_err(|e| e.report(method))
+                    }
+                    Frame::Reply { .. } => {
+                        return Err(error(
+                            RuntimeErrorKind::Transport,
+                            "Unexpected ACP reply ID during session control",
+                        ))
+                    }
+                    Frame::Notification { method, params } => {
+                        self.notification(endpoint, &method, params).await?
+                    }
+                    Frame::Call { id, method, .. } => {
+                        // Interactive decisions must not wait behind a control exchange.
+                        refuse(transport, id, &method).await?;
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            error(
+                RuntimeErrorKind::Uncertain,
+                format!("ACP {method} deadline exceeded"),
+            )
+        })?
+    }
+
+    async fn list(
+        &mut self,
+        transport: &mut Transport,
+        endpoint: &RuntimeEndpoint,
+        operation: OperationId,
+    ) -> Result<(), RuntimeError> {
+        use e_runtime::agent::SessionSummary;
+        if !self.native.list() {
+            return Err(error(
+                RuntimeErrorKind::Unsupported,
+                "Antigravity did not advertise session/list",
+            ));
+        }
+        if self.prompt.is_some() || !self.permissions.is_empty() {
+            return Err(error(
+                RuntimeErrorKind::Rejected,
+                "Cannot list Antigravity sessions during a prompt or pending question",
+            ));
+        }
+        // The common list response has no cursor. Bound retrieval, and reject incomplete listings.
+        let mut sessions = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..4 {
+            let params = cursor.as_ref().map_or_else(
+                || json!({"cwd":self.cwd}),
+                |cursor| json!({"cwd":self.cwd,"cursor":cursor}),
+            );
+            let value = self
+                .control(transport, endpoint, "session/list", params)
+                .await?;
+            let entries = value
+                .get("sessions")
+                .and_then(Value::as_array)
+                .ok_or_else(|| error(RuntimeErrorKind::Transport, "Malformed ACP session list"))?;
+            for entry in entries {
+                let Some(id) = entry
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .filter(|id| wire::valid_id(id))
+                else {
+                    return Err(error(
+                        RuntimeErrorKind::Transport,
+                        "Invalid ACP session-list ID",
+                    ));
+                };
+                if sessions.len() == 256 {
+                    return Err(error(
+                        RuntimeErrorKind::Unsupported,
+                        "Antigravity session listing exceeds the application bound",
+                    ));
+                }
+                sessions.push(SessionSummary {
+                    id: id.into(),
+                    title: bounded(
+                        entry.get("title").and_then(Value::as_str).unwrap_or(id),
+                        1024,
+                    ),
+                    live: id == self.id,
+                    created_at: 0,
+                    modified_at: None,
+                });
+            }
+            match value.get("nextCursor") {
+                None | Some(Value::Null) => {
+                    return send(
+                        endpoint,
+                        Some(operation),
+                        AgentEvent::Session(SessionEvent::List {
+                            sessions,
+                            titles_pending: false,
+                        }),
+                    )
+                    .await
+                }
+                Some(Value::String(next)) if wire::valid_id(next) && seen.insert(next.clone()) => {
+                    cursor = Some(next.clone())
+                }
+                _ => {
+                    return Err(error(
+                        RuntimeErrorKind::Transport,
+                        "Invalid ACP session-list cursor",
+                    ))
+                }
+            }
+        }
+        Err(error(
+            RuntimeErrorKind::Unsupported,
+            "Antigravity session listing exceeds the application page bound",
+        ))
+    }
+    async fn start(
+        &mut self,
+        transport: &mut Transport,
+        endpoint: &RuntimeEndpoint,
+        operation: OperationId,
+        prompt: PromptInput,
+    ) -> Result<(), RuntimeError> {
+        if self.prompt.is_some() || !self.tools.is_empty() || !self.permissions.is_empty() {
+            return Err(error(
+                RuntimeErrorKind::Rejected,
+                "Antigravity already has a prompt, open tool call, or pending decision",
+            ));
+        }
+        let (blocks, display) = build_prompt(prompt, self.native.images())?;
+        let id = transport
+            .request(
+                "session/prompt",
+                json!({"sessionId":self.id,"prompt":blocks}),
+            )
+            .await
+            .map_err(|err| {
+                if err.kind == RuntimeErrorKind::Transport {
+                    error(
+                        RuntimeErrorKind::Uncertain,
+                        "Could not confirm Antigravity prompt delivery; it will not be replayed",
+                    )
+                } else {
+                    err
+                }
+            })?;
+        let owns_updates = !self.uncertain;
+        self.uncertain = true;
+        self.prompt = Some(Prompt {
+            id,
+            operation,
+            deadline: Instant::now() + PROMPT_LIMIT,
+            cancel: None,
+            user_text: Some(display),
+            owns_updates,
+            text: String::new(),
+            thought: String::new(),
+        });
+        interaction(
+            endpoint,
+            Some(operation),
+            InteractionEvent::PromptDispatched {
+                record_id: None,
+                request_id: id.to_string(),
+                session_id: self.id.clone(),
+            },
+        )
+        .await?;
+        self.publish_status(endpoint, Some(operation)).await
+    }
+
+    async fn admit(&mut self, endpoint: &RuntimeEndpoint) -> Result<(), RuntimeError> {
+        if let Some(prompt) = &mut self.prompt {
+            if let Some(user) = prompt.user_text.take() {
+                let operation = Some(prompt.operation);
+                interaction(
+                    endpoint,
+                    operation,
+                    InteractionEvent::PromptAdmission {
+                        request_id: prompt.id.to_string(),
+                        session_id: self.id.clone(),
+                        expects_run: true,
+                    },
+                )
+                .await?;
+                timeline(endpoint, operation, user_fact(user)).await?;
+                timeline(endpoint, operation, TimelineFact::TurnStart).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn cancel(
+        &mut self,
+        transport: &mut Transport,
+        operation: OperationId,
+    ) -> Result<(), RuntimeError> {
+        let Some(prompt) = &mut self.prompt else {
+            return Err(error(RuntimeErrorKind::Unsupported, "No Antigravity prompt is pending; ACP cannot cancel detached work individually or prove that it stopped"));
+        };
+        if prompt.cancel.is_some() {
+            return Err(error(
+                RuntimeErrorKind::Rejected,
+                "Antigravity cancellation is already awaiting the native prompt result",
+            ));
+        }
+        prompt.cancel = Some(operation);
+        prompt.deadline = Instant::now() + CANCEL_LIMIT;
+        transport
+            .send(
+                &json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.id}}),
+            )
+            .await?;
+        self.withdraw(transport).await
+    }
+
+    async fn prompt_settlement(
+        &self,
+        endpoint: &RuntimeEndpoint,
+        id: u64,
+        operation: OperationId,
+    ) -> Result<(), RuntimeError> {
+        interaction(
+            endpoint,
+            Some(operation),
+            InteractionEvent::PromptSettlement {
+                request_id: id.to_string(),
+                session_id: self.id.clone(),
+                confirmed: false,
+            },
+        )
+        .await
+    }
+
+    async fn prompt_reply(
+        &mut self,
+        transport: &mut Transport,
+        endpoint: &RuntimeEndpoint,
+        id: u64,
+        result: Result<Value, RpcError>,
+    ) -> Result<(), RuntimeError> {
+        if self.prompt.as_ref().is_none_or(|prompt| prompt.id != id) {
+            return Err(error(
+                RuntimeErrorKind::Transport,
+                "Unexpected ACP prompt reply ID",
+            ));
+        }
+        let outcome = match result {
+            Ok(value) => {
+                let reply: wire::PromptResult = wire::decode(value, "prompt response")?;
+                self.admit(endpoint).await?;
+                Ok(reply.stop_reason)
+            }
+            Err(err) => Err(err.report("session/prompt")),
+        };
+        self.withdraw(transport).await?;
+        let prompt = self.prompt.take().expect("matched prompt");
+        let operation = Some(prompt.operation);
+        if !prompt.text.is_empty() || !prompt.thought.is_empty() {
+            timeline(
+                endpoint,
+                operation,
+                TimelineFact::AssistantMessage {
+                    text: prompt.text,
+                    reasoning: prompt.thought,
+                    content: Vec::new(),
+                    turn: None,
+                    step: None,
+                    usage: None,
+                },
+            )
+            .await?;
+        }
+        match outcome {
+            Ok(reason) => {
+                let reason = match reason.as_str() {
+                    "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled" => {
+                        reason
+                    }
+                    _ => "unknown ACP stop reason".into(),
+                };
+                if let Some(cancel) = prompt.cancel {
+                    let message = if reason == "cancelled" {
+                        NO_SETTLEMENT
+                    } else {
+                        "Antigravity returned without confirming cancellation or detached-work settlement"
+                    };
+                    endpoint
+                        .events
+                        .send(
+                            Some(cancel),
+                            RuntimeEventKind::Error(error(RuntimeErrorKind::Uncertain, message)),
+                        )
+                        .await?;
+                }
+                timeline(
+                    endpoint,
+                    operation,
+                    TimelineFact::TurnEnd {
+                        reason: Some(reason),
+                        error_message: None,
+                        error_code: None,
+                    },
+                )
+                .await?;
+            }
+            Err(err) => {
+                if prompt.user_text.is_none() {
+                    timeline(
+                        endpoint,
+                        operation,
+                        TimelineFact::TurnEnd {
+                            reason: Some("error".into()),
+                            error_message: Some(err.message.clone()),
+                            error_code: None,
+                        },
+                    )
+                    .await?;
+                }
+                endpoint
+                    .events
+                    .send(operation, RuntimeEventKind::Error(err))
+                    .await?;
+                if let Some(cancel) = prompt.cancel {
+                    endpoint
+                        .events
+                        .send(
+                            Some(cancel),
+                            RuntimeEventKind::Error(error(
+                                RuntimeErrorKind::Uncertain,
+                                NO_SETTLEMENT,
+                            )),
+                        )
+                        .await?;
+                }
+            }
+        }
+        self.prompt_settlement(endpoint, id, prompt.operation)
+            .await?;
+        self.publish_uncertainty(endpoint, operation).await?;
+        self.publish_status(endpoint, operation).await
+    }
+
+    async fn publish_uncertainty(
+        &self,
+        endpoint: &RuntimeEndpoint,
+        operation: Option<OperationId>,
+    ) -> Result<(), RuntimeError> {
+        send(
+            endpoint,
+            operation,
+            AgentEvent::Session(SessionEvent::ExtensionStatus {
+                key: "antigravity-settlement".into(),
+                text: Some(NO_SETTLEMENT.into()),
+            }),
+        )
+        .await
+    }
+
+    fn update_operation(&self) -> Option<OperationId> {
+        self.prompt
+            .as_ref()
+            .filter(|prompt| prompt.owns_updates)
+            .map(|prompt| prompt.operation)
+    }
+
+    async fn notification(
+        &mut self,
+        endpoint: &RuntimeEndpoint,
+        method: &str,
+        params: Value,
+    ) -> Result<(), RuntimeError> {
+        if method != "session/update" {
+            return Ok(());
+        }
+        let SessionUpdate { session_id, update } = wire::decode(params, "session update")?;
+        if session_id != self.id {
+            return Ok(());
+        }
+        let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
+            return Err(error(
+                RuntimeErrorKind::Transport,
+                "ACP session update is missing its type",
+            ));
+        };
+        // Standard ACP updates identify the session, not the prompt. When prior work
+        // may still exist, keep these updates live and session-scoped.
+        let operation = self.update_operation();
+        match kind {
+            "agent_message_chunk" | "agent_thought_chunk" => {
+                let Some(text) = update.get("content").and_then(wire::text) else {
+                    return Ok(());
+                };
+                if operation.is_some() {
+                    self.admit(endpoint).await?;
+                }
+                let text = if let Some(prompt) =
+                    self.prompt.as_mut().filter(|prompt| prompt.owns_updates)
+                {
+                    let into = if kind == "agent_thought_chunk" {
+                        &mut prompt.thought
+                    } else {
+                        &mut prompt.text
+                    };
+                    if into.len() >= MAX_TEXT {
+                        return Ok(());
+                    }
+                    let text = bounded(text, MAX_TEXT - into.len());
+                    into.push_str(&text);
+                    text
+                } else {
+                    if !self.uncertain {
+                        self.uncertain = true;
+                        self.publish_uncertainty(endpoint, None).await?;
+                        self.publish_status(endpoint, None).await?;
+                    }
+                    bounded(text, MAX_TEXT)
+                };
+                let (text, reasoning) = if kind == "agent_thought_chunk" {
+                    (String::new(), text)
+                } else {
+                    (text, String::new())
+                };
+                timeline(
+                    endpoint,
+                    operation,
+                    TimelineFact::AssistantChunk {
+                        text,
+                        reasoning,
+                        turn: None,
+                        step: None,
+                        usage: None,
+                    },
+                )
+                .await?;
+            }
+            "tool_call" | "tool_call_update" => {
+                if operation.is_some() {
+                    self.admit(endpoint).await?;
+                }
+                self.tool(endpoint, operation, &update).await?;
+            }
+            "plan" => {
+                if operation.is_some() {
+                    self.admit(endpoint).await?;
+                }
+                let todos = update
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .take(128)
+                    .filter_map(|entry| {
+                        Some((
+                            bounded(entry.get("content")?.as_str()?, 1024),
+                            bounded(entry.get("status")?.as_str()?, 32),
+                        ))
+                    })
+                    .collect();
+                timeline(endpoint, operation, TimelineFact::TodoWrite { todos }).await?;
+            }
+            "config_option_update" => {
+                let config = update
+                    .get("configOptions")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        error(
+                            RuntimeErrorKind::Transport,
+                            "Invalid ACP config option update",
+                        )
+                    })?;
+                let previous = self.catalog.mode.as_ref().map(|mode| mode.current.clone());
+                self.catalog.apply_config(config);
+                if let Some(mode) = self
+                    .catalog
+                    .mode
+                    .as_ref()
+                    .filter(|mode| previous.as_ref() != Some(&mode.current))
+                {
+                    timeline(
+                        endpoint,
+                        operation,
+                        TimelineFact::ModeChanged {
+                            mode: mode.current.clone(),
+                        },
+                    )
+                    .await?;
+                }
+                self.publish_models(endpoint, operation).await?;
+            }
+            "current_mode_update" => {
+                if let Some((mode, current)) = self.catalog.mode.as_mut().zip(
+                    update
+                        .get("currentModeId")
+                        .and_then(Value::as_str)
+                        .filter(|id| wire::valid_id(id)),
+                ) {
+                    mode.current = current.into();
+                    timeline(
+                        endpoint,
+                        operation,
+                        TimelineFact::ModeChanged {
+                            mode: current.into(),
+                        },
+                    )
+                    .await?;
+                }
+            }
+            "session_info_update" => {
+                if let Some(title) = update.get("title").and_then(Value::as_str) {
+                    send(
+                        endpoint,
+                        operation,
+                        AgentEvent::Session(SessionEvent::Title(bounded(title, 1024))),
+                    )
+                    .await?;
+                }
+            }
+            _ => {} // Includes history-only user chunks: live input is echoed once on native admission.
+        }
+        Ok(())
+    }
+
+    async fn tool(
+        &mut self,
+        endpoint: &RuntimeEndpoint,
+        operation: Option<OperationId>,
+        update: &Value,
+    ) -> Result<(), RuntimeError> {
+        let id = update
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .filter(|id| wire::valid_id(id))
+            .ok_or_else(|| {
+                error(
+                    RuntimeErrorKind::Transport,
+                    "Missing or invalid ACP tool ID",
+                )
+            })?;
+        self.uncertain = true;
+        let status = update.get("status").and_then(Value::as_str);
+        let terminal = match status {
+            Some("completed") => Some(ActivityState::Success),
+            Some("failed") => Some(ActivityState::Failure),
+            _ => None,
+        };
+        if let Some(state) = terminal {
+            if self.tools.remove(id).is_none() {
+                timeline(
+                    endpoint,
+                    operation,
+                    TimelineFact::ToolCall(tool_activity(id, update, ActivityState::Running)),
+                )
+                .await?;
+            }
+            let output = tool_output(update);
+            let truncated = output.len() > 8192;
+            timeline(
+                endpoint,
+                operation,
+                TimelineFact::ToolResult {
+                    activity_id: id.into(),
+                    output: bounded(&output, 8192),
+                    state,
+                    output_truncated: truncated,
+                    execution_metrics: None,
+                    starts_thinking: false,
+                    mutation_diff: None,
+                    mutation_hunks: vec![],
+                },
+            )
+            .await?;
+        } else {
+            let mut activity = tool_activity(
+                id,
+                update,
+                if status == Some("pending") {
+                    ActivityState::Waiting
+                } else {
+                    ActivityState::Running
+                },
+            );
+            if let Some((name, kind)) = self.tools.get(id) {
+                if update.get("title").and_then(Value::as_str).is_none() {
+                    activity.label.clone_from(name);
+                }
+                if update.get("kind").and_then(Value::as_str).is_none() {
+                    activity.capability.clone_from(kind);
+                }
+            } else if self.tools.len() == MAX_OPEN_TOOLS {
+                return Err(error(
+                    RuntimeErrorKind::Uncertain,
+                    "Too many unresolved Antigravity tool calls to track safely",
+                ));
+            }
+            self.tools.insert(
+                id.to_owned(),
+                (activity.label.clone(), activity.capability.clone()),
+            );
+            timeline(endpoint, operation, TimelineFact::ToolCall(activity)).await?;
+        }
+        self.publish_status(endpoint, operation).await
+    }
+
+    async fn call(
+        &mut self,
+        transport: &mut Transport,
+        endpoint: &RuntimeEndpoint,
+        id: Value,
+        method: &str,
+        params: Value,
+    ) -> Result<(), RuntimeError> {
+        if method != "session/request_permission" || !self.permission_review {
+            return refuse(transport, id, method).await;
+        }
+        let Some(operation) = self.update_operation() else {
+            // Standard ACP has no prompt ID on permission callbacks. Do not
+            // grant requests when prior, unconfirmed work may own them.
+            return refuse(transport, id, method).await;
+        };
+        let operation = Some(operation);
+        let request: Permission = match wire::decode(params, "permission request") {
+            Ok(request) => request,
+            Err(_) => {
+                return transport
+                    .send(&wire::rpc_error(
+                        id,
+                        -32602,
+                        "Invalid ACP permission request",
+                    ))
+                    .await
+            }
+        };
+        if self.permissions.iter().any(|pending| pending.id == id) {
+            return Err(error(
+                RuntimeErrorKind::Uncertain,
+                "Antigravity repeated an outstanding permission request ID",
+            ));
+        }
+        if request.session_id != self.id
+            || !request.valid_options()
+            || request.is_question()
+            || self.permissions.len() == MAX_PERMISSIONS
+            || self
+                .prompt
+                .as_ref()
+                .is_some_and(|prompt| prompt.cancel.is_some())
+        {
+            return transport.send(&wire::permission_response(&id, None)).await;
+        }
+        self.uncertain = true;
+        self.admit(endpoint).await?;
+        let key = format!("antigravity-permission-{}", self.next_permission);
+        self.next_permission = self.next_permission.checked_add(1).ok_or_else(|| {
+            error(
+                RuntimeErrorKind::Transport,
+                "Antigravity permission ID limit",
+            )
+        })?;
+        let label = request
+            .tool_call
+            .title
+            .as_deref()
+            .unwrap_or("Antigravity tool request");
+        let Some((detail, allowed_once)) =
+            approval_detail(&request).zip(single_option(&request, "allow_once"))
+        else {
+            return transport.send(&wire::permission_response(&id, None)).await;
+        };
+        let pending = PendingPermission {
+            event: InteractionEvent::Approval {
+                id: key.clone(),
+                capability: capability(request.tool_call.kind.as_deref()),
+                label: label.into(),
+                reason: format!("Allow once only ({}). {detail}", allowed_once.name),
+            },
+            key,
+            id,
+            operation,
+            allowed_once: allowed_once.option_id.clone(),
+            reject_once: single_option(&request, "reject_once")
+                .map(|option| option.option_id.clone()),
+        };
+        let first = self.permissions.is_empty();
+        self.permissions.push_back(pending);
+        if first {
+            self.publish_status(endpoint, operation).await?;
+            self.publish_permission(endpoint).await?;
+        }
+        Ok(())
+    }
+
+    async fn publish_permission(&self, endpoint: &RuntimeEndpoint) -> Result<(), RuntimeError> {
+        if let Some(front) = self.permissions.front() {
+            interaction(endpoint, front.operation, front.event.clone()).await?;
+        }
+        Ok(())
+    }
+
+    async fn answer(
+        &mut self,
+        transport: &mut Transport,
+        endpoint: &RuntimeEndpoint,
+        operation: OperationId,
+        key: &str,
+        allow: bool,
+    ) -> Result<(), RuntimeError> {
+        let pending = self
+            .permissions
+            .front()
+            .filter(|pending| pending.key == key)
+            .ok_or_else(|| {
+                error(
+                    RuntimeErrorKind::Rejected,
+                    "This Antigravity request is no longer pending",
+                )
+            })?;
+        let option = if allow {
+            Some(pending.allowed_once.as_str())
+        } else {
+            pending.reject_once.as_deref()
+        };
+        transport
+            .send(&wire::permission_response(&pending.id, option))
+            .await?;
+        self.permissions.pop_front();
+        self.publish_status(endpoint, Some(operation)).await?;
+        self.publish_permission(endpoint).await
+    }
+
+    async fn withdraw(&mut self, transport: &mut Transport) -> Result<(), RuntimeError> {
+        for pending in self.permissions.drain(..) {
+            transport
+                .send(&wire::permission_response(&pending.id, None))
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+fn single_option<'a>(request: &'a Permission, kind: &str) -> Option<&'a PermissionOption> {
+    let mut choices = request.options.iter().filter(|option| option.kind == kind);
+    let first = choices.next()?;
+    (choices.next().is_none() && reviewable(&first.name, 512)).then_some(first)
+}
+
+fn approval_detail(request: &Permission) -> Option<String> {
+    let label = request.tool_call.title.as_deref()?;
+    if !reviewable(label, 1024) {
+        return None;
+    }
+    let input = request.tool_call.raw_input.as_ref()?.as_object()?;
+    if input.is_empty() {
+        return None;
+    }
+    let detail = serde_json::to_string(input).ok()?;
+    reviewable(&detail, 4096).then(|| format!("Native arguments: {detail}"))
+}
+
+fn reviewable(text: &str, max: usize) -> bool {
+    !text.trim().is_empty()
+        && text.len() <= max
+        && !text.chars().any(|ch| {
+            (ch.is_control() && ch != '\n' && ch != '\t')
+                || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
+fn command_line(input: &Value) -> Option<&str> {
+    ["CommandLine", "commandLine", "command_line", "command"]
+        .iter()
+        .find_map(|key| input.get(key).and_then(Value::as_str))
+}
+
+fn capability(kind: Option<&str>) -> ToolCapability {
+    match kind {
+        Some("execute") => ToolCapability::Command,
+        Some("read") => ToolCapability::Read,
+        Some("edit" | "delete" | "move") => ToolCapability::Edit,
+        Some("search") => ToolCapability::Search,
+        Some("fetch") => ToolCapability::View,
+        _ => ToolCapability::Generic,
+    }
+}
+
+fn tool_activity(id: &str, update: &Value, state: ActivityState) -> ToolActivity {
+    let label = update
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Antigravity tool");
+    let mut capability = capability(update.get("kind").and_then(Value::as_str));
+    if matches!(
+        label,
+        "Running start_subagent"
+            | "Run start_subagent?"
+            | "Running invoke_subagent"
+            | "Run invoke_subagent"
+            | "Run invoke_subagent?"
+    ) && update
+        .pointer("/_meta/is_mcp_tool_call")
+        .and_then(Value::as_bool)
+        != Some(true)
+        && capability == ToolCapability::Generic
+    {
+        capability = ToolCapability::Custom {
+            namespace: "antigravity".into(),
+            name: "native-child-batch".into(),
+        };
+    }
+    let reference = update
+        .get("rawInput")
+        .and_then(command_line)
+        .map(|command| ToolReference::Command {
+            command: bounded(command, 8192),
+        })
+        .or_else(|| {
+            update
+                .pointer("/locations/0/path")
+                .and_then(Value::as_str)
+                .map(|path| ToolReference::Path {
+                    path: bounded(path, 4096),
+                })
+        });
+    ToolActivity {
+        id: id.into(),
+        capability,
+        label: bounded(label, 1024),
+        summary: String::new(),
+        state,
+        reference,
+        items: vec![],
+        preview: None,
+    }
+}
+
+fn tool_output(update: &Value) -> String {
+    let raw = update.get("rawOutput");
+    if let Some(text) = raw.and_then(|raw| {
+        raw.as_str().or_else(|| {
+            raw.get("combinedOutput")
+                .or_else(|| raw.get("combined_output"))
+                .and_then(Value::as_str)
+        })
+    }) {
+        return bounded(text, 8200);
+    }
+    let mut output = String::new();
+    for text in update
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("content").and_then(wire::text))
+    {
+        if output.len() >= 8200 {
+            break;
+        }
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str(&bounded(text, 8200 - output.len()));
+    }
+    output
+}
+
+fn build_prompt(prompt: PromptInput, images: bool) -> Result<(Vec<Value>, String), RuntimeError> {
+    if prompt.is_empty() || prompt.parts.len() > 64 {
+        return Err(error(
+            RuntimeErrorKind::Rejected,
+            "Antigravity prompt is empty or has too many parts",
+        ));
+    }
+    let mut display = String::new();
+    let mut blocks = Vec::new();
+    let mut budget = 0usize;
+    for part in prompt.parts {
+        match part {
+            PromptPart::Text(text) => {
+                if display.len().saturating_add(text.len()) > MAX_TEXT {
+                    return Err(error(
+                        RuntimeErrorKind::Rejected,
+                        "Antigravity prompt text exceeds the adapter bound",
+                    ));
+                }
+                display.push_str(&text);
+                budget = budget.saturating_add(text.len().saturating_mul(6));
+                blocks.push(json!({"type":"text","text":text}));
+            }
+            PromptPart::Image(image) => {
+                if !images
+                    || !matches!(
+                        image.media_type.as_str(),
+                        "image/png" | "image/jpeg" | "image/webp" | "image/bmp"
+                    )
+                {
+                    return Err(error(
+                        RuntimeErrorKind::Unsupported,
+                        "The live Antigravity binding does not support this image attachment",
+                    ));
+                }
+                budget = budget.saturating_add(image.data.len().div_ceil(3).saturating_mul(4));
+                if image.data.is_empty() || budget > MAX_FRAME - 16 * 1024 {
+                    return Err(error(
+                        RuntimeErrorKind::Rejected,
+                        "Antigravity image payload is empty or exceeds the frame bound",
+                    ));
+                }
+                let name = bounded(image.name.as_deref().unwrap_or("image"), 256);
+                if display.len() + name.len() + 10 > MAX_TEXT {
+                    return Err(error(
+                        RuntimeErrorKind::Rejected,
+                        "Antigravity prompt display exceeds the adapter bound",
+                    ));
+                }
+                display.push_str(&format!("[Image: {name}]"));
+                blocks.push(json!({"type":"image","data":STANDARD.encode(image.data),"mimeType":image.media_type}));
+            }
+        }
+    }
+    if budget > MAX_FRAME - 16 * 1024 {
+        return Err(error(
+            RuntimeErrorKind::Rejected,
+            "Antigravity prompt exceeds the frame bound",
+        ));
+    }
+    Ok((blocks, display))
+}
+
+fn user_fact(text: String) -> TimelineFact {
+    TimelineFact::UserMessage {
+        content: vec![ContentBlock::Text(text.clone())],
+        text,
+        source_kind: None,
+        source: Default::default(),
+    }
+}
+
+fn record(fact: TimelineFact) -> TimelineRecord {
+    TimelineRecord {
+        sequence: None,
+        time_ms: None,
+        surface: None,
+        source_sequences: vec![],
+        fact,
+    }
+}
+
+async fn send(
+    endpoint: &RuntimeEndpoint,
+    operation: Option<OperationId>,
+    event: AgentEvent,
+) -> Result<(), RuntimeError> {
+    endpoint
+        .events
+        .send(operation, RuntimeEventKind::Agent(event))
+        .await
+}
+
+async fn timeline(
+    endpoint: &RuntimeEndpoint,
+    operation: Option<OperationId>,
+    fact: TimelineFact,
+) -> Result<(), RuntimeError> {
+    send(
+        endpoint,
+        operation,
+        AgentEvent::Timeline(TimelineEvent::Append(record(fact))),
+    )
+    .await
+}
+
+async fn interaction(
+    endpoint: &RuntimeEndpoint,
+    operation: Option<OperationId>,
+    event: InteractionEvent,
+) -> Result<(), RuntimeError> {
+    send(endpoint, operation, AgentEvent::Interaction(event)).await
+}

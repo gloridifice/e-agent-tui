@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Record a disposable pie session. Run from the repository root on Windows.
+// Record a disposable eagent Pi session. Run from the repository root on Windows.
 import { spawn, execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -22,13 +22,13 @@ const profiles = {
 const sample = 'pub fn double(n: i32) -> i32 { n * 2 }\n';
 
 function usage() {
-  return `Usage: node tools/record-demo.mjs --pie <release-pie.exe> --model <provider/model> --output <video.mp4> [--profile default|full] [--compare-model <provider/model>] [--preflight]\n\nWindows only. Default profile: two sequential conversations, strict 30-second video cap (slow generations fail without publishing). Full profile: five feature scenes. --compare-model is full-only. Requires pi, tui-test, FFmpeg and FFprobe on PATH. Uses the current user's Pi credentials and frontend config; backs up frontend config and resume state, and restores them unless another writer changes them during recording. Do not use pie/dshe concurrently. No audio or subtitles. A failed run does not publish a video. Preflight makes no model calls.\n`;
+  return `Usage: node tools/record-demo.mjs --eagent <release-eagent.exe> --model <provider/model> --output <video.mp4> [--profile default|full] [--compare-model <provider/model>] [--preflight]\n\nWindows only. Default profile: two sequential conversations, strict 30-second video cap (slow generations fail without publishing). Full profile: five feature scenes. --compare-model is full-only. Requires pi, tui-test, FFmpeg and FFprobe on PATH. Uses the current user's Pi credentials and frontend config; backs up frontend config and restores it unless another writer changes it during recording. The first send uses Pi's configured default, which must match --model. Do not use another eagent instance concurrently. No audio or subtitles. A failed run does not publish a video. Preflight makes no model calls.\n`;
 }
 
 function options(argv) {
   if (argv.includes('--help') || argv.includes('-h')) return null;
   const args = {};
-  const allowed = new Set(['--pie', '--model', '--output', '--compare-model', '--profile']);
+  const allowed = new Set(['--eagent', '--model', '--output', '--compare-model', '--profile']);
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
     if (flag === '--preflight') { args.preflight = true; continue; }
@@ -37,7 +37,7 @@ function options(argv) {
     }
     args[flag] = argv[++i];
   }
-  for (const name of ['--pie', '--model', '--output']) {
+  for (const name of ['--eagent', '--model', '--output']) {
     if (!args[name]) throw new Error(`Missing ${name}\n${usage()}`);
   }
   for (const name of ['--model', '--compare-model']) {
@@ -49,7 +49,7 @@ function options(argv) {
   const profile = args['--profile'] || 'default';
   if (!Object.hasOwn(profiles, profile)) throw new Error('--profile must be default or full');
   if (profile !== 'full' && args['--compare-model']) throw new Error('--compare-model requires --profile full');
-  return { profile, pie: path.resolve(args['--pie']), model: args['--model'], output: path.resolve(args['--output']), compare: args['--compare-model'], preflight: !!args.preflight };
+  return { profile, eagent: path.resolve(args['--eagent']), model: args['--model'], output: path.resolve(args['--output']), compare: args['--compare-model'], preflight: !!args.preflight };
 }
 
 async function run(file, args, timeout = 30_000, extra = {}) {
@@ -66,6 +66,8 @@ function rpcCatalog() {
     const child = spawn('cmd.exe', ['/d', '/s', '/c', 'pi.cmd --mode rpc --no-session --no-approve'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
     let buffer = '';
     let done = false;
+    let models;
+    let current;
     const timer = setTimeout(() => finish(new Error('Pi model catalog timed out')), 30_000);
     function finish(error, models) {
       if (done) return;
@@ -84,13 +86,20 @@ function rpcCatalog() {
         const line = buffer.slice(0, index); buffer = buffer.slice(index + 1);
         try {
           const record = JSON.parse(line);
-          if (record.type === 'response' && record.command === 'get_available_models') {
-            return finish(record.success === false ? new Error('Pi rejected model catalog request') : null, record.data?.models);
+          if (record.type !== 'response') continue;
+          if (record.id === 'e-demo-catalog') {
+            if (!record.success || !Array.isArray(record.data?.models)) return finish(new Error('Pi rejected model catalog request'));
+            models = record.data.models;
+          } else if (record.id === 'e-demo-state') {
+            if (!record.success || !record.data?.model) return finish(new Error('Pi did not confirm a default route'));
+            current = record.data.model;
           }
+          if (models && current) return finish(null, { models, current });
         } catch { /* Ignore non-JSON startup diagnostics. */ }
       }
     });
-    child.stdin.end(JSON.stringify({ type: 'get_available_models', id: 'e-demo-catalog' }) + '\n');
+    child.stdin.write(JSON.stringify({ type: 'get_available_models', id: 'e-demo-catalog' }) + '\n');
+    child.stdin.write(JSON.stringify({ type: 'get_state', id: 'e-demo-state' }) + '\n');
   });
 }
 
@@ -117,7 +126,7 @@ class Terminal {
   }
   async state() {
     const state = await this.call('state');
-    if (state.exited !== null) throw new Error(`pie exited unexpectedly (code ${state.exited})`);
+    if (state.exited !== null) throw new Error(`eagent exited unexpectedly (code ${state.exited})`);
     return state.text;
   }
   async wait(check, description, ms = 15_000) {
@@ -302,11 +311,13 @@ async function main() {
   const args = options(process.argv.slice(2));
   if (!args) { process.stdout.write(usage()); return; }
   if (process.platform !== 'win32') throw new Error('This first recording workflow is Windows-only');
-  await stat(args.pie);
+  await stat(args.eagent);
   await Promise.all(['tui-test', 'ffmpeg', 'ffprobe'].map(program => run(program, ['-version']).catch(async () => run(program, ['--version']))));
-  const catalog = await rpcCatalog();
-  if (!Array.isArray(catalog)) throw new Error('Pi returned no model catalog');
+  const { models: catalog, current } = await rpcCatalog();
   const mainModel = exactModel(catalog, args.model);
+  if (current.provider !== mainModel.provider || current.id !== mainModel.id) {
+    throw new Error(`Set Pi's default route to ${args.model} before recording. The detached eagent composer cannot select a live model before its first send.`);
+  }
   const other = catalog.find(model => model.provider === mainModel.provider && model.id === 'qwen3.8-max' && model.id !== mainModel.id)
     || catalog.find(model => model.reasoning && (model.provider !== mainModel.provider || model.id !== mainModel.id));
   const full = args.profile === 'full';
@@ -324,11 +335,10 @@ async function main() {
   if (!process.env.PUBLIC) throw new Error('Windows PUBLIC directory is required for an anonymized demo workspace');
   const dir = await mkdtemp(path.join(os.tmpdir(), 'e-record-demo-'));
   const workspace = await mkdtemp(path.join(process.env.PUBLIC, 'e-demo-work-'));
-  const root = path.join(dir, 'sessions');
-  await mkdir(root);
+  const stateRoot = path.join(dir, 'e-state');
+  const root = path.join(stateRoot, 'native-pi');
   await writeFile(path.join(workspace, 'sample.rs'), sample);
   const config = await snapshot(path.join(process.env.APPDATA, 'e', 'config.toml'), dir, 'config.toml');
-  const state = await snapshot(path.join(process.env.APPDATA, 'pie', 'data', 'state.toml'), dir, 'state.toml');
   const terminal = new Terminal(`e-demo-${randomUUID().slice(0, 12)}`);
   let finished = false;
   let calls = 0;
@@ -358,25 +368,15 @@ async function main() {
     return await waitForAnswer(terminal, root, before, remaining);
   };
   try {
-    await terminal.call('run', '--cols', '120', '--rows', '36', '--cwd', workspace, '--env', `PI_CODING_AGENT_SESSION_DIR=${root}`, '--', args.pie, '--cwd', workspace, '--session', path.join(root, 'demo.jsonl'), '--approve');
-    await terminal.wait(text => text.includes('e·pi') && text.includes('❯'), 'pie composer', 25_000);
-    await terminal.keys('Ctrl+L');
-    await terminal.wait(text => /❯\s*\/model\b/.test(text) && /[●○] [^\n│]+│\s*[●○] /.test(text), 'loaded model catalog', 25_000);
-    await terminal.closePage();
+    await terminal.call('run', '--cols', '120', '--rows', '36', '--cwd', workspace, '--', args.eagent, '--state-dir', stateRoot, '--agent', 'pi', '--cwd', workspace, '--approve');
+    await terminal.wait(text => text.includes('e·pi') && text.includes('❯'), 'detached eagent Pi composer', 25_000);
     if (!full) {
-      await terminal.line(`/model ${args.model}`);
-      await terminal.wait(text => routeShown(text, mainModel), 'main route');
       conversationDeadline = Date.now() + profiles.default.maxSeconds * 1_000;
       await record('conversation', async () => {
         for (const prompt of profiles.default.prompts) await modelCall(prompt);
       });
     } else {
-    await terminal.line(`/model ${compare}`);
-    await terminal.wait(text => routeShown(text, comparison), 'comparison route');
-
     await record('working', async () => {
-      await terminal.line(`/model ${args.model}`);
-      await terminal.wait(text => routeShown(text, mainModel), 'main route');
       const messages = await modelCall('Use read on sample.rs. Explain double; quote code. No edits.');
       if (!messages.some(message => message?.role === 'toolResult')) throw new Error('No visible read-tool result was recorded');
       await sleep(1_800);
@@ -440,15 +440,8 @@ async function main() {
       await sleep(700);
       if (!/❯\s*█/.test(await terminal.state())) throw new Error('Fork draft reappeared; refusing to type resume');
       await terminal.line('/resume');
-      try {
-        await terminal.wait(text => /\(fork\)/i.test(text), 'resume ancestry', 30_000);
-      } catch (error) {
-        console.error(`Resume viewport (disposable session only):\n${(await terminal.state()).slice(0, 4000)}`);
-        console.error(`Native sessions: ${JSON.stringify(await sessionHeaders(root))}`);
-        throw error;
-      }
+      await terminal.wait(text => text.includes('eagent resume <e-id>'), 'application resume guidance');
       await sleep(2_000);
-      await terminal.keys('Escape');
     });
     }
     const result = await exportVideo(scenes, args.output, dir, args.profile);
@@ -457,19 +450,8 @@ async function main() {
   } finally {
     await terminal.close();
     const restoredConfig = await restore(config, dir);
-    // Preserve changes from other pie processes; restore only a pointer to one of our own sessions.
-    if (await currentHash(state.file) !== state.known) {
-      const data = await readFile(state.file, 'utf8').catch(() => '');
-      const headers = await sessionHeaders(root);
-      if (data.replaceAll('\\\\', '\\').includes(root) || headers.some(header => data.includes(header.id))) {
-        await noteWrite(state);
-      } else {
-        console.error(`Resume state was updated by another writer; preserving ${state.file}`);
-      }
-    }
-    const restoredState = await restore(state, dir);
     await rm(workspace, { recursive: true, force: true });
-    if (restoredConfig && restoredState) await rm(dir, { recursive: true, force: true });
+    if (restoredConfig) await rm(dir, { recursive: true, force: true });
     else console.error(`Manual restoration needed; keeping backup in ${dir}`);
     if (!finished) console.error('Recording failed; no finished video was published.');
   }

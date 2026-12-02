@@ -1,6 +1,6 @@
 //! RPC response and error dispatch for the Pi adapter.
 
-use e_tui::agent::{AgentEvent, InteractionEvent};
+use e_runtime::agent::{AgentEvent, InteractionEvent};
 
 use crate::protocol::{response, RpcCommand, RpcRecord};
 use serde_json::Value;
@@ -357,17 +357,21 @@ pub(super) fn dispatch(adapter: &mut PiAdapter, mut record: RpcRecord) -> Adapte
     if completed.is_some() && adapter.configuration_request == completed {
         adapter.configuration_request = None;
         if failed && !adapter.deferred_requests.is_empty() {
-            let code =
-                if adapter.deferred_requests.iter().any(|request| {
-                    matches!(request.unwrapped(), e_tui::AgentRequest::NewInput { .. })
-                }) {
-                    "new-failed"
-                } else {
-                    "input-failed"
-                };
+            let code = if adapter.deferred_requests.iter().any(|request| {
+                matches!(
+                    request.unwrapped(),
+                    e_runtime::AgentRequest::NewInput { .. }
+                )
+            }) {
+                "new-failed"
+            } else {
+                "input-failed"
+            };
             let deferred = std::mem::take(&mut adapter.deferred_requests);
             for request in deferred {
-                if let e_tui::AgentRequest::CapturePromptState { record_id } = request.unwrapped() {
+                if let e_runtime::AgentRequest::CapturePromptState { record_id } =
+                    request.unwrapped()
+                {
                     output.merge(super::prompt_state::failed(
                         adapter,
                         *record_id,
@@ -376,10 +380,12 @@ pub(super) fn dispatch(adapter: &mut PiAdapter, mut record: RpcRecord) -> Adapte
                     continue;
                 }
                 let operation = match request.unwrapped() {
-                    e_tui::AgentRequest::Steer { .. } => {
-                        Some(e_tui::agent::AsapQueueOperation::Submit)
+                    e_runtime::AgentRequest::Steer { .. } => {
+                        Some(e_runtime::agent::AsapQueueOperation::Submit)
                     }
-                    e_tui::AgentRequest::ClearAsap => Some(e_tui::agent::AsapQueueOperation::Clear),
+                    e_runtime::AgentRequest::ClearAsap => {
+                        Some(e_runtime::agent::AsapQueueOperation::Clear)
+                    }
                     _ => None,
                 };
                 if let Some(operation) = operation {
@@ -420,12 +426,12 @@ fn model_control_index(adapter: &PiAdapter) -> Option<usize> {
     }
     for (index, request) in adapter.deferred_requests.iter().enumerate() {
         match request.unwrapped() {
-            e_tui::AgentRequest::ModelGet | e_tui::AgentRequest::ModelSet { .. } => {
+            e_runtime::AgentRequest::ModelGet | e_runtime::AgentRequest::ModelSet { .. } => {
                 return Some(index)
             }
-            e_tui::AgentRequest::Attach { .. }
-            | e_tui::AgentRequest::NewInput { .. }
-            | e_tui::AgentRequest::Command { .. } => return None,
+            e_runtime::AgentRequest::Attach { .. }
+            | e_runtime::AgentRequest::NewInput { .. }
+            | e_runtime::AgentRequest::Command { .. } => return None,
             _ => {}
         }
     }

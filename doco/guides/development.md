@@ -25,34 +25,30 @@ The Pi runtime must expose `queue_update`, `clear_queue`, and prompt admission a
 ## Install from a checkout
 
 ```powershell
-cargo install --path crates/e-dsh --locked
-dshe setup
-
-cargo install --path crates/e-pi --locked
-pie
-```
-
-The repository also defines convenience aliases:
-
-```powershell
-cargo devdsh   # cargo install --path ./crates/e-dsh
-cargo devpi    # cargo install --path ./crates/e-pi
+cargo install --path crates/e-agent --locked   # or: cargo devagent
+eagent
+eagent dsh setup
+eagent --agent dsh
 ```
 
 See [DSH integration](dsh-integration.md) before changing or deploying the bridge.
 
 ## Build and run
 
-The workspace default member is `e-dsh`; the executable artifacts are `dshe.exe` and `pie.exe`.
+The workspace default is `e-agent`, and the product binary is `eagent`.
 
 ```powershell
-cargo run
-cargo run -p e-pi --bin pie
+cargo run                 # Pi by default
+cargo run -- --agent dsh
 cargo build --release
 cargo build --release --features tracy
 ```
 
-`pie` accepts `--resume <session_id>` (`-r`) to reopen a saved session in its original workspace, `--session <file>`, `--approve`, and `--no-approve`; use `pie --help` for the exact current interface. Both frontends share the [frontend configuration directory](../../README.md#config); backend configuration and session state remain separate.
+`eagent --agent codex` opens the installed Codex app-server with its native authentication and permission settings. Use `--cwd <dir>` and, if discovery fails, `--executable <absolute path>`. The UI supports ordinary text input and a read-only `/model` catalog; command approvals requiring complete review are declined. `eagent --agent antigravity` attempts native `agy acp` startup and exposes only the catalog if initialization succeeds. In-place `/agent` switching and application-ID resume are not provided.
+
+Use `eagent history list` to find application history IDs, `eagent history read <id>` to read captured records, `eagent history index <id>` to publish a bounded local index with readable records, and `eagent history pending <id>` to inspect unresolved delivery metadata. `eagent history guidance <id>` prints optional reference instructions for manual use with an agent that already has access to the index and its parts. Supply the same `--state-dir <absolute path>` prefix used when starting the application, if any. These commands do not read a native session, change permissions, or submit model work.
+
+Use `eagent resume` to list recently active e conversations and `eagent resume <e-id>` (also `--resume` or `-r`) to reopen one in its saved workspace. This restores only application data; a native session ID or file is not accepted. New and reopened panes do not start a backend until an eligible send. Use `eagent --help` for launch options and application maintenance commands.
 
 ## Pi workflows
 
@@ -68,7 +64,7 @@ Use `/fork` to branch before a selected earlier user message and restore its tex
 
 ### Herdr status
 
-Inside a Herdr pane, `pie` reports idle, working, and waiting-for-input states as `pie` without a Pi plugin. Herdr decides whether a completed result is idle or unseen/done. Reporting is best-effort and does not restore sessions after a Herdr server restart. Resume explicitly with the CLI options above; `pie` prints a recovery command on exit for the saved session. See [Herdr status reporting](../specs/runtime-and-adapters.md#herdr-status-reporting).
+Inside a Herdr pane, eagent in Pi mode reports idle, working, and waiting-for-input states under the existing `pie` status source without a Pi plugin. Herdr decides whether a completed result is idle or unseen/done. Reporting is best-effort and does not restore sessions after a Herdr server restart. Resume explicitly with the CLI options above; `eagent` prints a recovery command on exit for the saved session. See [Herdr status reporting](../specs/runtime-and-adapters.md#herdr-status-reporting).
 
 ## Dependencies
 
@@ -76,13 +72,15 @@ Cargo uses the official crates.io registry. Add dependencies to the owning packa
 
 - DSH adapter or infrastructure: `crates/e-dsh/Cargo.toml`
 - Pi adapter or infrastructure: `crates/e-pi/Cargo.toml`
-- Frontend values or rendering: `crates/e-tui/Cargo.toml`
+- Application composition and effects: `crates/e-agent/Cargo.toml`
+- Headless contracts and worker infrastructure: `crates/e-runtime/Cargo.toml`
+- Frontend state or rendering: `crates/e-tui/Cargo.toml`
 
 Commit the root workspace `Cargo.lock`. `crates/e-dsh/vendor/` and `tools/vendor-crates.mjs` are retired offline fallbacks; do not depend on them.
 
 ## Release
 
-The three Rust packages inherit one workspace version and are released together with [`cargo-release`](https://github.com/crate-ci/cargo-release). Install the release tool once:
+The Rust packages inherit one workspace version and are released together with [`cargo-release`](https://github.com/crate-ci/cargo-release). Install the release tool once:
 
 ```powershell
 cargo install cargo-release --locked
@@ -95,22 +93,22 @@ cargo release --workspace             # dry run
 cargo release --workspace --execute   # publish, commit, tag, and push
 ```
 
-For later releases, select the increment explicitly; all package versions, the internal `e-tui` requirement, and `Cargo.lock` are updated together:
+For later releases, select the increment explicitly; all package versions, the internal version requirements, and `Cargo.lock` are updated together:
 
 ```powershell
 cargo release patch --workspace
 cargo release patch --workspace --execute
 ```
 
-Cargo-release publishes `e-tui` before the two adapters and uses one shared `v<version>` tag. The pre-release hook clears cached local-registry sources for each selected package's current version and cleans that package's build artifacts when such sources exist. This prevents repeated dry runs from reusing an older same-version archive; downloaded crates.io sources are left intact, and normal publish verification stays enabled.
+Cargo-release publishes `e-runtime` first, then the frontend and adapter libraries, then `e-agent`, using one shared `v<version>` tag. The pre-release hook clears cached local-registry sources for each selected package's current version and cleans that package's build artifacts when such sources exist. This prevents repeated dry runs from reusing an older same-version archive; downloaded crates.io sources are left intact, and normal publish verification stays enabled.
 
 Never use `--allow-dirty` or `--no-verify` for an executed release. Uncommitted changes also make the dry run fail, even if all package builds pass. A crates.io version cannot be overwritten; yank a bad version and publish a new synchronized patch instead.
 
 ### GitHub binary releases
 
-Pushing a stable `vX.Y.Z` tag triggers [the release workflow](../../.github/workflows/release.yml). The tag must match every Rust workspace package version; prerelease tags are not accepted. The workflow checks generated bridge assets and protocol artifacts, runs bridge tests, then builds both `dshe` and `pie` for Windows x64 (MSVC) and Linux x64 (GNU, built on Ubuntu 22.04).
+Pushing a stable `vX.Y.Z` tag triggers [the release workflow](../../.github/workflows/release.yml). The tag must match every Rust workspace package version; prerelease tags are not accepted. The workflow checks generated bridge assets and protocol artifacts, runs bridge tests, then builds `eagent` for Windows x64 (MSVC) and Linux x64 (GNU, built on Ubuntu 22.04).
 
-Each platform archive contains both executables, the README, and both license files. After all builds succeed, the workflow uses git-cliff to generate release notes for the checked-out tag, uploads the archives and `SHA256SUMS` to a draft GitHub Release, and publishes it with those notes. It uses the repository's `GITHUB_TOKEN` with release-job-only write permission; no additional publishing secret is needed. If publication fails after draft creation, inspect the draft and either finish publishing it or delete it before rerunning the publish job.
+Each platform archive contains `eagent`, its README, and both license files. After all builds succeed, the workflow uses git-cliff to generate release notes for the checked-out tag, uploads the archives and `SHA256SUMS` to a draft GitHub Release, and publishes it with those notes. It uses the repository's `GITHUB_TOKEN` with release-job-only write permission; no additional publishing secret is needed. If publication fails after draft creation, inspect the draft and either finish publishing it or delete it before rerunning the publish job.
 
 The existing cargo-release flow pushes the shared tag and therefore triggers binary publication automatically. To publish binaries without publishing to crates.io, commit synchronized package versions and `Cargo.lock`, then push the corresponding tag manually:
 
@@ -119,7 +117,7 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-Use the actual workspace version and a new tag; do not move an existing release tag. The GitHub workflow does not publish crates to crates.io. Downloaded executables still require their external DSH/Pi runtimes and setup described in the root README.
+Use the actual workspace version and a new tag; do not move an existing release tag. The GitHub workflow does not publish crates to crates.io. Downloaded executables still require the appropriate native runtime and setup described above.
 
 ### Development changelog
 

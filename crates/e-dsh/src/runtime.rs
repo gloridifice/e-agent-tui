@@ -1,0 +1,193 @@
+//! A single native DSH service reference and bridge connection.
+
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+use e_runtime::{
+    agent::{CatalogEvent, InteractionEvent, SessionEvent, TimelineEvent},
+    spawn_runtime, AgentEvent, BackendId, Capabilities, LaunchRequest, RuntimeCommand,
+    RuntimeEndpoint, RuntimeError, RuntimeErrorKind, RuntimeEventKind, RuntimeFactory,
+    RuntimeHandle, Support,
+};
+
+use crate::{
+    bridge::prompt_state::PromptStateTransport,
+    bridge_io::BridgeIo,
+    launcher,
+    protocol::{ClientMessage, WIRE_PROTOCOL_VERSION},
+    setup,
+    transport_port::BridgeTransportPort,
+};
+
+pub struct DshFactory {
+    pub url: String,
+    pub default_mode: String,
+    pub max_frame_bytes: usize,
+    service_closed: Arc<AtomicBool>,
+}
+
+impl DshFactory {
+    pub fn new(url: String, default_mode: String, max_frame_bytes: usize) -> Self {
+        Self {
+            url,
+            default_mode,
+            max_frame_bytes,
+            service_closed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn service_closed(&self) -> bool {
+        self.service_closed.load(Ordering::Acquire)
+    }
+}
+
+struct Service {
+    native: launcher::DshSession,
+    closed: Arc<AtomicBool>,
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.closed
+            .store(launcher::release(&mut self.native), Ordering::Release);
+    }
+}
+
+fn read_token(home: &Path) -> Result<String, RuntimeError> {
+    let path = home.join("dsh-tui.token");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => return Ok(raw.trim().to_owned()),
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
+            Err(error) => {
+                return Err(transport(format!(
+                "cannot read bridge token at {} ({error}) — is DSH running with the tui bridge?",
+                path.display()
+            )))
+            }
+        }
+    }
+}
+
+fn transport(error: impl std::fmt::Display) -> RuntimeError {
+    RuntimeError::new(RuntimeErrorKind::Transport, error.to_string())
+}
+
+impl RuntimeFactory for DshFactory {
+    fn backend(&self) -> BackendId {
+        BackendId::Dsh
+    }
+
+    fn open(&self, launch: LaunchRequest) -> Result<RuntimeHandle, RuntimeError> {
+        let resume = match launch.continuation {
+            Some(native) if native.backend == self.backend() && !native.token.is_empty() => {
+                Some(native.token)
+            }
+            None => None,
+            Some(_) => {
+                return Err(RuntimeError::new(
+                    RuntimeErrorKind::Rejected,
+                    "invalid DSH continuation",
+                ))
+            }
+        };
+        if launch.initial_route.is_some() || !launch.host_tools.is_empty() {
+            return Err(RuntimeError::new(
+                RuntimeErrorKind::Unsupported,
+                "DSH does not support an initial route or host tools at launch",
+            ));
+        }
+        let url = self.url.clone();
+        let mode = resume.is_none().then(|| self.default_mode.clone());
+        let max_frame_bytes = self.max_frame_bytes;
+        let closed = Arc::clone(&self.service_closed);
+        Ok(spawn_runtime(launch.binding, |mut endpoint| async move {
+            let startup_url = url.clone();
+            // Acquisition cannot be cancelled mid-mutation: await its ownership
+            // result, then release it instead of leaking a managed process.
+            let (service, token) = tokio::task::spawn_blocking(move || {
+                let home = launcher::dsh_home();
+                setup::require_ready(&home).map_err(|error| {
+                    RuntimeError::new(RuntimeErrorKind::Rejected, error.to_string())
+                })?;
+                let native = launcher::acquire(&startup_url, &home).map_err(transport)?;
+                let service = Service { native, closed };
+                let token = read_token(&home);
+                Ok::<_, RuntimeError>((service, token))
+            })
+            .await
+            .map_err(transport)??;
+            let result = async {
+                let hello = ClientMessage::Hello {
+                    token: token?, resume_session_id: resume, cwd: Some(launch.cwd.to_string_lossy().into_owned()),
+                    mode, protocol_version: WIRE_PROTOCOL_VERSION,
+                };
+                let mut bridge = tokio::select! {
+                    biased;
+                    _ = endpoint.shutdown.wait_for(|stop| *stop) => return Ok(()),
+                    result = tokio::time::timeout(Duration::from_secs(15), BridgeIo::connect(&url, hello, max_frame_bytes)) => result.map_err(transport)?.map_err(transport)?,
+                };
+                let mut shutdown = endpoint.shutdown.clone();
+                let result = tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|stop| *stop) => Ok(()),
+                    result = run(&mut bridge, &mut endpoint) => result,
+                };
+                bridge.close().await;
+                result
+            }.await;
+            tokio::task::spawn_blocking(move || drop(service))
+                .await
+                .map_err(transport)?;
+            result
+        }))
+    }
+}
+
+async fn run(bridge: &mut BridgeIo, endpoint: &mut RuntimeEndpoint) -> Result<(), RuntimeError> {
+    let transport_port = PromptStateTransport::new(bridge.outbound.clone());
+    let (mut attached, mut snapshot, mut commands, mut models, mut ready) =
+        (false, false, false, false, false);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        tokio::select! {
+            msg = bridge.inbound.recv() => {
+                let event = transport_port.normalize(msg.ok_or_else(|| transport("bridge disconnected"))?);
+                match &event {
+                    AgentEvent::Session(SessionEvent::Attached(_)) => attached = true,
+                    AgentEvent::Timeline(TimelineEvent::Snapshot { .. }) => snapshot = true,
+                    AgentEvent::Catalog(CatalogEvent::Commands(_)) => commands = true,
+                    AgentEvent::Catalog(CatalogEvent::Models { .. }) => models = true,
+                    AgentEvent::Interaction(InteractionEvent::Error { code, message }) if code == "fatal" => return Err(transport(message)),
+                    _ => {},
+                }
+                endpoint.events.send(None, RuntimeEventKind::Agent(event)).await?;
+                if !ready && attached && snapshot && commands && models {
+                    ready = true;
+                    let available = || Support::Available { constraints: Vec::new() };
+                    endpoint.events.send(None, RuntimeEventKind::Ready(Capabilities {
+                        resume: available(), steering: available(), questions: available(), approvals: available(), ..Capabilities::default()
+                    })).await?;
+                }
+            }
+            request = endpoint.commands.recv(), if ready => {
+                let Some(request) = request else { return Ok(()); };
+                let result = match request.command {
+                    RuntimeCommand::Agent(request) => transport_port.send_request(request).await.map_err(|error| RuntimeError::new(RuntimeErrorKind::Rejected, error)),
+                    RuntimeCommand::HostToolResponse(_) => Err(RuntimeError::new(RuntimeErrorKind::Unsupported, "DSH does not expose application host tools")),
+                };
+                if let Err(error) = result {
+                    endpoint.events.send(Some(request.operation), RuntimeEventKind::Error(error)).await?;
+                }
+            }
+            _ = e_runtime::wait_for_deadline((!ready).then_some(deadline)) => return Err(transport("DSH did not finish bridge initialization")),
+        }
+    }
+}

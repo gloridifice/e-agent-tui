@@ -190,6 +190,7 @@ impl ResumePage {
 }
 
 pub struct ModelPage {
+    pub read_only: bool,
     pub for_compaction: bool,
     pub providers: Vec<ModelProvider>,
     pub active_provider: Option<String>,
@@ -200,6 +201,7 @@ pub struct ModelPage {
 impl ModelPage {
     pub fn loading() -> Self {
         Self {
+            read_only: false,
             for_compaction: false,
             providers: Vec::new(),
             active_provider: None,

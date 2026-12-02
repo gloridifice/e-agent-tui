@@ -4,7 +4,7 @@
 //! This module owns only decisions that must remain identical once an adapter
 //! has normalized an inbound value into an [`crate::AgentEvent`].
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::{agent::TimelineEvent, AgentEvent};
 
@@ -12,15 +12,7 @@ pub const MIN_ANIMATION_INTERVAL: Duration = Duration::from_millis(16);
 pub const INBOUND_BATCH_LIMIT: usize = 64;
 pub const INBOUND_BATCH_BUDGET: Duration = Duration::from_millis(2);
 
-/// Wait until `deadline`, or remain pending forever when no work is due.
-///
-/// The pending branch is deliberate: idle runners must not wake periodically.
-pub async fn wait_for_deadline(deadline: Option<Instant>) {
-    match deadline {
-        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
-        None => std::future::pending::<()>().await,
-    }
-}
+pub use e_runtime::wait_for_deadline;
 
 /// Clamp a configured spinner cadence to the shared visible-animation minimum.
 pub fn animation_interval(configured_millis: u64) -> Duration {

@@ -14,6 +14,11 @@ use crate::key_mapping::{
 use std::ops::Range;
 
 mod completion;
+mod files;
+pub(crate) use files::{paste_preview_text, PastePreview};
+pub use files::{
+    PasteChipId, PastePublication, PasteRef, PasteSubmission, PasteWrite, SavedComposer,
+};
 pub(crate) mod layout;
 mod macro_completion;
 pub use completion::{match_efforts, match_models, match_new_modes, match_skills};
@@ -58,6 +63,9 @@ pub struct InputState {
     /// Atomic ranges belonging to the saved history-browsing draft.
     draft_paste_blocks: Vec<PasteBlock>,
     draft_image_blocks: Vec<ImageBlock>,
+    files: files::DraftFiles,
+    saved_files: files::DraftFiles,
+    pub(crate) paste_write: Option<PasteWrite>,
     /// History search, when active.
     pub search: Option<SearchState>,
     /// Active language for localized stateful suggestions and placeholders.
@@ -259,6 +267,9 @@ impl InputState {
             draft: None,
             draft_paste_blocks: Vec::new(),
             draft_image_blocks: Vec::new(),
+            files: Default::default(),
+            saved_files: Default::default(),
+            paste_write: None,
             search: None,
             language: config.language,
             paste_placeholder_chars: config.paste_placeholder_chars,
@@ -301,6 +312,7 @@ impl InputState {
     ) -> Option<crate::path_completion::PathCompletionRequest> {
         let request = if self.paste_blocks.is_empty()
             && self.image_blocks.is_empty()
+            && self.files.chips.is_empty()
             && self.search.is_none()
         {
             crate::path_completion::PathCompletionRequest::new(cwd, &self.buf, self.cursor)
@@ -331,6 +343,7 @@ impl InputState {
             || self.cursor != request.cursor
             || !self.paste_blocks.is_empty()
             || !self.image_blocks.is_empty()
+            || !self.files.chips.is_empty()
             || self.search.is_some()
         {
             return false;
@@ -427,11 +440,25 @@ impl InputState {
         self.command_completion = None;
     }
 
-    /// Replace the whole composer with ordinary text from an external state
-    /// restoration. Paste identity cannot be inferred from expanded text.
+    pub fn clear_after_first_send(&mut self) {
+        if let Some(text) = self.prompt().plain_text() {
+            self.push_history(text.to_owned());
+        }
+        self.hist_idx = None;
+        self.draft = None;
+        self.draft_paste_blocks.clear();
+        self.draft_image_blocks.clear();
+        self.saved_files = Default::default();
+        self.clear();
+        self.multiline = false;
+    }
+
+    /// Replace the composer with ordinary text, without reconstructing paste identity.
     pub fn restore_text(&mut self, text: String) {
         self.buf = text;
         self.cursor = self.buf.chars().count();
+        self.files = Default::default();
+        self.paste_write = None;
         self.paste_blocks.clear();
         self.image_blocks.clear();
         self.suggest = None;
@@ -440,6 +467,8 @@ impl InputState {
 
     /// Restore a complete prompt after deferred submission fails.
     pub fn restore_prompt(&mut self, prompt: PromptInput) {
+        self.files = Default::default();
+        self.paste_write = None;
         self.buf.clear();
         self.paste_blocks.clear();
         self.image_blocks.clear();
@@ -523,6 +552,7 @@ pub enum InputAction {
     Send(PromptInput),
     /// Keep the committed buffer until the active turn has fully ended.
     SendAfterTurn(PromptInput),
+    FileDraft(Result<PasteSubmission, String>),
     Macro {
         entry: crate::prompt_macros::PromptMacro,
         original: PromptInput,
@@ -731,7 +761,7 @@ impl InputState {
         let mapped = self.key_mapping.input(scope, key);
         if mapped == Command(Action::ClearOrQuit) {
             if !self.buf.is_empty() {
-                if self.image_blocks.is_empty() {
+                if self.image_blocks.is_empty() && self.files.chips.is_empty() {
                     self.push_history(self.buf.clone());
                 }
                 self.hist_idx = None;
@@ -741,6 +771,7 @@ impl InputState {
                 self.draft = None;
                 self.draft_paste_blocks.clear();
                 self.draft_image_blocks.clear();
+                self.saved_files = Default::default();
                 return InputAction::None;
             }
             if idle {
@@ -823,6 +854,17 @@ impl InputState {
                     let suffix_len = request.buffer.chars().count() - request.token.end;
                     self.buf = s.matches[s.sel].clone();
                     self.cursor = self.buf.chars().count() - suffix_len;
+                    remove_atomic_ranges(
+                        &mut self.files.pastes,
+                        request.token.start,
+                        request.token.end,
+                        request.token.end - request.token.start,
+                    );
+                    shift_atomic_ranges(
+                        &mut self.files.pastes,
+                        request.token.start,
+                        self.cursor - request.token.start,
+                    );
                     self.hist_idx = None;
                     self.path_request = if s.descriptions[s.sel].ends_with('/') {
                         if self.buf.chars().nth(self.cursor - 1) == Some('"') {
@@ -1442,6 +1484,11 @@ impl InputState {
     fn shift_blocks_for_insert(&mut self, at: usize, count: usize) {
         shift_atomic_ranges(&mut self.paste_blocks, at, count);
         shift_atomic_ranges(&mut self.image_blocks, at, count);
+        shift_atomic_ranges(&mut self.files.chips, at, count);
+        self.files
+            .pastes
+            .retain(|span| !(span.start() < at && at < span.end()));
+        shift_atomic_ranges(&mut self.files.pastes, at, count);
     }
 
     fn block_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -1452,6 +1499,12 @@ impl InputState {
                 self.image_blocks
                     .iter()
                     .map(|block| (block.start, block.end)),
+            )
+            .chain(
+                self.files
+                    .chips
+                    .iter()
+                    .map(|chip| (chip.start(), chip.end())),
             )
     }
 
@@ -1481,6 +1534,8 @@ impl InputState {
         // whose content was edited is no longer an atomic paste.
         remove_atomic_ranges(&mut self.paste_blocks, start, end, removed);
         remove_atomic_ranges(&mut self.image_blocks, start, end, removed);
+        remove_atomic_ranges(&mut self.files.chips, start, end, removed);
+        remove_atomic_ranges(&mut self.files.pastes, start, end, removed);
         self.cursor = start;
         if let Some(completion) = &mut self.command_completion {
             completion.end -= end.min(completion.end).saturating_sub(start);
@@ -1640,6 +1695,9 @@ impl InputState {
     }
 
     fn commit_with_macros(&mut self, macros: &crate::prompt_macros::PromptMacros) -> InputAction {
+        if !self.files.chips.is_empty() {
+            return self.file_submission();
+        }
         let matched = self.matched_macro(macros).cloned();
         let raw = self.buf.clone();
         let mut prompt = self.prompt();
@@ -1682,6 +1740,8 @@ impl InputState {
         self.draft = None;
         self.draft_paste_blocks.clear();
         self.draft_image_blocks.clear();
+        self.files = Default::default();
+        self.saved_files = Default::default();
         if self.multiline {
             self.multiline = false;
         }
@@ -1736,6 +1796,7 @@ impl InputState {
             self.draft = None;
             self.draft_paste_blocks.clear();
             self.draft_image_blocks.clear();
+            self.saved_files = Default::default();
         }
         InputAction::ToggleMultiline
     }
@@ -1760,9 +1821,11 @@ impl InputState {
             self.draft = Some(self.buf.clone());
             self.draft_paste_blocks = self.paste_blocks.clone();
             self.draft_image_blocks = self.image_blocks.clone();
+            self.saved_files = std::mem::take(&mut self.files);
         }
         self.hist_idx = Some(idx);
         self.buf = self.history[idx].clone();
+        self.files = Default::default();
         self.command_completion = None;
         self.cursor = self.buf.chars().count();
         self.paste_blocks.clear();
@@ -1774,6 +1837,7 @@ impl InputState {
         if idx + 1 < self.history.len() {
             self.hist_idx = Some(idx + 1);
             self.buf = self.history[idx + 1].clone();
+            self.files = Default::default();
             self.paste_blocks.clear();
             self.image_blocks.clear();
         } else {
@@ -1781,12 +1845,15 @@ impl InputState {
             self.buf = self.draft.take().unwrap_or_default();
             self.paste_blocks = std::mem::take(&mut self.draft_paste_blocks);
             self.image_blocks = std::mem::take(&mut self.draft_image_blocks);
+            self.files = std::mem::take(&mut self.saved_files);
         }
         self.command_completion = None;
         self.cursor = self.buf.chars().count();
     }
 
     fn clear(&mut self) {
+        self.files = Default::default();
+        self.paste_write = None;
         self.buf.clear();
         self.cursor = 0;
         self.suggest = None;
@@ -1821,6 +1888,12 @@ impl InputState {
                     image_placeholder(&block.image, self.language),
                 )
             }))
+            .chain(
+                self.files
+                    .chips
+                    .iter()
+                    .map(|chip| (chip.start(), chip.end(), chip.value.label(self.language))),
+            )
             .collect::<Vec<_>>();
         blocks.sort_by_key(|(start, _, _)| *start);
         blocks

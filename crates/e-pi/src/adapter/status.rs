@@ -1,6 +1,6 @@
 //! Pi extension status projection; never replayed as native session history.
 
-use e_tui::agent::{DelegatedStatus, DelegatedTask, Delegation, SessionEvent};
+use e_runtime::agent::{DelegatedStatus, DelegatedTask, Delegation, SessionEvent};
 use serde::Deserialize;
 
 use super::{AdapterOutput, PiAdapter, FAST_STATUS_KEY};
@@ -21,12 +21,12 @@ pub(super) fn update(
         return text
             .as_deref()
             .and_then(|json| delegation(json, adapter.native_session_id()))
-            .map(|event| AdapterOutput::event(e_tui::AgentEvent::Session(event)))
+            .map(|event| AdapterOutput::event(e_runtime::AgentEvent::Session(event)))
             .unwrap_or_default();
     }
     if key == FAST_STATUS_KEY {
         adapter.fast_enabled = text.as_deref() == Some("fast");
-        return AdapterOutput::event(e_tui::AgentEvent::Session(SessionEvent::FastMode(
+        return AdapterOutput::event(e_runtime::AgentEvent::Session(SessionEvent::FastMode(
             adapter.fast_enabled,
         )));
     }

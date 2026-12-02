@@ -24,7 +24,7 @@ pub(super) fn apply_terminal_route(
             ui.pane_resize.cancel();
             let (close, effects) = match route {
                 TerminalRoute::Paste { text } => {
-                    menu.paste(&text);
+                    menu.paste(&crate::input::normalize_paste_text(&text));
                     (false, vec![])
                 }
                 TerminalRoute::ReadClipboard if menu.editor.is_some() => {
@@ -262,7 +262,11 @@ pub(super) fn apply_terminal_route(
                     && !app.session.history_exhausted
                     && !app.session.history_loading
                 {
-                    if let Some(seq) = app.session.min_seq {
+                    if let Some(seq) = app
+                        .session
+                        .min_seq
+                        .or(app.application_conversation.then_some(0))
+                    {
                         app.session.history_loading = true;
                         Some(seq)
                     } else {
@@ -368,7 +372,7 @@ pub(super) fn apply_terminal_route(
         }
         TerminalRoute::Paste { text } => {
             ui.mouse_selection.clear();
-            paste_text(ui.input, ui.input_page, &text);
+            paste_text(ui.input, ui.input_page, &text, ui.config.paste_file_bytes);
         }
         TerminalRoute::ReadClipboard => {
             ui.mouse_selection.clear();
@@ -435,6 +439,7 @@ pub(super) fn apply_terminal_route(
             }
             ui.mouse_selection.clear();
             match action {
+                Action::QuitConversation => effects.push(UiAction::Quit),
                 Action::CopyLink => {
                     let mut app = state.lock().unwrap();
                     app.link_copy.armed =
@@ -445,17 +450,43 @@ pub(super) fn apply_terminal_route(
                     ui.pane_resize.cancel();
                     state.lock().unwrap().toggle_preview_fullscreen();
                 }
+                Action::ChooseModel if state.lock().unwrap().pending_backend.is_some() => {
+                    state
+                        .lock()
+                        .unwrap()
+                        .push_error_message("Send a message before opening native model controls");
+                }
                 Action::ChooseModel => {
-                    *ui.input_page = Some(InputPageSession::model());
+                    *ui.input_page =
+                        Some(if state.lock().unwrap().frontend.has_legacy_controls() {
+                            InputPageSession::model()
+                        } else {
+                            InputPageSession::model_catalog()
+                        });
                     effects.push(agent_action(AgentRequest::ModelGet));
                 }
-                Action::ChooseEffort => {
-                    *ui.input_page = Some(InputPageSession::effort());
-                    effects.push(agent_action(AgentRequest::ModelGet));
-                }
-                Action::ResumeSession => {
-                    *ui.input_page = Some(InputPageSession::resume());
-                    effects.push(agent_action(AgentRequest::ListSessions));
+                Action::ChooseEffort | Action::ResumeSession => {
+                    let (application, detached) = {
+                        let app = state.lock().unwrap();
+                        (app.application_conversation, app.pending_backend.is_some())
+                    };
+                    if application && action == Action::ResumeSession {
+                        state.lock().unwrap().push_system_message("List e conversations with `eagent resume`; open one with `eagent resume <e-id>`.");
+                    } else if detached {
+                        state.lock().unwrap().push_error_message(
+                            "Send a message before opening native model controls",
+                        );
+                    } else if !state.lock().unwrap().frontend.has_legacy_controls() {
+                        state.lock().unwrap().push_error_message(
+                            "This control is unavailable on the active backend",
+                        );
+                    } else if action == Action::ChooseEffort {
+                        *ui.input_page = Some(InputPageSession::effort());
+                        effects.push(agent_action(AgentRequest::ModelGet));
+                    } else {
+                        *ui.input_page = Some(InputPageSession::resume());
+                        effects.push(agent_action(AgentRequest::ListSessions));
+                    }
                 }
                 Action::OpenMcp => {
                     let mut app = state.lock().unwrap();
@@ -658,6 +689,79 @@ pub(super) fn apply_reading_key(
     }
 }
 
+fn preview_paste_file(
+    size: TerminalSize,
+    now: Instant,
+    state: &Mutex<RuntimeState>,
+    ui: &mut TerminalUiState<'_>,
+) -> Vec<UiAction> {
+    use crate::{
+        input::PastePreview, PreviewContent, PreviewRef, PreviewRevealIntent, PreviewRevision,
+        PreviewTarget,
+    };
+    let (chip, source, reference) = match ui.input.paste_preview() {
+        Some(PastePreview::Ready(chip, reference)) => (chip, None, Some(reference)),
+        Some(PastePreview::Failed(chip, source)) => (chip, Some(source), None),
+        other => {
+            ui.notice.show(
+                tr(
+                    ui.config.language,
+                    if other.is_some() {
+                        "composer.file_wait"
+                    } else {
+                        "composer.file_no_chip"
+                    },
+                ),
+                now,
+            );
+            return Vec::new();
+        }
+    };
+    let mut app = state.lock().unwrap();
+    let key = chip.preview_key();
+    let revision = PreviewRevision(0);
+    let target = PreviewTarget {
+        id: key.0.clone(),
+        reference: if let Some(source) = source {
+            PreviewRef::Inline {
+                key,
+                revision,
+                content: PreviewContent::PlainText(crate::input::paste_preview_text(&source)),
+            }
+        } else {
+            PreviewRef::Deferred { key, revision }
+        },
+    };
+    // Reread and verify on every explicit Preview request.
+    app.preview
+        .select_with_intent(None, PreviewRevealIntent::Page);
+    let request = app
+        .preview
+        .select_with_intent(Some(target), PreviewRevealIntent::Page);
+    app.preview.scroll_to_start();
+    if matches!(
+        crate::ui::screen::layout(
+            Rect::new(0, 0, size.width, size.height),
+            app.message_pane_percent(),
+            app.preview_fullscreen()
+        ),
+        crate::ui::screen::ScreenLayout::MainOnly(_)
+    ) {
+        app.toggle_preview_fullscreen();
+    }
+    request
+        .zip(reference)
+        .map(|(request, reference)| {
+            UiAction::PasteFile(crate::action::PasteEffect::Preview {
+                chip,
+                reference,
+                request,
+            })
+        })
+        .into_iter()
+        .collect()
+}
+
 pub(super) fn apply_ordinary_key(
     key: KeyEvent,
     size: TerminalSize,
@@ -703,6 +807,33 @@ pub(super) fn apply_ordinary_key(
             ),
         )
     };
+    match ui
+        .config
+        .key_mapping
+        .resolve(ui.input.key_scope(idle), &key)
+    {
+        Some(Action::ConvertPasteFile) if ui.input.search.is_none() => {
+            if let Err(message) = ui.input.convert_paste_at_cursor() {
+                ui.notice.show(tr(ui.config.language, message), now);
+            }
+            return Vec::new();
+        }
+        Some(Action::PreviewPasteFile) if ui.input.search.is_none() => {
+            return preview_paste_file(size, now, state, ui);
+        }
+        _ => {}
+    }
+    let defer_send = {
+        let app = state.lock().unwrap();
+        app.pending_backend.is_some() || app.awaiting_first_admission
+    };
+    let saved = (matches!(
+        ui.config
+            .key_mapping
+            .resolve(ui.input.key_scope(idle), &key),
+        Some(Action::Send | Action::SendAsap | Action::SendAfterTurn)
+    ) && defer_send)
+        .then(|| ui.input.clone());
     let model_hint = ui.input.model_hint(ui.config, &catalogs);
     let action = ui.input.handle_key_with_macros(
         &key,
@@ -712,6 +843,30 @@ pub(super) fn apply_ordinary_key(
         model_hint,
         &ui.config.prompt_macros,
     );
+    if let Some(saved) = saved {
+        use super::InputAction;
+        match action {
+            InputAction::Send(prompt) | InputAction::SendAfterTurn(prompt) => {
+                *ui.input = saved;
+                let mut app = state.lock().unwrap();
+                if app.awaiting_first_admission {
+                    app.push_error_message("Wait for the first input to be acknowledged");
+                } else if !app.starting_backend && app.first_send.is_none() {
+                    app.first_send = Some(prompt);
+                }
+                return Vec::new();
+            }
+            InputAction::Macro { .. } => {
+                *ui.input = saved;
+                state
+                    .lock()
+                    .unwrap()
+                    .push_error_message("Send an ordinary message before using prompt macros");
+                return Vec::new();
+            }
+            _ => {}
+        }
+    }
     if matches!(
         action,
         super::InputAction::Send(_)
@@ -835,6 +990,8 @@ pub(super) fn apply_ordinary_key(
                             frontend: match app.frontend {
                                 crate::FrontendKind::Dsh => "e-dsh",
                                 crate::FrontendKind::Pi => "e-pi",
+                                crate::FrontendKind::Codex => "e-codex",
+                                crate::FrontendKind::Antigravity => "e-antigravity",
                             }
                             .into(),
                             session_id,

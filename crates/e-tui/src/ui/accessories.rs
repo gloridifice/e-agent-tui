@@ -1,4 +1,5 @@
 use super::*;
+use crate::action::PromptDisplay;
 use crate::{
     i18n::{tr, tr_args, Language},
     input::Suggestion,

@@ -53,6 +53,10 @@ pub struct RuntimeState {
     /// Kernel-neutral application root. Existing field-style callers are
     /// temporarily forwarded through `Deref` while lifecycle owners move.
     pub tui: TuiApp,
+    pub application_conversation: bool,
+    pub first_send: Option<e_runtime::PromptInput>,
+    pub awaiting_first_admission: bool,
+    pub open_new_conversation: bool,
     pub side_sessions_available: bool,
     pub side_commands: std::collections::VecDeque<super::sessions::SideSessionCommand>,
     #[cfg(test)]
@@ -77,6 +81,10 @@ impl Default for RuntimeState {
     fn default() -> Self {
         Self {
             tui: TuiApp::default(),
+            application_conversation: false,
+            first_send: None,
+            awaiting_first_admission: false,
+            open_new_conversation: false,
             side_sessions_available: false,
             side_commands: Default::default(),
             #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Session attachment, title, snapshot, and session-list projection for Pi.
 
-use e_tui::agent::{
+use e_runtime::agent::{
     timeline::{TimelineFact, TimelineRecord},
     tool::ActivityState,
     AgentEvent, AgentStatus, AttachedSession, SessionEvent, TimelineEvent,
@@ -217,9 +217,13 @@ pub(super) fn live_message(adapter: &mut PiAdapter, message: &Value) -> AdapterO
         Some("assistant") => {
             let fact = assistant_fact(message, Some(adapter.current_turn.max(1)), Some(0));
             let outcome = match message.get("stopReason").and_then(Value::as_str) {
-                Some("stop" | "toolUse") => Some(e_tui::agent::timeline::LifecycleOutcome::Success),
-                Some("error" | "length") => Some(e_tui::agent::timeline::LifecycleOutcome::Failure),
-                Some("aborted") => Some(e_tui::agent::timeline::LifecycleOutcome::Cancelled),
+                Some("stop" | "toolUse") => {
+                    Some(e_runtime::agent::timeline::LifecycleOutcome::Success)
+                }
+                Some("error" | "length") => {
+                    Some(e_runtime::agent::timeline::LifecycleOutcome::Failure)
+                }
+                Some("aborted") => Some(e_runtime::agent::timeline::LifecycleOutcome::Cancelled),
                 _ => None,
             };
             let mut output = adapter.timeline(TimelineFact::ResponseMetrics {

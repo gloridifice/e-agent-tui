@@ -79,14 +79,13 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Build executables
-        run: cargo build --release --locked --target "$TARGET" -p e-dsh -p e-pi --bins
-      - name: Stage executables and documentation
+      - name: Build eagent
+        run: cargo build --release --locked --target "$TARGET" -p e-agent --bin eagent
+      - name: Stage eagent and documentation
         run: |
           mkdir -p staging dist
-          cp "target/$TARGET/release/dshe$EXE_EXTENSION" staging/
-          cp "target/$TARGET/release/pie$EXE_EXTENSION" staging/
-          cp README.md LICENSE-MIT LICENSE-APACHE staging/
+          cp "target/$TARGET/release/eagent$EXE_EXTENSION" staging/
+          cp crates/e-agent/README.md LICENSE-MIT LICENSE-APACHE staging/
       - name: Package Linux archive
         if: runner.os == 'Linux'
         run: tar -czf "dist/e-$RELEASE_TAG-$TARGET.tar.gz" -C staging .

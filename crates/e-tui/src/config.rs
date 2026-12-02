@@ -298,19 +298,7 @@ impl<'de> Deserialize<'de> for PaneWidthPercent {
     }
 }
 
-/// User-wide route stored separately from frontend presentation settings.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct CompactionModel {
-    pub version: u32,
-    pub provider: String,
-    pub model: String,
-}
-
-impl CompactionModel {
-    pub fn is_valid(&self) -> bool {
-        self.version == 1 && !self.provider.trim().is_empty() && !self.model.trim().is_empty()
-    }
-}
+pub use e_runtime::CompactionModel;
 
 // ---------- full config ----------
 
@@ -338,7 +326,6 @@ pub struct Config {
     pub background_color: HexRgb,
     // Behavior
     pub language: Language,
-    pub remember_last_session: bool,
     pub error_auto_retry: bool,
     pub model_marks: crate::model_marks::ModelMarks,
     pub model_default_efforts: crate::model_defaults::ModelDefaultEfforts,
@@ -348,6 +335,7 @@ pub struct Config {
     pub default_mode: String,
     pub enter_sends: bool,
     pub paste_placeholder_chars: usize,
+    pub paste_file_bytes: usize,
     pub long_content_lines: usize,
     pub copy_toast_secs: u64,
     pub history_limit: usize,

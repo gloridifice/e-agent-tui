@@ -172,6 +172,7 @@ pub(crate) fn command_mutates_backend(line: &str) -> bool {
                 | CommandAction::Theme
                 | CommandAction::PromptMacro
                 | CommandAction::Side
+                | CommandAction::Agent
         )
     })
 }
@@ -284,11 +285,71 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
     let Some((name, raw_input)) = parse_line(&line) else {
         return outcome;
     };
+    {
+        let mut app = context.state.lock().unwrap();
+        if app.application_conversation && name == "resume" {
+            app.push_system_message(
+                "List e conversations with `eagent resume`; open one with `eagent resume <e-id>`.",
+            );
+            return outcome;
+        }
+        if app.application_conversation && name == "new" {
+            if raw_input.trim().is_empty() && !context.question_open && !context.approval_open {
+                app.open_new_conversation = true;
+            } else {
+                app.push_error_message("Use bare /new to open a detached e conversation when idle");
+                outcome.restore_input = true;
+            }
+            return outcome;
+        }
+        if let Some(backend) = app.pending_backend {
+            if name == "agent" {
+                let target = raw_input.trim();
+                if target.is_empty() {
+                    app.push_system_message(format!(
+                        "Pending agent: {}. Select with /agent pi|dsh|codex|antigravity.",
+                        backend.name()
+                    ));
+                } else if app.starting_backend {
+                    app.push_error_message("An agent is already starting");
+                } else if let Some(target) = e_runtime::BackendId::from_name(target) {
+                    app.pending_backend = Some(target);
+                    app.frontend = crate::FrontendKind::from(target);
+                    app.push_system_message(format!("Pending agent: {}", target.name()));
+                } else {
+                    app.push_error_message("Unknown agent. Use pi, dsh, codex or antigravity.");
+                }
+                return outcome;
+            }
+            if name == "reload" {
+                outcome.reload_config = true;
+                return outcome;
+            }
+            if !matches!(
+                name,
+                "help"
+                    | "read"
+                    | "history"
+                    | "settings"
+                    | "theme"
+                    | "econfig"
+                    | "copy"
+                    | "quit"
+                    | "exit"
+                    | "q"
+            ) {
+                app.push_error_message("Send an ordinary message before using native controls");
+                outcome.restore_input = true;
+                return outcome;
+            }
+        }
+    }
     if is_colon_skill_invocation(name) || (name == "skill" && !raw_input.trim().is_empty()) {
         submit_skill(line, &context, &mut outcome);
         return outcome;
     }
-    let is_pi = context.state.lock().unwrap().frontend == crate::FrontendKind::Pi;
+    let frontend = context.state.lock().unwrap().frontend;
+    let is_pi = frontend == crate::FrontendKind::Pi;
     let mcp_available = context.state.lock().unwrap().mcp_available;
     if name == "mcp" && mcp_available {
         let parts = raw_input.split_whitespace().collect::<Vec<_>>();
@@ -349,6 +410,24 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
         }
         return outcome;
     };
+
+    if !frontend.has_legacy_controls()
+        && (matches!(
+            command.action,
+            CommandAction::New
+                | CommandAction::Resume
+                | CommandAction::Login
+                | CommandAction::Compact
+                | CommandAction::Effort
+        ) || (command.action == CommandAction::Model && !raw_input.trim().is_empty()))
+    {
+        push_error(
+            context.state,
+            "This control is unavailable on the active backend",
+        );
+        outcome.restore_input = true;
+        return outcome;
+    }
 
     match command.action {
         CommandAction::PromptMacro => {
@@ -443,7 +522,11 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
                 // The model picker is session-independent: providers and models
                 // come from the host catalog, and a pending selection is applied
                 // to the next materialized session (including a deferred `/new`).
-                *context.input_page = Some(InputPageSession::model());
+                *context.input_page = Some(if frontend.has_legacy_controls() {
+                    InputPageSession::model()
+                } else {
+                    InputPageSession::model_catalog()
+                });
                 outcome.outbound.push(AgentRequest::ModelGet);
             } else {
                 let parts: Vec<_> = reference.split_whitespace().collect();
@@ -680,6 +763,16 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
                     Err(message) => push_error(context.state, message),
                 }
             }
+        }
+        CommandAction::Agent => {
+            let target = raw_input.trim();
+            let reason = match target {
+                "" => format!("Active backend: {}. In-place switching is unavailable; select pi, dsh, codex or antigravity at startup with --agent", frontend.label()),
+                target if target == frontend.label() => format!("{target} is already the active backend"),
+                target if e_runtime::BackendId::from_name(target).is_some() => format!("Cannot switch to {target}: safe continuation and history handoff are not qualified"),
+                _ => "Unknown agent. Use pi, dsh, codex or antigravity at startup".into(),
+            };
+            push_error(context.state, reason);
         }
         CommandAction::Quit => {
             if !reject_arguments(&context, name, raw_input) {

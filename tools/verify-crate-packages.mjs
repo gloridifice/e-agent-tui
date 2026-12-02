@@ -28,7 +28,19 @@ function verify() {
   const metadata = JSON.parse(run(cargo, [
     'metadata', '--no-deps', '--format-version', '1', '--locked',
   ], { stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8' }))
-  const packages = metadata.packages.filter((pkg) => metadata.workspace_members.includes(pkg.id))
+  const workspace = metadata.packages.filter((pkg) => metadata.workspace_members.includes(pkg.id))
+  const remaining = new Map(workspace.map(pkg => [pkg.name, pkg]))
+  const packages = []
+  while (remaining.size) {
+    const ready = [...remaining.values()].filter(pkg =>
+      pkg.dependencies.every(dep => dep.kind === 'dev' || !remaining.has(dep.name)),
+    )
+    if (!ready.length) throw new Error('cycle in workspace package dependencies')
+    for (const pkg of ready) {
+      remaining.delete(pkg.name)
+      packages.push(pkg)
+    }
+  }
 
   run(cargo, [
     'package',

@@ -1,0 +1,14 @@
+[package]
+name = "e-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Headless contracts for native agent runtimes"
+autobins = false
+
+[dependencies]
+pulldown-cmark = "0.13"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }

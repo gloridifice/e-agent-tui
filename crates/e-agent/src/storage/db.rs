@@ -1,0 +1,734 @@
+use std::{
+    collections::{HashMap, HashSet},
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use rusqlite::{
+    params, Connection, OptionalExtension, Transaction, TransactionBehavior::Immediate,
+};
+
+use crate::artifacts::{self, Artifact, ArtifactId, ArtifactKind};
+
+use super::{model::*, root, Error, Result};
+
+const APPLICATION_ID: i64 = 0x45414754;
+const SCHEMA_VERSION: i64 = 3;
+
+pub(super) struct Database {
+    pub(super) sql: Connection,
+    pub(super) root: PathBuf,
+}
+
+impl Database {
+    pub(super) fn open(path: Option<PathBuf>) -> Result<Self> {
+        let root = root::open(path)?;
+        let mut sql = Connection::open(root.join("history.sqlite3"))?;
+        sql.busy_timeout(Duration::from_millis(750))?;
+        sql.pragma_update(None, "foreign_keys", true)?;
+        sql.pragma_update(None, "trusted_schema", false)?;
+        sql.pragma_update(None, "synchronous", "FULL")?;
+        if schema_version(&sql)? < SCHEMA_VERSION {
+            let tx = sql.transaction_with_behavior(Immediate)?;
+            let version = schema_version(&tx)?;
+            if version == 0 {
+                tx.execute_batch(include_str!("schema.sql"))?;
+                tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+            }
+            if version < 2 {
+                tx.execute_batch(include_str!("resume-index.sql"))?;
+            }
+            if version < 3 {
+                tx.execute_batch(
+                    "CREATE TABLE drafts (
+                    conversation TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+                    body TEXT NOT NULL
+                ) STRICT;",
+                )?;
+            }
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+            root::sync_parent(&root.join("history.sqlite3"))?;
+        }
+        Ok(Self { sql, root })
+    }
+
+    pub(super) fn acquire(&self, id: &ConversationId) -> Result<fs::File> {
+        let dir = self.root.join("locks");
+        root::check(&dir, true)?;
+        let path = dir.join(id.as_str());
+        root::check_if_exists(&path, false)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        file.try_lock().map_err(|e| match e {
+            fs::TryLockError::WouldBlock => Error::Locked,
+            fs::TryLockError::Error(e) => Error::Io(e),
+        })?;
+        Ok(file)
+    }
+
+    pub(super) fn active(&self, id: &ConversationId) -> Result<ConversationInfo> {
+        self.sql.query_row(
+            "SELECT id, workspace, title, active_binding FROM conversations WHERE id = ? AND deleted = 0",
+            [id], conversation,
+        ).optional()?.ok_or(Error::Missing("conversation not found or pending deletion"))
+    }
+
+    pub(super) fn conversations(
+        &self,
+        after: Option<ConversationId>,
+    ) -> Result<Vec<ConversationInfo>> {
+        let mut query = self.sql.prepare(
+            "SELECT id, workspace, title, active_binding FROM conversations
+            WHERE deleted = 0 AND id > ? ORDER BY id LIMIT ?",
+        )?;
+        let rows = query.query_map(
+            params![
+                after.as_ref().map_or("", ConversationId::as_str),
+                PAGE_SIZE as i64
+            ],
+            conversation,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn recent(&self) -> Result<Vec<ResumeSummary>> {
+        let mut query = self.sql.prepare(
+            "SELECT c.id, c.title, c.workspace, b.agent_instance, nullif(c.activity_ms, 0)
+             FROM conversations c LEFT JOIN bindings b ON b.conversation = c.id AND b.id = c.active_binding
+             WHERE c.deleted = 0 ORDER BY c.activity_ms DESC, c.id DESC LIMIT ?",
+        )?;
+        let rows = query.query_map([PAGE_SIZE as i64], |row| {
+            Ok(ResumeSummary {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                workspace: row.get(2)?,
+                last_bound_agent: row.get(3)?,
+                activity_unix_ms: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn bindings(&self, id: &ConversationId) -> Result<Vec<Binding>> {
+        let mut query = self.sql.prepare(
+            "SELECT id, agent_instance, compatibility, resume_ref, source_id
+            FROM bindings WHERE conversation = ? ORDER BY id LIMIT ?",
+        )?;
+        let rows = query.query_map(params![id, MAX_BINDINGS as i64 + 1], |row| {
+            Ok(Binding {
+                id: row.get(0)?,
+                agent_instance: row.get(1)?,
+                compatibility: row.get(2)?,
+                native: row
+                    .get::<_, Option<String>>(3)?
+                    .map(|resume_ref| {
+                        Ok::<_, rusqlite::Error>(NativeSession {
+                            resume_ref,
+                            source_id: row.get(4)?,
+                        })
+                    })
+                    .transpose()?,
+            })
+        })?;
+        let bindings: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+        if bindings.len() > MAX_BINDINGS {
+            return Err(Error::Limit("conversation binding limit reached"));
+        }
+        Ok(bindings)
+    }
+
+    pub(super) fn append(&mut self, id: &ConversationId, record: Record) -> Result<Watermark> {
+        let dir = self.artifact_dir(id)?;
+        let tx = self.sql.transaction_with_behavior(Immediate)?;
+        let mark = append_record(&tx, &dir, id, record)?;
+        tx.commit()?;
+        Ok(mark)
+    }
+
+    pub(super) fn accept_input(
+        &mut self,
+        id: &ConversationId,
+        operation: &OperationId,
+        record: Record,
+    ) -> Result<Watermark> {
+        let dir = self.artifact_dir(id)?;
+        let tx = self.sql.transaction_with_behavior(Immediate)?;
+        let updated = tx.execute(
+            "UPDATE deliveries SET state = ? WHERE conversation = ? AND operation = ?
+            AND state = ? AND binding = ? AND run = ?",
+            params![
+                DeliveryState::Accepted as i64,
+                id,
+                operation,
+                DeliveryState::Uncertain as i64,
+                record.binding,
+                record.run
+            ],
+        )?;
+        if updated != 1 {
+            return Err(Error::Conflict(
+                "input admission does not match the uncertain delivery",
+            ));
+        }
+        let mark = append_record(&tx, &dir, id, record)?;
+        tx.commit()?;
+        Ok(mark)
+    }
+
+    pub(super) fn activate(
+        &mut self,
+        id: &ConversationId,
+        expected: Option<BindingId>,
+        target: BindingId,
+        marker: RecordId,
+    ) -> Result<Watermark> {
+        let dir = self.artifact_dir(id)?;
+        let tx = self.sql.transaction_with_behavior(Immediate)?;
+        if expected.as_ref() == Some(&target)
+            || tx.execute(
+                "UPDATE conversations SET active_binding = ?
+            WHERE id = ? AND deleted = 0 AND active_binding IS ?",
+                params![target, id, expected],
+            )? != 1
+        {
+            return Err(Error::Conflict(
+                "active binding changed or already selected",
+            ));
+        }
+        let mark = append_record(
+            &tx,
+            &dir,
+            id,
+            Record {
+                id: marker,
+                binding: target,
+                run: None,
+                native_item: None,
+                content: RecordContent::BindingChanged { previous: expected },
+                attachments: Vec::new(),
+            },
+        )?;
+        tx.commit()?;
+        Ok(mark)
+    }
+
+    pub(super) fn watermark(&self, id: &ConversationId) -> Result<Watermark> {
+        Ok(Watermark(self.sql.query_row(
+            "SELECT coalesce(max(seq), 0) FROM records WHERE conversation = ?",
+            [id],
+            |r| r.get(0),
+        )?))
+    }
+
+    pub(super) fn records(
+        &self,
+        id: &ConversationId,
+        through: Watermark,
+        after: Watermark,
+        reverse: bool,
+    ) -> Result<RecordPage> {
+        let mut query = self.sql.prepare(if reverse {
+            "SELECT seq, id, binding, run, native_item, body FROM records
+             WHERE conversation = ? AND seq > ? AND seq <= ? ORDER BY seq DESC LIMIT ?"
+        } else {
+            "SELECT seq, id, binding, run, native_item, body FROM records
+             WHERE conversation = ? AND seq > ? AND seq <= ? ORDER BY seq LIMIT ?"
+        })?;
+        let mut rows = query.query(params![id, after.0, through.0, PAGE_SIZE as i64 + 1])?;
+        let mut records = Vec::new();
+        let mut next_after = None;
+        let mut attachments = self.sql.prepare(
+            "SELECT artifact FROM record_artifacts
+            WHERE conversation = ? AND item = ? ORDER BY position LIMIT ?",
+        )?;
+        while let Some(row) = rows.next()? {
+            if records.len() == PAGE_SIZE {
+                next_after = records.last().map(|(mark, _)| *mark);
+                break;
+            }
+            let item: RecordId = row.get(1)?;
+            let refs = attachments
+                .query_map(params![id, item, MAX_RECORD_ARTIFACTS as i64 + 1], |row| {
+                    row.get(0)
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let record = Record {
+                id: item,
+                binding: row.get(2)?,
+                run: row.get(3)?,
+                native_item: row.get(4)?,
+                content: serde_json::from_str(
+                    row.get_ref(5)?.as_str().map_err(rusqlite::Error::from)?,
+                )?,
+                attachments: refs,
+            };
+            super::check_record(&record)?;
+            records.push((Watermark(row.get(0)?), record));
+        }
+        if reverse {
+            records.reverse();
+        }
+        Ok(RecordPage {
+            records,
+            next_after,
+        })
+    }
+
+    pub(super) fn prepare_handoff(&mut self, id: &ConversationId, handoff: Handoff) -> Result<()> {
+        let dir = self.artifact_dir(id)?;
+        if handoff.watermark.0 < 0 || handoff.watermark > self.watermark(id)? {
+            return Err(Error::Invalid("invalid handoff watermark"));
+        }
+        let tx = self.sql.transaction_with_behavior(Immediate)?;
+        for item in handoff.selected.iter().chain(&handoff.omitted) {
+            if !tx.query_row("SELECT EXISTS (SELECT 1 FROM records WHERE conversation = ? AND id = ? AND seq <= ?)",
+                params![id, item, handoff.watermark.0], |row| row.get::<_, bool>(0))? {
+                return Err(Error::Missing("handoff item is outside the source watermark"));
+            }
+        }
+        if let Some(index) = &handoff.history_index {
+            verify_index(&tx, &dir, id, index, Some(handoff.watermark))?;
+        }
+        tx.execute("INSERT INTO handoffs (conversation, id, target, history_index, body) VALUES (?, ?, ?, ?, ?)",
+            params![id, handoff.id, handoff.target, handoff.history_index, serde_json::to_string(&handoff)?])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn prepare_delivery(
+        &mut self,
+        id: &ConversationId,
+        delivery: Delivery,
+    ) -> Result<()> {
+        let tx = self.sql.transaction_with_behavior(Immediate)?;
+        let (run, handoff) = match delivery.kind {
+            DeliveryKind::Input { run } => {
+                tx.execute(
+                    "INSERT OR IGNORE INTO runs (conversation, binding, id) VALUES (?, ?, ?)",
+                    params![id, delivery.binding, run],
+                )?;
+                (Some(run), None)
+            }
+            DeliveryKind::Context { handoff } => (None, Some(handoff)),
+        };
+        tx.execute("INSERT INTO deliveries (conversation, operation, binding, run, handoff, state) VALUES (?, ?, ?, ?, ?, ?)",
+            params![id, delivery.operation, delivery.binding, run, handoff, DeliveryState::Prepared as i64])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn delivery(
+        &self,
+        id: &ConversationId,
+        op: &OperationId,
+    ) -> Result<Option<Delivery>> {
+        let mut query = self.sql.prepare("SELECT operation, binding, run, handoff, state FROM deliveries WHERE conversation = ? AND operation = ?")?;
+        Ok(query.query_row(params![id, op], delivery).optional()?)
+    }
+
+    pub(super) fn unsettled(
+        &self,
+        id: &ConversationId,
+        after: Option<OperationId>,
+    ) -> Result<Vec<Delivery>> {
+        let mut query = self.sql.prepare(
+            "SELECT operation, binding, run, handoff, state FROM deliveries
+            WHERE conversation = ? AND operation > ? AND state < 4 ORDER BY operation LIMIT ?",
+        )?;
+        let rows = query.query_map(
+            params![
+                id,
+                after.as_ref().map_or("", OperationId::as_str),
+                PAGE_SIZE as i64
+            ],
+            delivery,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn context_deliveries(
+        &self,
+        id: &ConversationId,
+        binding: &BindingId,
+        after: Option<OperationId>,
+    ) -> Result<Vec<Delivery>> {
+        let mut query = self.sql.prepare("SELECT operation, binding, run, handoff, state FROM deliveries
+            WHERE conversation = ? AND binding = ? AND handoff IS NOT NULL AND operation > ? ORDER BY operation LIMIT ?")?;
+        let rows = query.query_map(
+            params![
+                id,
+                binding,
+                after.as_ref().map_or("", OperationId::as_str),
+                PAGE_SIZE as i64
+            ],
+            delivery,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn artifact_dir(&self, id: &ConversationId) -> Result<PathBuf> {
+        let parent = self.root.join("artifacts");
+        root::check(&parent, true)?;
+        Ok(parent.join(id.as_str()))
+    }
+
+    pub(super) fn artifact(&self, id: &ConversationId, artifact: &ArtifactId) -> Result<Artifact> {
+        load_artifact(&self.sql, &self.artifact_dir(id)?, id, artifact)?
+            .ok_or(Error::Missing("artifact not found"))
+    }
+
+    pub(super) fn verify_index(&self, id: &ConversationId, index: &ArtifactId) -> Result<Artifact> {
+        verify_index(&self.sql, &self.artifact_dir(id)?, id, index, None)
+    }
+
+    pub(super) fn reconcile(&self, id: &ConversationId) -> Result<()> {
+        let mut query = self
+            .sql
+            .prepare("SELECT id, kind FROM artifacts WHERE conversation = ? LIMIT ?")?;
+        let files = query
+            .query_map(params![id, artifacts::MAX_FILES as i64 + 1], |row| {
+                Ok((row.get::<_, ArtifactId>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        if files.len() > artifacts::MAX_FILES {
+            return Err(Error::Limit("conversation artifact count exceeded"));
+        }
+        artifacts::reconcile(&self.artifact_dir(id)?, |file, ext| {
+            files
+                .get(file)
+                .is_some_and(|&kind| (kind == ArtifactKind::HistoryIndex as i64) == (ext == "json"))
+        })
+    }
+
+    pub(super) fn delete(&mut self, id: &ConversationId) -> Result<()> {
+        // Commit the tombstone first: after an interruption, never resume with only some files.
+        if self
+            .sql
+            .execute("UPDATE conversations SET deleted = 1 WHERE id = ?", [id])?
+            != 1
+        {
+            return Err(Error::Missing("conversation not found"));
+        }
+        let dir = self.artifact_dir(id)?;
+        artifacts::reconcile(&dir, |_, _| false)?;
+        match fs::remove_dir(&dir) {
+            Ok(()) => root::sync_parent(&dir)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        self.sql.execute(
+            "DELETE FROM conversations WHERE id = ? AND deleted = 1",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn index_attachments(
+        &self,
+        id: &ConversationId,
+        mark: Watermark,
+        items: &[(BindingId, ArtifactId)],
+    ) -> Result<super::IndexAttachments> {
+        let mut files = HashMap::new();
+        for (binding, file) in items {
+            let scoped: bool = self.sql.query_row(
+                "SELECT EXISTS (SELECT 1 FROM record_artifacts a JOIN records r
+                ON a.conversation = r.conversation AND a.item = r.id
+                WHERE a.conversation = ? AND a.artifact = ? AND r.binding = ? AND r.seq <= ?)",
+                params![id, file, binding, mark.0],
+                |r| r.get(0),
+            )?;
+            if !scoped {
+                return Err(Error::Missing(
+                    "history attachment is not referenced by this binding at this watermark",
+                ));
+            }
+            let artifact = self.artifact(id, file)?;
+            if artifact.kind != ArtifactKind::Paste {
+                return Err(Error::Invalid(
+                    "history attachment must be a paste artifact",
+                ));
+            }
+            artifacts::verify(&artifact)?;
+            files.insert((binding.clone(), file.clone()), artifact);
+        }
+        Ok(files)
+    }
+
+    pub(super) fn publish(
+        &mut self,
+        id: &ConversationId,
+        entries: Vec<(Artifact, String)>,
+        index: Option<IndexLinks<'_>>,
+    ) -> Result<()> {
+        let dir = self.artifact_dir(id)?;
+        let result = publish(&mut self.sql, &dir, id, entries, index);
+        if result.is_err() {
+            self.reconcile(id)?;
+        }
+        result
+    }
+}
+
+type IndexLinks<'a> = (&'a ArtifactId, &'a HashSet<ArtifactId>);
+
+fn schema_version(sql: &Connection) -> Result<i64> {
+    let app: i64 = sql.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let version: i64 = sql.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    match (app, version) {
+        (APPLICATION_ID, 1..=SCHEMA_VERSION) => Ok(version),
+        (APPLICATION_ID, other) => Err(Error::SchemaVersion(other)),
+        (0, 0)
+            if sql.query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )? =>
+        {
+            Ok(0)
+        }
+        _ => Err(Error::ForeignDatabase),
+    }
+}
+
+fn conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationInfo> {
+    Ok(ConversationInfo {
+        id: row.get(0)?,
+        workspace: PathBuf::from(row.get::<_, String>(1)?),
+        title: row.get(2)?,
+        active_binding: row.get(3)?,
+    })
+}
+
+fn delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<Delivery> {
+    let (run, handoff) = (
+        row.get::<_, Option<RunId>>(2)?,
+        row.get::<_, Option<HandoffId>>(3)?,
+    );
+    let kind = match (run, handoff) {
+        (Some(run), None) => DeliveryKind::Input { run },
+        (None, Some(handoff)) => DeliveryKind::Context { handoff },
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    let state = DeliveryState::decode(row.get(4)?).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Integer, Box::new(e))
+    })?;
+    Ok(Delivery {
+        operation: row.get(0)?,
+        binding: row.get(1)?,
+        kind,
+        state,
+    })
+}
+
+fn append_record(
+    tx: &Transaction<'_>,
+    dir: &Path,
+    id: &ConversationId,
+    record: Record,
+) -> Result<Watermark> {
+    if let Some(run) = &record.run {
+        // Native-origin input can be observed without an application delivery record.
+        tx.execute(
+            "INSERT OR IGNORE INTO runs (conversation, binding, id) VALUES (?, ?, ?)",
+            params![id, record.binding, run],
+        )?;
+    }
+    let mark = tx.query_row(
+        "INSERT INTO records (conversation, id, binding, run, native_item, body)
+        VALUES (?, ?, ?, ?, ?, ?) RETURNING seq",
+        params![
+            id,
+            record.id,
+            record.binding,
+            record.run,
+            record.native_item,
+            serde_json::to_string(&record.content)?
+        ],
+        |r| r.get(0),
+    )?;
+    for (position, file) in record.attachments.iter().enumerate() {
+        let artifact =
+            load_artifact(tx, dir, id, file)?.ok_or(Error::Missing("paste artifact not found"))?;
+        if artifact.kind != ArtifactKind::Paste {
+            return Err(Error::Invalid("record attachment must be a paste artifact"));
+        }
+        artifacts::verify(&artifact)?;
+        tx.execute("INSERT INTO record_artifacts (conversation, item, position, artifact) VALUES (?, ?, ?, ?)",
+            params![id, record.id, position as i64, file])?;
+    }
+    Ok(Watermark(mark))
+}
+
+fn load_artifact(
+    sql: &Connection,
+    dir: &Path,
+    id: &ConversationId,
+    artifact: &ArtifactId,
+) -> Result<Option<Artifact>> {
+    sql.query_row(
+        "SELECT kind, bytes, sha256 FROM artifacts WHERE conversation = ? AND id = ?",
+        params![id, artifact],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, [u8; 32]>(2)?,
+            ))
+        },
+    )
+    .optional()?
+    .map(|(kind, bytes, hash)| {
+        Artifact::new(
+            dir,
+            artifact.clone(),
+            ArtifactKind::decode(kind)?,
+            artifact_len(bytes)?,
+            hash,
+        )
+    })
+    .transpose()
+}
+
+fn artifact_len(bytes: i64) -> Result<usize> {
+    usize::try_from(bytes).map_err(|_| Error::Invalid("invalid persisted artifact size"))
+}
+
+fn verify_index(
+    sql: &Connection,
+    dir: &Path,
+    id: &ConversationId,
+    index: &ArtifactId,
+    expected: Option<Watermark>,
+) -> Result<Artifact> {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        version: u32,
+        revision: ArtifactId,
+        conversation: ConversationId,
+        application_watermark: Watermark,
+    }
+    let index =
+        load_artifact(sql, dir, id, index)?.ok_or(Error::Missing("history index not found"))?;
+    if index.kind != ArtifactKind::HistoryIndex {
+        return Err(Error::Invalid("expected a history index"));
+    }
+    let header: Header = serde_json::from_str(&artifacts::read(&index)?)?;
+    if header.version != 1 || header.revision != index.id || header.conversation != *id {
+        return Err(Error::Invalid(
+            "inconsistent persisted history index provenance",
+        ));
+    }
+    if expected.is_some_and(|mark| mark != header.application_watermark) {
+        return Err(Error::Conflict(
+            "history index and handoff watermarks differ",
+        ));
+    }
+    let mut query = sql.prepare("SELECT p.id, p.kind, p.bytes, p.sha256 FROM history_files h JOIN artifacts p
+        ON p.conversation = h.conversation AND p.id = h.file WHERE h.conversation = ? AND h.revision = ? LIMIT ?")?;
+    let limit = super::MAX_INDEX_PARTS + super::MAX_INDEX_ATTACHMENTS;
+    let mut rows = query.query(params![id, index.id, limit as i64 + 1])?;
+    let mut count = 0;
+    while let Some(row) = rows.next()? {
+        count += 1;
+        let kind = ArtifactKind::decode(row.get(1)?)?;
+        if count > limit || kind == ArtifactKind::HistoryIndex {
+            return Err(Error::Invalid(
+                "inconsistent persisted history file references",
+            ));
+        }
+        artifacts::verify(&Artifact::new(
+            dir,
+            row.get(0)?,
+            kind,
+            artifact_len(row.get(2)?)?,
+            row.get(3)?,
+        )?)?;
+    }
+    Ok(index)
+}
+
+fn publish(
+    sql: &mut Connection,
+    dir: &Path,
+    id: &ConversationId,
+    entries: Vec<(Artifact, String)>,
+    index: Option<IndexLinks<'_>>,
+) -> Result<()> {
+    let tx = sql.transaction_with_behavior(Immediate)?;
+    let mut new = Vec::new();
+    for (file, text) in entries {
+        if let Some(existing) = load_artifact(&tx, dir, id, &file.id)? {
+            if (existing.kind, existing.bytes, existing.sha256)
+                != (file.kind, file.bytes, file.sha256)
+            {
+                return Err(Error::Conflict(
+                    "artifact identity already contains different data",
+                ));
+            }
+            if index.is_some() {
+                return Err(Error::Conflict("history revision or part already exists"));
+            }
+            artifacts::verify(&existing)?;
+        } else {
+            new.push((file, text));
+        }
+    }
+    let (count, bytes): (i64, i64) = tx.query_row(
+        "SELECT count(*), coalesce(sum(bytes), 0) FROM artifacts WHERE conversation = ?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let total_count: i64 = tx.query_row("SELECT count(*) FROM artifacts", [], |r| r.get(0))?;
+    let total: i64 = tx.query_row("SELECT coalesce(sum(bytes), 0) FROM artifacts", [], |r| {
+        r.get(0)
+    })?;
+    let added: i64 = new.iter().map(|(file, _)| file.bytes as i64).sum();
+    if count + new.len() as i64 > artifacts::MAX_FILES as i64
+        || total_count + new.len() as i64 > artifacts::MAX_TOTAL_FILES as i64
+        || bytes + added > artifacts::MAX_CONVERSATION_BYTES
+        || total + added > artifacts::MAX_TOTAL_BYTES
+    {
+        return Err(Error::Limit(
+            "artifact quota reached; delete an unneeded conversation to free space",
+        ));
+    }
+    // Entries are ordered by the caller: immutable parts first, then the index.
+    for (file, text) in &new {
+        artifacts::publish(file, text)?;
+        tx.execute(
+            "INSERT INTO artifacts (conversation, id, kind, bytes, sha256) VALUES (?, ?, ?, ?, ?)",
+            params![
+                id,
+                file.id,
+                file.kind as i64,
+                file.bytes as i64,
+                file.sha256
+            ],
+        )?;
+    }
+    if let Some((index, attachments)) = index {
+        for file in attachments {
+            tx.execute(
+                "INSERT INTO history_files (conversation, revision, file) VALUES (?, ?, ?)",
+                params![id, index, file],
+            )?;
+        }
+        for (file, _) in &new {
+            if file.kind == ArtifactKind::HistoryPart {
+                tx.execute(
+                    "INSERT INTO history_files (conversation, revision, file) VALUES (?, ?, ?)",
+                    params![id, index, file.id],
+                )?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}

@@ -27,6 +27,11 @@ Exact registries, defaults, payload fields, and CLI options come from source, te
 
 Guides explain how to operate and validate the project. They link to contracts rather than maintaining a second set of requirements.
 
+## Research
+
+- [Multi-agent sessions](research/multi-agent-sessions.md) — research and proposed direction for Codex, Antigravity, and switching runtimes within one conversation. Not an approved or implemented contract.
+- [Cross-agent subagents](research/cross-agent-subagents.md) — current delegation capabilities, native versus application-owned children, and cross-runtime task research. Not an implemented contract.
+
 ## Authority
 
 When facts disagree, use this order:

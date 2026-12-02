@@ -25,9 +25,30 @@ fn submit_prompt(
     queue: &mut PendingPromptQueue,
     outcome: &mut InputHandlerOutcome,
 ) {
-    let target = {
-        let app = state.lock().unwrap();
-        super::model::prefixed_prompt(&app, &prompt)
+    let (target, delivery) = {
+        let mut app = state.lock().unwrap();
+        if app.frontend.has_legacy_controls() {
+            (super::model::prefixed_prompt(&app, &prompt), delivery)
+        } else {
+            let reason = if app.frontend == crate::FrontendKind::Antigravity {
+                Some("Antigravity prompts are not qualified in this frontend")
+            } else if app.session.session_id.is_none() {
+                Some("Wait for native initialization")
+            } else if prompt
+                .plain_text()
+                .is_none_or(|text| text.trim_start().starts_with('/'))
+            {
+                Some("This backend requires ordinary text; images and temporary routes are not available")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                app.push_error_message(reason);
+                outcome.restore_prompt = Some(prompt);
+                return;
+            }
+            (Ok(None), PromptDelivery::AfterTurn)
+        }
     };
     let target = match target {
         Ok(target) => target,
@@ -165,11 +186,26 @@ pub(super) fn apply_input_action(
     let mut outcome = InputHandlerOutcome::default();
     match action {
         InputAction::None | InputAction::ToggleMultiline => {}
+        InputAction::FileDraft(Ok(submission)) => {
+            outcome
+                .effects
+                .push(UiAction::PasteFile(crate::action::PasteEffect::Check(
+                    submission,
+                )))
+        }
+        InputAction::FileDraft(Err(error)) => state.lock().unwrap().push_error_message(error),
         InputAction::Macro {
             entry,
             original,
             after_turn,
         } => {
+            if !state.lock().unwrap().frontend.has_legacy_controls() {
+                state.lock().unwrap().push_error_message(
+                    "Prompt macro Records are not available on the active backend",
+                );
+                outcome.restore_prompt = Some(original);
+                return outcome;
+            }
             let compatible = crate::runtime::command::temporary_route_compatible(&entry.prompt);
             let overrides = entry.model.is_some() || entry.effort.is_some();
             if overrides && !compatible {

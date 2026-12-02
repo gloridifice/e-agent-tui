@@ -441,7 +441,7 @@ impl fmt::Display for LauncherError {
             ),
             Self::Exited { command, url } => write!(
                 f,
-                "DSH exited before its bridge became available at {url}. Run `{command}` directly to inspect its startup error; then run `dshe setup` to repair the bridge and restart any running DSH service"
+                "DSH exited before its bridge became available at {url}. Run `{command}` directly to inspect its startup error; then run `eagent dsh setup` to repair the bridge and restart any running DSH service"
             ),
             Self::Timeout {
                 command,
@@ -449,7 +449,7 @@ impl fmt::Display for LauncherError {
                 seconds,
             } => write!(
                 f,
-                "DSH bridge did not become available at {url} within {seconds}s after starting `{command}`. Run that command directly to inspect startup output; then run `dshe setup` to repair the bridge and restart any running DSH service"
+                "DSH bridge did not become available at {url} within {seconds}s after starting `{command}`. Run that command directly to inspect startup output; then run `eagent dsh setup` to repair the bridge and restart any running DSH service"
             ),
         }
     }
@@ -850,7 +850,7 @@ mod tests {
             Ok(_) => panic!("early exit must be reported"),
         };
         assert!(matches!(exit_error, LauncherError::Exited { .. }));
-        assert!(exit_error.to_string().contains("dshe setup"));
+        assert!(exit_error.to_string().contains("`eagent dsh setup`"));
         assert!(stopped.load(Ordering::SeqCst));
     }
 

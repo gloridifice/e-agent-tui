@@ -1,15 +1,11 @@
 //! Provider-neutral demand and completion values for incremental session discovery.
 
-mod tree;
-pub use tree::{session_tree, SessionParents, SessionTreeRow};
+pub use e_runtime::resume::*;
 
-use crate::agent::SessionSummary;
 use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
 };
-
-pub const MAX_RESUME_BATCH_SIZE: usize = 3;
 
 pub(crate) fn relative_age(modified: SystemTime, now: SystemTime) -> (String, Duration) {
     let elapsed = match now.duration_since(modified) {
@@ -36,23 +32,6 @@ pub(crate) fn relative_age(modified: SystemTime, now: SystemTime) -> (String, Du
     let refresh_in = Duration::from_secs(minor - seconds % minor)
         - Duration::from_nanos(u64::from(elapsed.subsec_nanos()));
     (label, refresh_in)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResumeRequest {
-    pub generation: u64,
-    pub workspace: String,
-    pub offset: usize,
-    pub limit: usize,
-}
-
-#[derive(Debug)]
-pub struct ResumeBatch {
-    pub request: ResumeRequest,
-    pub sessions: Vec<SessionSummary>,
-    pub next_offset: usize,
-    pub has_more: bool,
-    pub diagnostic: Option<String>,
 }
 
 pub struct ResumePaging {

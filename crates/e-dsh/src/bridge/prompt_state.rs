@@ -2,7 +2,7 @@
 
 use std::{collections::VecDeque, sync::Mutex};
 
-use e_tui::{
+use e_runtime::{
     agent::{AgentEvent, CatalogEvent, InteractionEvent, ModelSelection, SessionEvent},
     AgentRequest,
 };
@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     protocol::{ClientMessage, ServerMessage},
-    runtime_ports::BridgeTransportPort,
+    transport_port::BridgeTransportPort,
 };
 
 #[derive(Default)]

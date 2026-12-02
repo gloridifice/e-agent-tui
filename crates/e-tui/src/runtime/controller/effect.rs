@@ -54,6 +54,57 @@ pub(super) fn apply_effect_result(
     now: Instant,
 ) -> bool {
     match result {
+        EffectResult::PastePublished { chip, publication } => {
+            let mut app = state.lock().unwrap();
+            let failure = match &publication {
+                crate::input::PastePublication::Failed { error, .. } => Some(tr_args(
+                    app.config.language,
+                    "composer.file_write_error",
+                    &[("error", error.clone())],
+                )),
+                _ => None,
+            };
+            if !app.interaction.input.complete_paste(chip, publication) {
+                return false;
+            }
+            if let Some(error) = failure {
+                app.push_error_message(error);
+            }
+            true
+        }
+        EffectResult::PastePreviewed {
+            chip,
+            request,
+            result,
+        } => {
+            let mut app = state.lock().unwrap();
+            app.interaction.input.has_paste_chip(chip)
+                && app.preview.complete_uncached(
+                    request.request_id,
+                    request.key,
+                    request.revision,
+                    result.map(|text| {
+                        crate::PreviewContent::PlainText(crate::input::paste_preview_text(&text))
+                    }),
+                )
+        }
+        EffectResult::PasteChecked { submission, result } => {
+            let mut app = state.lock().unwrap();
+            if !app.interaction.input.owns_paste_submission(&submission) {
+                return false;
+            }
+            let language = app.config.language;
+            let message = match result {
+                Ok(()) => tr_args(
+                    language,
+                    "composer.file_native_block",
+                    &[("backend", app.frontend.label().to_string())],
+                ),
+                Err(error) => tr_args(language, "composer.file_read_error", &[("error", error)]),
+            };
+            app.push_error_message(message);
+            true
+        }
         EffectResult::ShellFinished { id, result } => {
             state.lock().unwrap().finish_shell(id, result)
         }
@@ -95,24 +146,37 @@ pub(super) fn apply_effect_result(
         EffectResult::ClipboardRead(Ok(content)) => {
             let mut app = state.lock().unwrap();
             if app.reading.is_some()
-                || app.interaction.approval.is_some()
+                || app.history_page.is_some()
+                || (app.interaction.approval.is_some() && !app.is_new_conversation())
                 || app.interaction.help_visible
             {
                 return false;
             }
             if let Some(menu) = &mut app.mcp {
                 return match content {
-                    ClipboardPaste::Text(text) => {
+                    ClipboardPaste::Text(text) | ClipboardPaste::ImagePath(text) => {
                         menu.paste(&crate::input::normalize_paste_text(&text))
                     }
                     ClipboardPaste::Image(_) => false,
                 };
             }
+            let threshold = app.config.paste_file_bytes;
             let interaction = &mut app.interaction;
             match content {
-                ClipboardPaste::Text(text) => {
-                    let text = crate::input::normalize_paste_text(&text);
-                    paste_text(&mut interaction.input, &mut interaction.input_page, &text)
+                ClipboardPaste::Text(text) => paste_text(
+                    &mut interaction.input,
+                    &mut interaction.input_page,
+                    &text,
+                    threshold,
+                ),
+                ClipboardPaste::ImagePath(path) => {
+                    let path = crate::input::normalize_paste_text(&path);
+                    if let Some(page) = &mut interaction.input_page {
+                        page.paste(&path)
+                    } else {
+                        interaction.input.paste_image_path(&path);
+                        true
+                    }
                 }
                 ClipboardPaste::Image(image) => {
                     if interaction.input_page.is_some() {

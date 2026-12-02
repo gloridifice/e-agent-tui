@@ -42,9 +42,11 @@ fn connection_error(url: &str, error: impl std::fmt::Display) -> anyhow::Error {
 }
 
 impl BridgeIo {
-    pub fn shutdown(&self) {
+    pub async fn close(&mut self) {
         self.writer.abort();
         self.reader.abort();
+        let _ = (&mut self.writer).await;
+        let _ = (&mut self.reader).await;
     }
 
     pub async fn connect(
@@ -102,7 +104,7 @@ impl BridgeIo {
                 let item = match item {
                     Ok(item) => item,
                     Err(error) => {
-                        eprintln!("[dshe] websocket stream error: {error}");
+                        eprintln!("[eagent/dsh] websocket stream error: {error}");
                         break;
                     }
                 };

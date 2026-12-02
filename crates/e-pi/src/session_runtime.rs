@@ -13,12 +13,20 @@ pub struct PiSessionRuntime {
 }
 
 impl PiSessionRuntime {
-    pub async fn spawn(launch: &PiLaunchOptions) -> anyhow::Result<Self> {
-        let adapter = PiAdapter::new(
+    pub async fn spawn(
+        launch: &PiLaunchOptions,
+        compaction_path: Option<std::path::PathBuf>,
+    ) -> anyhow::Result<Self> {
+        let mut adapter = PiAdapter::new(
             &launch.cwd,
-            crate::session_index::project_session_root(&launch.cwd),
-        )
-        .with_compaction_model_path(crate::config::config_dir().join("compaction-model.json"));
+            launch
+                .session_dir
+                .clone()
+                .unwrap_or_else(|| crate::session_index::project_session_root(&launch.cwd)),
+        );
+        if let Some(path) = compaction_path {
+            adapter = adapter.with_compaction_model_path(path);
+        }
         let process = PiProcess::spawn(launch).await?;
         Ok(Self {
             process,
@@ -29,7 +37,7 @@ impl PiSessionRuntime {
 
     pub fn prepare_side(
         &mut self,
-        kind: e_tui::runtime::sessions::SideSessionKind,
+        kind: e_runtime::side::SideSessionKind,
         now: std::time::Instant,
     ) -> Result<crate::protocol::RpcCommand, String> {
         if !self.adapter.side_sessions_available() {

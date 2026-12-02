@@ -1,0 +1,1031 @@
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::PathBuf,
+};
+
+use e_runtime::{
+    agent::*, AgentRequest, Capabilities, CommandEnvelope, LaunchRequest, OperationId, PromptInput,
+    PromptPart, RuntimeCommand, RuntimeEndpoint, RuntimeError, RuntimeErrorKind::*,
+    RuntimeEventKind, RuntimeEventSender, Support,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::time::{sleep_until, timeout, Duration, Instant};
+
+use crate::{
+    history,
+    interaction::{self, Kind, Pending},
+    process,
+    protocol::{
+        self, Delta, Model, Page, ScopedItem, ScopedTurn, Thread, ThreadReply, ThreadStatus, Turn,
+        TurnReply, TurnStatus,
+    },
+    wire::{decode_value, fault, rejection, Frame, Id, Wire, MAX_FRAME, RPC_TIMEOUT},
+};
+
+const MAX_ITEMS: usize = 512;
+const RETIRED_TURNS: usize = 32;
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_BUFFERED_TOOLS: usize = 16;
+const TOOL_TAIL_BYTES: usize = 32 * 1024;
+
+pub(crate) async fn run(
+    executable: Option<PathBuf>,
+    command_approvals: bool,
+    launch: LaunchRequest,
+    mut endpoint: RuntimeEndpoint,
+) -> Result<(), RuntimeError> {
+    if *endpoint.shutdown.borrow() {
+        return Ok(());
+    }
+    let executable = executable.or_else(process::discover).ok_or_else(|| {
+        RuntimeError::new(
+            Unsupported,
+            "Native Codex CLI was not found; configure an absolute executable path",
+        )
+    })?;
+    let mut wire = Wire::spawn(&executable, &launch.cwd)?;
+    let mut actor = Actor::new(&endpoint, command_approvals);
+    let result = tokio::select! {
+        biased;
+        _ = endpoint.shutdown.wait_for(|stop| *stop) => Ok(()),
+        result = actor.run(&mut wire, &launch, &mut endpoint.commands) => result,
+    };
+    let unsettled = actor
+        .active
+        .as_ref()
+        .is_some_and(|active| active.completed.is_none());
+    let result = match result {
+        Ok(()) if unsettled => Err(uncertain(
+            "Codex shut down before the active turn could be resolved",
+        )),
+        Err(e) if unsettled && e.kind != Uncertain => Err(uncertain(
+            "Codex stopped before the admitted or pending turn could be reconciled",
+        )),
+        Err(e) if e.kind == Cancelled => Ok(()),
+        result => result,
+    };
+    let cleanup = wire.shutdown().await;
+    cleanup.and(result)
+}
+
+struct Actor {
+    output: RuntimeEventSender,
+    thread: String,
+    cwd: String,
+    current: Option<ModelSelection>,
+    models: Vec<ModelProvider>,
+    active: Option<Active>,
+    interrupt: Option<InterruptRpc>,
+    pending: Option<Pending>,
+    next_interaction: u64,
+    command_approvals: bool,
+    retired_turns: VecDeque<String>,
+}
+
+struct Active {
+    operation: OperationId,
+    rpc: Option<(Id, Instant)>,
+    id: Option<String>,
+    started: bool,
+    completed: Option<TurnStatus>,
+    items: HashMap<String, ItemState>,
+    output: HashMap<String, (String, bool)>,
+}
+
+#[derive(PartialEq, Eq)]
+enum ItemState {
+    Started,
+    Completed,
+}
+
+struct InterruptRpc {
+    id: Option<Id>,
+    operation: OperationId,
+    deadline: Instant,
+}
+
+#[derive(Deserialize)]
+struct ThreadRead {
+    thread: Thread,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Resolved {
+    thread_id: String,
+    request_id: Id,
+}
+
+impl Actor {
+    fn new(endpoint: &RuntimeEndpoint, command_approvals: bool) -> Self {
+        Self {
+            output: endpoint.events.clone(),
+            thread: String::new(),
+            cwd: String::new(),
+            current: None,
+            models: Vec::new(),
+            active: None,
+            interrupt: None,
+            pending: None,
+            next_interaction: 0,
+            command_approvals,
+            retired_turns: VecDeque::new(),
+        }
+    }
+
+    async fn run(
+        &mut self,
+        wire: &mut Wire,
+        launch: &LaunchRequest,
+        commands: &mut tokio::sync::mpsc::Receiver<CommandEnvelope>,
+    ) -> Result<(), RuntimeError> {
+        timeout(STARTUP_TIMEOUT, self.start(wire, launch))
+            .await
+            .map_err(|_| {
+                uncertain("Codex initialization timed out; attachment could not be confirmed")
+            })??;
+        loop {
+            let deadline = self
+                .active
+                .as_ref()
+                .and_then(|a| a.rpc.as_ref().map(|r| r.1))
+                .into_iter()
+                .chain(self.interrupt.as_ref().map(|i| i.deadline))
+                .min();
+            tokio::select! {
+                _ = wait_deadline(deadline) => return Err(uncertain("Codex did not confirm admission or interruption before its deadline; do not replay the turn")),
+                frame = wire.read() => self.frame(wire, frame?).await?,
+                command = commands.recv() => {
+                    let Some(command) = command else { return Ok(()) };
+                    let op = command.operation;
+                    if let Err(error) = self.command(wire, command).await {
+                        if matches!(error.kind, Transport | Uncertain | Cancelled) {
+                            // Report the causal operation as well as the worker-level failure.
+                            if error.kind != Cancelled {
+                                self.output.send(Some(op), RuntimeEventKind::Error(error.clone())).await?;
+                            }
+                            return Err(error);
+                        }
+                        self.output.send(Some(op), RuntimeEventKind::Error(error)).await?;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn start(&mut self, wire: &mut Wire, launch: &LaunchRequest) -> Result<(), RuntimeError> {
+        let initialized = wire.exchange("initialize", json!({
+            "clientInfo":{"name":"eagent","title":"eagent","version":env!("CARGO_PKG_VERSION")}
+        })).await?;
+        if initialized
+            .get("userAgent")
+            .and_then(Value::as_str)
+            .is_none()
+        {
+            return Err(fault("Codex did not return its app-server identity"));
+        }
+        wire.initialized().await?;
+        let cwd = launch.cwd.to_str().ok_or_else(|| {
+            RuntimeError::new(Rejected, "Codex requires a Unicode workspace path")
+        })?;
+        let mut params = json!({});
+        if let Some(model) = &launch.initial_route {
+            params["model"] = json!(model.model);
+            params["modelProvider"] = json!(model.provider);
+        }
+        let method = if let Some(continuation) = &launch.continuation {
+            let candidate = read_thread(wire, &continuation.token).await?;
+            if !same_workspace(&launch.cwd, std::path::Path::new(&candidate.cwd)).await {
+                return Err(RuntimeError::new(
+                    Rejected,
+                    "Codex continuation belongs to a different workspace",
+                ));
+            }
+            if !matches!(
+                candidate.status,
+                ThreadStatus::Idle | ThreadStatus::NotLoaded
+            ) {
+                return Err(RuntimeError::new(
+                    Rejected,
+                    "Codex continuation is not idle",
+                ));
+            }
+            params["threadId"] = json!(continuation.token);
+            params["excludeTurns"] = json!(true);
+            "thread/resume"
+        } else {
+            params["cwd"] = json!(cwd);
+            "thread/start"
+        };
+        let reply: ThreadReply =
+            decode_value(wire.exchange(method, params).await.map_err(|error| {
+                if error.kind == Transport {
+                    uncertain("Codex could not confirm the new or resumed thread")
+                } else {
+                    error
+                }
+            })?)?;
+        if launch
+            .continuation
+            .as_ref()
+            .is_some_and(|c| c.token != reply.thread.id)
+            || reply.thread.id.is_empty()
+        {
+            return Err(fault("Codex attached an unexpected native thread"));
+        }
+        if !same_workspace(&launch.cwd, std::path::Path::new(&reply.cwd)).await
+            || !same_workspace(&launch.cwd, std::path::Path::new(&reply.thread.cwd)).await
+        {
+            return Err(RuntimeError::new(
+                Rejected,
+                "Codex attached a thread in a different workspace",
+            ));
+        }
+        let current = reply.current();
+        if launch.initial_route.as_ref().is_some_and(|requested| {
+            requested.provider != current.provider || requested.model != current.model
+        }) {
+            return Err(RuntimeError::new(
+                Rejected,
+                "Codex did not confirm the requested model/provider",
+            ));
+        }
+        self.thread = reply.thread.id.clone();
+        self.cwd.clone_from(&reply.thread.cwd);
+        self.models = vec![protocol::catalog(
+            current.provider.clone(),
+            models(wire, &current.provider).await?,
+        )];
+        self.current = Some(current);
+        let (records, truncated) = if launch.continuation.is_some() {
+            history::snapshot(wire, &self.thread).await?
+        } else {
+            (Vec::new(), false)
+        };
+        // Empty newly-created threads may not yet have a persisted rollout for thread/read.
+        let status = if launch.continuation.is_some() {
+            let thread = read_thread(wire, &self.thread).await?;
+            if !same_workspace(&launch.cwd, std::path::Path::new(&thread.cwd)).await {
+                return Err(RuntimeError::new(
+                    Rejected,
+                    "Codex continuation no longer belongs to the requested workspace",
+                ));
+            }
+            thread.status
+        } else {
+            reply.thread.status
+        };
+        if !matches!(status, ThreadStatus::Idle | ThreadStatus::NotLoaded) {
+            return Err(RuntimeError::new(
+                Rejected,
+                "Codex thread did not reach an idle attachment",
+            ));
+        }
+        self.send(
+            None,
+            AgentEvent::Session(SessionEvent::Attached(reply.attached(MAX_FRAME))),
+        )
+        .await?;
+        self.send(
+            None,
+            AgentEvent::Timeline(TimelineEvent::Snapshot { records, truncated }),
+        )
+        .await?;
+        self.catalog(None).await?;
+        self.output.send(None, RuntimeEventKind::Ready(Capabilities {
+            resume: unqualified("Native resume and finalized history were not exercised against a saved thread"),
+            history_export: unqualified("Finalized display history is not a provenance-bearing export"),
+            approvals: unqualified("One-time bare command approvals only; native interaction qualification pending"),
+            questions: unqualified("Non-secret questions only; native interaction qualification pending"),
+            host_tools: unqualified("Dynamic registration and callbacks are unqualified"),
+            native_child_observation: unqualified("Native-child liveness and identity have not been qualified"),
+            ..Capabilities::default()
+        })).await
+    }
+
+    async fn command(
+        &mut self,
+        wire: &mut Wire,
+        envelope: CommandEnvelope,
+    ) -> Result<(), RuntimeError> {
+        let operation = envelope.operation;
+        let RuntimeCommand::Agent(command) = envelope.command else {
+            return Err(unsupported("Codex host tools are not registered"));
+        };
+        match command {
+            AgentRequest::Input { prompt } => self.submit(wire, operation, prompt).await,
+            AgentRequest::Interrupt => self.interrupt(wire, operation).await,
+            AgentRequest::Ping => {
+                self.interaction(Some(operation), InteractionEvent::Heartbeat)
+                    .await
+            }
+            AgentRequest::ModelGet => self.catalog(Some(operation)).await,
+            AgentRequest::ListSessions if self.active.is_none() => {
+                self.list_sessions(wire, operation).await
+            }
+            AgentRequest::ApprovalAnswer { id, allow } => {
+                let pending = self
+                    .pending
+                    .as_mut()
+                    .filter(|p| p.local_id == id && !p.answered && matches!(p.kind, Kind::Approval))
+                    .ok_or_else(|| {
+                        RuntimeError::new(Rejected, "Codex approval is no longer pending")
+                    })?;
+                let decision = if allow { "accept" } else { "decline" };
+                wire.reply(pending.wire_id.clone(), json!({"decision":decision}))
+                    .await?;
+                pending.answered = true;
+                Ok(())
+            }
+            AgentRequest::AnswerQuestions {
+                request_id,
+                answers,
+            } => {
+                let pending = self
+                    .pending
+                    .as_mut()
+                    .filter(|p| p.local_id == request_id && !p.answered)
+                    .ok_or_else(|| {
+                        RuntimeError::new(Rejected, "Codex questions are no longer pending")
+                    })?;
+                let Kind::Questions(questions) = &pending.kind else {
+                    return Err(RuntimeError::new(
+                        Rejected,
+                        "Codex request is not a question",
+                    ));
+                };
+                let response = interaction::answers(questions, answers)?;
+                wire.reply(pending.wire_id.clone(), response).await?;
+                pending.answered = true;
+                Ok(())
+            }
+            AgentRequest::CancelQuestions { request_id } => {
+                let pending = self
+                    .pending
+                    .as_mut()
+                    .filter(|p| {
+                        p.local_id == request_id
+                            && !p.answered
+                            && matches!(p.kind, Kind::Questions(_))
+                    })
+                    .ok_or_else(|| {
+                        RuntimeError::new(Rejected, "Codex questions are no longer pending")
+                    })?;
+                interaction::decline(wire, pending.wire_id.clone(), "item/tool/requestUserInput")
+                    .await?;
+                pending.answered = true;
+                Ok(())
+            }
+            AgentRequest::ListSessions => Err(RuntimeError::new(
+                Rejected,
+                "Codex session discovery requires an idle binding",
+            )),
+            AgentRequest::Steer { .. } | AgentRequest::ClearAsap => Err(unsupported(
+                "Codex steering/queue controls are not qualified",
+            )),
+            AgentRequest::ModelSet { .. }
+            | AgentRequest::CapturePromptState { .. }
+            | AgentRequest::Record { .. } => Err(unsupported(
+                "Codex does not support confirmed live route changes or prompt Records",
+            )),
+            _ => Err(unsupported(
+                "This command has no qualified Codex implementation",
+            )),
+        }
+    }
+
+    async fn submit(
+        &mut self,
+        wire: &mut Wire,
+        operation: OperationId,
+        prompt: PromptInput,
+    ) -> Result<(), RuntimeError> {
+        if self.active.is_some() || self.interrupt.is_some() {
+            return Err(RuntimeError::new(
+                Rejected,
+                "Codex has not settled its previous turn",
+            ));
+        }
+        if prompt.is_empty() || prompt.parts.len() > 64 {
+            return Err(RuntimeError::new(
+                Rejected,
+                "Codex requires a non-empty, bounded prompt",
+            ));
+        }
+        let mut parts = Vec::new();
+        let mut bytes = 0;
+        for part in prompt.parts {
+            let PromptPart::Text(text) = part else {
+                return Err(unsupported("Codex image submission is not qualified"));
+            };
+            bytes += text.len();
+            if bytes > MAX_FRAME / 2 {
+                return Err(RuntimeError::new(
+                    Rejected,
+                    "Codex prompt exceeds its byte limit",
+                ));
+            }
+            if parts.is_empty() && text.trim_start().starts_with('/') {
+                return Err(unsupported(
+                    "Native slash commands are not supported by this Codex adapter",
+                ));
+            }
+            parts.push(json!({"type":"text","text":text,"textElements":[]}));
+        }
+        self.active = Some(Active {
+            operation,
+            rpc: None,
+            id: None,
+            started: false,
+            completed: None,
+            items: HashMap::new(),
+            output: HashMap::new(),
+        });
+        let id = match wire
+            .request("turn/start", json!({"threadId":self.thread,"input":parts}))
+            .await
+        {
+            Ok(id) => id,
+            Err(e) if e.kind == Rejected => {
+                self.active = None;
+                return Err(e);
+            }
+            Err(_) => {
+                return Err(uncertain(
+                    "Could not confirm whether Codex received the prompt; do not replay it",
+                ))
+            }
+        };
+        if let Some(active) = self.active.as_mut() {
+            active.rpc = Some((id, Instant::now() + RPC_TIMEOUT));
+        }
+        self.interaction(
+            Some(operation),
+            InteractionEvent::PromptDispatched {
+                record_id: None,
+                request_id: operation.0.to_string(),
+                session_id: self.thread.clone(),
+            },
+        )
+        .await
+    }
+
+    async fn interrupt(
+        &mut self,
+        wire: &mut Wire,
+        operation: OperationId,
+    ) -> Result<(), RuntimeError> {
+        if self.interrupt.is_some() {
+            return Err(RuntimeError::new(
+                Rejected,
+                "A Codex interrupt is already pending",
+            ));
+        }
+        let turn = self
+            .active
+            .as_ref()
+            .filter(|active| active.completed.is_none())
+            .and_then(|active| active.id.as_deref())
+            .ok_or_else(|| {
+                RuntimeError::new(Rejected, "No active native Codex turn has been identified")
+            })?;
+        let id = wire
+            .request(
+                "turn/interrupt",
+                json!({"threadId":self.thread,"turnId":turn}),
+            )
+            .await
+            .map_err(|_| uncertain("Could not confirm whether Codex received the interrupt"))?;
+        self.interrupt = Some(InterruptRpc {
+            id: Some(id),
+            operation,
+            deadline: Instant::now() + RPC_TIMEOUT,
+        });
+        Ok(())
+    }
+
+    async fn frame(&mut self, wire: &mut Wire, frame: Frame) -> Result<(), RuntimeError> {
+        match frame {
+            Frame::Response { id, result } => self.response(id, result).await,
+            Frame::Request { id, method, params } => self.request(wire, id, &method, params).await,
+            Frame::Notification { method, params } => self.notification(&method, params).await,
+        }
+    }
+
+    async fn response(&mut self, id: Id, result: Result<Value, i64>) -> Result<(), RuntimeError> {
+        if let Some(interrupt) = self
+            .interrupt
+            .as_mut()
+            .filter(|rpc| rpc.id.as_ref() == Some(&id))
+        {
+            let operation = interrupt.operation;
+            if let Err(code) = result {
+                self.interrupt = None;
+                self.output
+                    .send(
+                        Some(operation),
+                        RuntimeEventKind::Error(rejection("turn/interrupt", code)),
+                    )
+                    .await?;
+            } else {
+                interrupt.id = None;
+                interrupt.deadline = Instant::now() + RPC_TIMEOUT;
+            }
+            return self.settle().await;
+        }
+        let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|a| a.rpc.as_ref().is_some_and(|r| r.0 == id))
+        else {
+            return Err(fault("Unmatched Codex RPC response"));
+        };
+        let operation = active.operation;
+        match result {
+            Ok(value) => {
+                let reply: TurnReply = decode_value(value)?;
+                bind_turn(active, &reply.turn)?;
+                active.rpc = None;
+                self.interaction(
+                    Some(operation),
+                    InteractionEvent::PromptAdmission {
+                        request_id: operation.0.to_string(),
+                        session_id: self.thread.clone(),
+                        expects_run: true,
+                    },
+                )
+                .await?;
+                self.begin().await?;
+                self.settle().await
+            }
+            Err(code) if active.id.is_none() => {
+                self.active = None;
+                let error = rejection("turn/start", code);
+                self.output
+                    .send(Some(operation), RuntimeEventKind::Error(error))
+                    .await
+            }
+            Err(_) => Err(uncertain(
+                "Codex rejected a prompt after reporting its native turn; do not replay it",
+            )),
+        }
+    }
+
+    async fn notification(&mut self, method: &str, params: Value) -> Result<(), RuntimeError> {
+        match method {
+            "turn/started" | "turn/completed" => {
+                let scoped: ScopedTurn = decode_value(params)?;
+                if scoped.thread_id != self.thread || self.retired_turns.contains(&scoped.turn.id) {
+                    return Ok(());
+                }
+                let active = self.active.as_mut().ok_or_else(|| {
+                    uncertain("Codex reported a turn with no owning host operation")
+                })?;
+                bind_turn(active, &scoped.turn)?;
+                if method == "turn/completed" {
+                    if scoped.turn.status == TurnStatus::InProgress
+                        || active
+                            .completed
+                            .is_some_and(|status| status != scoped.turn.status)
+                    {
+                        return Err(fault(
+                            "Codex reported a nonterminal or conflicting completion",
+                        ));
+                    }
+                    active.completed = Some(scoped.turn.status);
+                }
+                self.begin().await?;
+                if method == "turn/completed" {
+                    for item in scoped.turn.items {
+                        self.project_item(item, true).await?;
+                    }
+                    self.settle().await?;
+                }
+            }
+            "serverRequest/resolved" => {
+                let resolved: Resolved = decode_value(params)?;
+                if resolved.thread_id == self.thread
+                    && self
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.wire_id == resolved.request_id)
+                {
+                    self.resolve_interaction("resolved").await?;
+                }
+            }
+            "item/started" | "item/completed" => {
+                let scoped: ScopedItem = decode_value(params)?;
+                if self.owns(&scoped.thread_id, &scoped.turn_id)
+                    && self.active.as_ref().is_some_and(|a| a.completed.is_none())
+                {
+                    self.project_item(scoped.item, method == "item/completed")
+                        .await?;
+                }
+            }
+            "item/agentMessage/delta"
+            | "item/reasoning/summaryTextDelta"
+            | "item/commandExecution/outputDelta"
+            | "item/fileChange/outputDelta" => {
+                let delta: Delta = decode_value(params)?;
+                if self.owns(&delta.thread_id, &delta.turn_id)
+                    && self.active.as_ref().is_some_and(|a| a.completed.is_none())
+                {
+                    match method {
+                        "item/agentMessage/delta" => {
+                            self.timeline(TimelineFact::AssistantChunk {
+                                text: delta.delta,
+                                reasoning: String::new(),
+                                turn: None,
+                                step: None,
+                                usage: None,
+                            })
+                            .await?
+                        }
+                        "item/reasoning/summaryTextDelta" => {
+                            self.timeline(TimelineFact::AssistantChunk {
+                                text: String::new(),
+                                reasoning: delta.delta,
+                                turn: None,
+                                step: None,
+                                usage: None,
+                            })
+                            .await?
+                        }
+                        _ => self.collect_output(delta),
+                    }
+                }
+            }
+            "thread/closed"
+                if params.get("threadId").and_then(Value::as_str) == Some(&self.thread) =>
+            {
+                return Err(fault("Codex closed the attached thread"))
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn request(
+        &mut self,
+        wire: &mut Wire,
+        id: Id,
+        method: &str,
+        params: Value,
+    ) -> Result<(), RuntimeError> {
+        let in_scope = params
+            .get("threadId")
+            .and_then(Value::as_str)
+            .zip(params.get("turnId").and_then(Value::as_str))
+            .is_some_and(|(thread, turn)| self.owns(thread, turn));
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.wire_id == id)
+        {
+            return Err(fault("Codex reused a pending server request ID"));
+        }
+        if in_scope
+            && self.active.as_ref().is_some_and(|a| a.completed.is_none())
+            && self.pending.is_none()
+            && (method != "item/commandExecution/requestApproval" || self.command_approvals)
+        {
+            self.next_interaction = self
+                .next_interaction
+                .checked_add(1)
+                .ok_or_else(|| fault("Codex interaction ID space exhausted"))?;
+            let local_id = format!("codex-{}", self.next_interaction);
+            if let Some((kind, event)) =
+                interaction::present(method, &params, &local_id, &self.thread)
+            {
+                self.pending = Some(Pending {
+                    wire_id: id,
+                    local_id,
+                    kind,
+                    answered: false,
+                });
+                self.status(AgentStatus::Waiting).await?;
+                return self
+                    .interaction(self.active.as_ref().map(|a| a.operation), event)
+                    .await;
+            }
+        }
+        interaction::decline(wire, id, method).await?;
+        let Some(active) = self.active.as_ref().filter(|_| in_scope) else {
+            return Ok(());
+        };
+        self.output
+            .send(
+                Some(active.operation),
+                RuntimeEventKind::Error(unsupported(
+                    "A Codex server request could not be shown safely and was declined",
+                )),
+            )
+            .await
+    }
+
+    async fn resolve_interaction(&mut self, outcome: &'static str) -> Result<(), RuntimeError> {
+        if let Some(pending) = self.pending.take() {
+            if matches!(pending.kind, Kind::Questions(_)) {
+                self.interaction(
+                    self.active.as_ref().map(|a| a.operation),
+                    InteractionEvent::QuestionResolved {
+                        request_id: pending.local_id,
+                        outcome: outcome.into(),
+                    },
+                )
+                .await?;
+            }
+            if self.active.as_ref().is_some_and(|a| a.completed.is_none()) {
+                self.status(AgentStatus::Running).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn begin(&mut self) -> Result<(), RuntimeError> {
+        let Some(active) = self.active.as_mut().filter(|a| !a.started) else {
+            return Ok(());
+        };
+        active.started = true;
+        self.status(AgentStatus::Running).await?;
+        self.timeline(TimelineFact::RunStarted).await?;
+        self.timeline(TimelineFact::TurnStart).await
+    }
+
+    async fn settle(&mut self) -> Result<(), RuntimeError> {
+        let Some(active) = self.active.as_ref().filter(|a| a.rpc.is_none()) else {
+            return Ok(());
+        };
+        let Some(status) = active.completed else {
+            return Ok(());
+        };
+        if self.interrupt.as_ref().is_some_and(|rpc| rpc.id.is_some()) {
+            return Ok(());
+        }
+        let operation = active.operation;
+        self.resolve_interaction("turn ended").await?;
+        self.timeline(TimelineFact::TurnEnd {
+            reason: Some(status.label().into()),
+            error_message: (status == TurnStatus::Failed)
+                .then(|| "Codex reported a failed turn".into()),
+            error_code: None,
+        })
+        .await?;
+        self.timeline(TimelineFact::RunFinished).await?;
+        self.interaction(
+            Some(operation),
+            InteractionEvent::PromptSettlement {
+                request_id: operation.0.to_string(),
+                session_id: self.thread.clone(),
+                confirmed: true,
+            },
+        )
+        .await?;
+        self.status(AgentStatus::Idle).await?;
+        if let Some(id) = self.active.take().and_then(|active| active.id) {
+            if self.retired_turns.len() == RETIRED_TURNS {
+                self.retired_turns.pop_front();
+            }
+            self.retired_turns.push_back(id);
+        }
+        self.interrupt = None;
+        Ok(())
+    }
+
+    fn owns(&self, thread: &str, turn: &str) -> bool {
+        thread == self.thread && self.active.as_ref().and_then(|a| a.id.as_deref()) == Some(turn)
+    }
+
+    fn collect_output(&mut self, delta: Delta) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        if active.items.get(&delta.item_id) != Some(&ItemState::Started)
+            || (active.output.len() >= MAX_BUFFERED_TOOLS
+                && !active.output.contains_key(&delta.item_id))
+        {
+            return;
+        }
+        let (tail, truncated) = active.output.entry(delta.item_id).or_default();
+        let (text, dropped) = protocol::text_tail(&delta.delta, TOOL_TAIL_BYTES);
+        let remove = (tail.len() + text.len()).saturating_sub(TOOL_TAIL_BYTES);
+        let remove = tail.ceil_char_boundary(remove);
+        tail.drain(..remove);
+        tail.push_str(text);
+        *truncated |= dropped || remove != 0;
+    }
+
+    async fn project_item(&mut self, item: Value, completed: bool) -> Result<(), RuntimeError> {
+        let Some(active) = self.active.as_mut() else {
+            return Ok(());
+        };
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && id.len() <= 256)
+            .ok_or_else(|| fault("Invalid Codex item identity"))?;
+        if active.items.len() >= MAX_ITEMS && !active.items.contains_key(id) {
+            return Err(fault("Codex turn exceeded its item ledger bound"));
+        }
+        let key = format!("{}:{id}", active.id.as_deref().unwrap_or_default());
+        let previous = active.items.get(id);
+        if previous == Some(&ItemState::Completed) || (!completed && previous.is_some()) {
+            return Ok(());
+        }
+        let call = previous
+            .is_none()
+            .then(|| protocol::tool_call(&item, key.clone()))
+            .flatten();
+        active.items.insert(
+            id.to_owned(),
+            if completed {
+                ItemState::Completed
+            } else {
+                ItemState::Started
+            },
+        );
+        let facts = if completed {
+            let (tail, truncated) = active.output.remove(id).unwrap_or_default();
+            [
+                call,
+                protocol::item_fact(&item)
+                    .or_else(|| protocol::tool_result(&item, key, &tail, truncated)),
+            ]
+        } else {
+            [call, None]
+        };
+        for fact in facts.into_iter().flatten() {
+            self.timeline(fact).await?;
+        }
+        Ok(())
+    }
+
+    async fn list_sessions(
+        &self,
+        wire: &mut Wire,
+        operation: OperationId,
+    ) -> Result<(), RuntimeError> {
+        let page: Page<Thread> = decode_value(
+            wire.exchange(
+                "thread/list",
+                json!({"limit":100,"archived":false,"cwd":self.cwd}),
+            )
+            .await?,
+        )?;
+        if page.data.len() > 100 || page.next_cursor.is_some() {
+            return Err(unsupported("Codex session list exceeds the current bounded discovery surface; use an exact thread ID"));
+        }
+        let sessions = page
+            .data
+            .into_iter()
+            .filter(|thread| thread.cwd == self.cwd)
+            .map(|thread| SessionSummary {
+                id: thread.id,
+                title: thread.name.unwrap_or(thread.preview),
+                live: matches!(thread.status, ThreadStatus::Active),
+                created_at: thread.created_at,
+                modified_at: None,
+            })
+            .collect();
+        self.send(
+            Some(operation),
+            AgentEvent::Session(SessionEvent::List {
+                sessions,
+                titles_pending: false,
+            }),
+        )
+        .await
+    }
+
+    async fn send(
+        &self,
+        operation: Option<OperationId>,
+        event: AgentEvent,
+    ) -> Result<(), RuntimeError> {
+        self.output
+            .send(operation, RuntimeEventKind::Agent(event))
+            .await
+    }
+    async fn interaction(
+        &self,
+        operation: Option<OperationId>,
+        event: InteractionEvent,
+    ) -> Result<(), RuntimeError> {
+        self.send(operation, AgentEvent::Interaction(event)).await
+    }
+    async fn status(&self, status: AgentStatus) -> Result<(), RuntimeError> {
+        self.send(
+            self.active.as_ref().map(|a| a.operation),
+            AgentEvent::Session(SessionEvent::Status(status)),
+        )
+        .await
+    }
+    async fn timeline(&self, fact: TimelineFact) -> Result<(), RuntimeError> {
+        self.send(
+            self.active.as_ref().map(|a| a.operation),
+            AgentEvent::Timeline(TimelineEvent::Append(history::record(fact))),
+        )
+        .await
+    }
+    async fn catalog(&self, operation: Option<OperationId>) -> Result<(), RuntimeError> {
+        self.send(
+            operation,
+            AgentEvent::Catalog(CatalogEvent::Models {
+                providers: self.models.clone(),
+                current: self.current.clone(),
+            }),
+        )
+        .await
+    }
+}
+
+fn bind_turn(active: &mut Active, turn: &Turn) -> Result<(), RuntimeError> {
+    if turn.id.is_empty()
+        || turn.id.len() > 256
+        || active.id.as_ref().is_some_and(|id| id != &turn.id)
+    {
+        return Err(uncertain(
+            "Codex returned conflicting native turn identities; do not replay the prompt",
+        ));
+    }
+    if active.id.is_none() {
+        active.id = Some(turn.id.clone());
+    }
+    Ok(())
+}
+
+async fn models(wire: &mut Wire, provider: &str) -> Result<Vec<Model>, RuntimeError> {
+    let mut cursor = None;
+    let mut seen = HashSet::new();
+    let mut all = Vec::new();
+    for _ in 0..8 {
+        let page: Page<Model> = decode_value(
+            wire.exchange(
+                "model/list",
+                json!({"cursor":cursor,"limit":64,"includeHidden":false,"modelProvider":provider}),
+            )
+            .await?,
+        )?;
+        if page.data.len() > 64 {
+            return Err(fault("Codex exceeded the model catalog page limit"));
+        }
+        all.extend(page.data);
+        cursor = page.next_cursor;
+        match &cursor {
+            None => return Ok(all),
+            Some(next) if !seen.insert(next.clone()) => {
+                return Err(fault("Codex model catalog repeated its pagination cursor"))
+            }
+            _ => (),
+        }
+    }
+    Err(fault("Codex model catalog exceeded the supported bound"))
+}
+
+async fn read_thread(wire: &mut Wire, thread: &str) -> Result<Thread, RuntimeError> {
+    let result: ThreadRead = decode_value(
+        wire.exchange(
+            "thread/read",
+            json!({"threadId":thread,"includeTurns":false}),
+        )
+        .await?,
+    )?;
+    if result.thread.id != thread {
+        return Err(fault("Codex read returned a different thread"));
+    }
+    Ok(result.thread)
+}
+
+async fn same_workspace(requested: &std::path::Path, reported: &std::path::Path) -> bool {
+    if requested == reported {
+        return true;
+    }
+    let requested = requested.to_owned();
+    let reported = reported.to_owned();
+    tokio::task::spawn_blocking(
+        move || match (requested.canonicalize(), reported.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        },
+    )
+    .await
+    .unwrap_or(false)
+}
+
+async fn wait_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn uncertain(message: &'static str) -> RuntimeError {
+    RuntimeError::new(Uncertain, message)
+}
+fn unsupported(message: &'static str) -> RuntimeError {
+    RuntimeError::new(Unsupported, message)
+}
+fn unqualified(message: &'static str) -> Support {
+    Support::Unavailable(message.into())
+}

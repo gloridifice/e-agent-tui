@@ -5,28 +5,27 @@ This document records implemented ownership and data flow. Exact behavior belong
 ## System
 
 ```text
-DSH host <-> bridge/ <-> WebSocket <-> crates/e-dsh ─┐
-                                                     ├─> crates/e-tui
-Pi child <-------- JSONL stdio ------> crates/e-pi ──┘
-   ^ public companion extension          |
-   └── native-auth refresh/context       └── JSONL stdio ──> Pi SDK auth helper
+ eagent -> e-tui ---------> e-runtime
+   |                           ^
+   +-----> native adapters ---+
+   +--------------------------+
+
+DSH host <-> bridge/ <-> WebSocket <-> e-dsh
+Pi process <---------- JSONL stdio <-> e-pi
+Codex app-server <---- JSONL stdio <-> e-codex
+Antigravity ACP <----- JSONL stdio <-> e-antigravity
 ```
 
 ## Rust workspace
 
-- `crates/e-tui` owns provider-neutral state, event projection, interaction, rendering, and runtime policy, including optional parent-child session ordering and resume presentation.
-- `crates/e-dsh` owns DSH wire conversion, WebSocket transport, launcher/setup, and external effects.
-- `crates/e-pi` owns Pi RPC DTOs, bounded JSONL framing, child lifecycle, native session discovery and ancestry normalization, native fork/clone orchestration, Pi-native authentication integration, and external effects. Authentication uses an embedded public-API companion extension for runtime context/refresh and a lazily started SDK helper for native provider interactions; Pi remains the credential and OAuth owner. The companion also exposes native resource reload and revision-checked MCP configuration inspection/writes. Pi retains MCP connection, tool, and credential ownership; the adapter supplies normalized modal metadata and refreshes catalogs only after native reload settles.
-- Pi hosts up to two independent conversations through adapter-owned background session workers. Each conversation owns its process, adapter, authentication, history recorder, shell, discovery loader and frontend state. Bounded requests and frontend-identity-tagged events separate provider waits from terminal input and rendering. Shared workspace policy owns stable identities, creation reservations, focus and role changes, and the transient conversation-width ratio and divider capture; Pi owns candidate initialization and cleanup. One terminal transaction presents both conversation panes and the focused conversation's Preview. DSH retains its single-conversation runner.
-- One-shot side questions use the Pi companion’s read-only branch projection and a separate, tool-free model request. The adapter correlates private results to ephemeral frontend transcript blocks outside prompt admission and execution history.
-- Pi conversations support background delegation independently of the side-pane layout. The companion owns the switch, delegation guidance, tools, temporary child processes and native result callbacks. The Pi adapter projects shared frontend model marks and saved efforts for on-demand alias lookup. Session-tagged mode changes and task-display state cross into `e-tui`; children do not own frontend panes.
-- `e-pi` owns configurable fallback error recovery after native Pi settlement, including retry budgets, cancellation, and countdown deadlines; `e-tui` only projects normalized retry progress.
-- `e-pi` also owns optional Herdr status reporting through a bounded background CLI worker. It observes runtime and interaction state without changing Pi extensions or claiming native session-restore authority.
-- `e-tui` owns the shared Tips registry, localized semantic segments, eligibility, phased deadline-driven presentation and composer decoration. Each adapter registers its own private definitions at composition and publishes normalized availability; the renderer does not select by backend identity.
-- `e-tui` owns prompt-macro definitions, exact input expansion, completion, composer feedback, and Record-scoped temporary-route orchestration. Each Record binds its complete prompt and optional state; consumed steering successors inherit one original recovery baseline. Both adapters reuse ordinary prompt/command/skill effects and own dispatch-time state fences, native admission, and settlement normalization; rendering and storage do not interpret native identities.
-- Both adapters depend on `e-tui`; they never depend on each other. Provider payloads do not cross adapter boundaries.
-- Runners execute owned frontend effects only after releasing UI state guards. Shared scheduling and input policy remain in `e-tui`.
-- Local `!` commands use provider-neutral admission/composite presentation in `e-tui`; each adapter owns noninteractive shell execution, temporary output capture, cancellation and background completion. Their bounded retained output remains frontend-ephemeral and never enters native agent prompts/history.
+- `e-runtime` owns headless requests, semantic events, capability descriptions, binding and operation envelopes, and bounded worker channels. It has no workspace dependency.
+- `e-tui` owns event projection, frontend state, interaction, rendering, and terminal scheduling. Preview effects and presentation deadlines are frontend events, not backend facts.
+- `e-agent` owns the workspace runner, local conversation leases, backend activation, frontend config, clipboard, local shell, Preview file resolution, and execution-history recording. A conversation opens detached from its backend. The first eligible send can attach a ready worker without changing the conversation ID or clearing its durable transcript. Pi supports two independently owned panes; slot identities and creation reservations are separate from both local and native session identities. Selecting a pending backend is local; switching an attached conversation is not available.
+- `e-pi` owns Pi RPC DTOs, bounded JSONL framing, native worker and process lifecycle, native metadata discovery, fork/clone, authentication, and fallback recovery. Its companion and SDK helper leave Pi as the credential, OAuth, resource reload, MCP, and native tool authority. Side questions use a separate tool-free request; existing native Pi delegation remains independent of the side layout.
+- `e-dsh` owns DSH wire conversion, WebSocket transport, service acquisition and release, bridge setup and cleanup. The application consumes semantic events instead of bridge DTOs.
+- `e-codex` owns the Codex app-server transport and thread/turn conversion. Once active, eagent exposes its read-only catalog and ordinary text input, not handoff, native resume, or command approvals. `e-antigravity` owns ACP negotiation and native session conversion; the detached frontend does not activate Antigravity while prompt and permission handling are unqualified.
+- Adapter crates are library-only and do not depend on each other or the TUI in production. The sole product executable is `eagent`.
+- Runners release frontend state guards before external effects. Bounded workers progress native requests, events, and deadlines separately from terminal input and rendering. Local shell output remains frontend-ephemeral and never enters native prompts or history.
 
 See [runtime and adapter contracts](specs/runtime-and-adapters.md), [interaction and session contracts](specs/interaction-and-sessions.md), and [presentation contracts](specs/presentation.md).
 
@@ -40,9 +39,9 @@ See [bridge contracts](specs/dsh-bridge.md).
 
 ## State and effects
 
-Frontend semantic state is provider-neutral. Presentation caches and reveal progress are derived state. Adapters own filesystem, process, clipboard, transport, and provider persistence effects. Execution-history records are normalized before entering shared code and exclude model text, file contents, patches, and raw unknown payloads.
+Frontend semantic state is provider-neutral. Presentation caches and reveal progress are derived state. The application owns frontend filesystem, local process and clipboard effects; adapters own native transport, lifecycle, credentials and provider persistence. Execution-history records are normalized before entering shared code and exclude model text, file contents, patches, and raw unknown payloads. Separately, the application captures live semantic transcript records in a private SQLite store for the workspace runner. The application can reopen those records and the saved composer by e ID or publish a bounded, readable index and part. These operations do not export or resume a native branch. Composer text-file chips belong to the local conversation from the time the pane is opened. The application publishes and verifies their immutable files in the conversation store without asking the adapter to open a session or send a turn.
 
-Compaction selection uses one user-wide route file shared by the Pi adapter and DSH bridge; each compaction captures the latest route, independently of session cwd. Filesystem persistence remains adapter-owned and its data schema belongs to `e-tui`.
+Compaction selection uses one user-wide route file shared by the Pi adapter and DSH bridge; each compaction captures the latest route, independently of session cwd. Its headless route schema belongs to `e-runtime`; native compaction reads and writes remain adapter-owned.
 
 See [configuration and storage contracts](specs/configuration-and-storage.md).
 

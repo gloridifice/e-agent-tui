@@ -7,6 +7,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{Msg, ThinkingCard};
+use crate::action::PromptDisplay;
 use crate::projection::assistant;
 
 #[cfg(test)]

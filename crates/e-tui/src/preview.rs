@@ -129,74 +129,7 @@ fn string_list_bytes(values: &Vec<String>) -> usize {
         + values.iter().map(String::capacity).sum::<usize>()
 }
 
-/// A 1-based inclusive line window. `end: None` is open-ended (through EOF).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct LineSelection {
-    pub start: usize,
-    pub end: Option<usize>,
-}
-
-/// Settled command metrics: retained line count, truncation qualification, and
-/// wall-clock duration in milliseconds (None while still running or unknown).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
-pub struct ToolMetrics {
-    pub output_lines: usize,
-    pub truncated: bool,
-    pub duration_ms: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum ToolPreviewPrimary {
-    Location {
-        path: String,
-        lines: Option<LineSelection>,
-    },
-    Command {
-        command: String,
-        metrics: ToolMetrics,
-    },
-    Search {
-        query: String,
-        path: Option<String>,
-    },
-    Json {
-        source: String,
-        truncated: bool,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum ToolPreviewSecondary {
-    Terminal { output: String, truncated: bool },
-}
-
-/// Provider-neutral structured tool preview. Semantic content only: no Ratatui
-/// styles, no terminal-width wrapping, and no DSH-specific field names.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ToolPreview {
-    pub name: String,
-    pub primary: ToolPreviewPrimary,
-    pub secondary: Option<ToolPreviewSecondary>,
-}
-
-/// Event-authored unified mutation text. The optional path is a syntax hint;
-/// `source` remains unchanged so adapters never need to parse or recompute it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct MutationDiff {
-    pub path: Option<String>,
-    pub source: String,
-}
-
-/// One event-supplied mutation fragment. `old`/`new` are the raw before/after
-/// texts; `anchor_line` records an insert's 0-based insertion line when the
-/// event supplied no before-image.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct MutationHunk {
-    pub path: Option<String>,
-    pub old: Option<String>,
-    pub new: Option<String>,
-    pub anchor_line: Option<usize>,
-}
+pub use e_runtime::tool_data::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewRef {
@@ -416,6 +349,11 @@ impl PreviewPaneState {
         !self.manual_scroll && self.scroll == 0
     }
 
+    pub(crate) fn scroll_to_start(&mut self) {
+        self.manual_scroll = true;
+        self.scroll = 0;
+    }
+
     pub(crate) fn update_scroll_bounds(&mut self, total: usize, visible: usize) {
         self.viewport_max_scroll = total.saturating_sub(visible);
         self.scroll = self.scroll.min(self.viewport_max_scroll);
@@ -540,6 +478,27 @@ impl PreviewPaneState {
         revision: PreviewRevision,
         result: Result<PreviewContent, String>,
     ) -> bool {
+        self.complete_request(request_id, key, revision, result, true)
+    }
+
+    pub(crate) fn complete_uncached(
+        &mut self,
+        request_id: PreviewRequestId,
+        key: PreviewKey,
+        revision: PreviewRevision,
+        result: Result<PreviewContent, String>,
+    ) -> bool {
+        self.complete_request(request_id, key, revision, result, false)
+    }
+
+    fn complete_request(
+        &mut self,
+        request_id: PreviewRequestId,
+        key: PreviewKey,
+        revision: PreviewRevision,
+        result: Result<PreviewContent, String>,
+        cache: bool,
+    ) -> bool {
         let visible = matches!(
             &self.state,
             PreviewState::Loading {
@@ -553,7 +512,7 @@ impl PreviewPaneState {
         if !visible {
             return false;
         }
-        if PreviewCache::entry_bytes(&key, &result) <= PREVIEW_CACHE_MAX_BYTES {
+        if cache && PreviewCache::entry_bytes(&key, &result) <= PREVIEW_CACHE_MAX_BYTES {
             self.cache.insert(key, revision, result.clone());
         } else {
             self.cache.invalidate(&key);

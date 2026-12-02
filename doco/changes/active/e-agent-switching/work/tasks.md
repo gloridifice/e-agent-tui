@@ -1,0 +1,24 @@
+# Execution tasks
+
+- [ ] 1.1 Open new and resumed e conversations without an attached runtime.
+  - Acceptance: list recent local metadata without scanning transcripts or native stores. `resume <e-id>` restores that exact conversation and saved workspace. Invalid or locked IDs fail locally. Opening, browsing, editing, switching the pending agent and quitting produce zero native starts/connections. First send lazily attaches one qualified binding; errors preserve the draft. Remove user-facing native resume selectors, discovery, and recovery hints.
+- [ ] 1.2 Implement conversation/binding projection and generation fencing.
+  - Dependencies: 1.1
+  - Design: [implementation](implement.md)
+  - Acceptance: native attachment cannot erase unrelated transcript; requires doco:e-agent-runtime and doco:e-agent-history.
+- [ ] 1.3 Implement reserved switch lifecycle, history coverage and delivery recovery.
+  - Dependencies: 1.2
+  - Acceptance: idle barriers, bounded full/delta context, failure rollback and uncertain-outcome handling enforced.
+- [ ] 1.4 Integrate /agent picker/direct selection and route qualification.
+  - Dependencies: 1.3
+  - Acceptance: /model remains runtime-local; focused pane/drafts preserved; Help updated; unavailable routes explicit.
+- [ ] 2.1 Verify runtime round trips and synchronize delivered contracts.
+  - Dependencies: 1.4
+  - Acceptance: actual versus unrun native scenarios recorded; no prompt replay or test edits; qualified adapters only.
+
+## Verification
+
+- Task 1.1, metadata listing only: the locked offline binary build passed. A disposable Windows v1 store with 1,000 conversations migrated on open; `eagent --state-dir <dir> resume` returned the bounded 32-row page. Creation and a committed record promoted the corresponding session, soft deletion excluded it, and an unknown future schema was rejected without changing the database. The SQLite plan used the partial recency index and a binding-key lookup, no temporary sort or transcript access. This does not verify interactive resume or lazy activation.
+
+- Task 1.1, detached application slice: Windows ConPTY exercised the built executable for all four initial agent selections, all three e-ID reopen spellings, saved and unavailable cwd, locked/unknown IDs, retired native selectors, pending agent selection, v2 migration and local transcript paging, checkpointed composer text, and exact file-chip bytes/Preview on reopen. Missing executables, process tripwires and a loopback connection probe saw no native starts or connections before send. The Pi JSONL fixture saw one start and one exact prompt under the same ID despite repeated Enter; startup failure, nonempty startup history, and a confirmed input rejection preserved the draft. Editing during startup withheld the original prompt, and a simulated transport loss after send did not replay it. Missing DSH setup refused first send without connecting, and unsupported Antigravity input started no process. No native model provider was contacted.
+- Blocked: compatible native continuation is not qualified (including capture-only bindings); DSH and Codex first-send routes still need protocol or native qualification evidence; Antigravity prompt/permission handling is explicitly unavailable. Pi split native branch creation was not exercised against a live runtime. Pending <code>/agent</code> is direct selection, not the attached switch lifecycle or a picker; model-facing full/delta history, binding reuse, and native child-settlement barriers remain unimplemented. Ready and idle are not attached-switch fences. Manual `history guidance` does not advance any delivery ledger.

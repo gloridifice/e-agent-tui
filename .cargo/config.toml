@@ -1,3 +1,2 @@
 [alias]
-"devpi" = "install --path ./crates/e-pi --locked"
-"devdsh" = "install --path ./crates/e-dsh --locked"
+"devagent" = "install --path ./crates/e-agent --locked"

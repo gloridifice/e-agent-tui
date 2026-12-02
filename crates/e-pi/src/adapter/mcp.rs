@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use e_tui::{
+use e_runtime::{
     agent::AgentEvent,
     mcp::{McpEvent, McpOperation, McpPatch, McpRequest, McpSnapshot},
     AgentRequest,
@@ -340,11 +340,11 @@ pub(super) fn ui(adapter: &mut PiAdapter, record: &RpcRecord) -> Option<AdapterO
             }
             let mut output = AdapterOutput::default();
             if pending.stage == Stage::Action(McpOperation::Login) {
-                let url = e_tui::link_copy::discover(&message)
+                let url = e_runtime::link::discover(&message)
                     .into_iter()
                     .flat_map(|group| group.alternatives)
                     .find(|candidate| {
-                        matches!(candidate.kind, e_tui::link_copy::LinkTargetKind::Uri)
+                        matches!(candidate.kind, e_runtime::link::LinkTargetKind::Uri)
                             && (candidate.target.starts_with("https://")
                                 || candidate.target.starts_with("http://"))
                     })

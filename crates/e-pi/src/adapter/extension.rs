@@ -1,6 +1,6 @@
 //! Extension-UI request correlation and response projection for Pi.
 
-use e_tui::{
+use e_runtime::{
     action::QuestionAnswer,
     agent::{
         timeline::TimelineFact, AgentEvent, InteractionEvent, Question, QuestionOption,

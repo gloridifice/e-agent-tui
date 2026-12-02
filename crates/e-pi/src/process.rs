@@ -33,6 +33,7 @@ pub enum ProjectTrust {
 pub struct PiLaunchOptions {
     pub cwd: PathBuf,
     pub session: Option<String>,
+    pub session_dir: Option<PathBuf>,
     pub trust: ProjectTrust,
     pub executable: String,
     /// Optional executable prefix arguments, primarily for wrappers.
@@ -47,6 +48,7 @@ impl PiLaunchOptions {
         Self {
             cwd: cwd.into(),
             session: None,
+            session_dir: None,
             trust: ProjectTrust::Native,
             executable: std::env::var("PIE_PI_COMMAND").unwrap_or_else(|_| "pi".into()),
             executable_args: Vec::new(),
@@ -61,6 +63,9 @@ impl PiLaunchOptions {
             ProjectTrust::Native => {}
             ProjectTrust::Approve => args.push("--approve".into()),
             ProjectTrust::Reject => args.push("--no-approve".into()),
+        }
+        if let Some(dir) = &self.session_dir {
+            args.extend(["--session-dir".into(), dir.to_string_lossy().into_owned()]);
         }
         if let Some(session) = &self.session {
             args.extend(["--session".into(), session.clone()]);

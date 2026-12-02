@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
 };
 
-use e_tui::{
+use e_runtime::{
     action::AgentRequest,
     agent::{
         timeline::{LifecycleOutcome, TimelineFact, TimelineRecord},
@@ -159,6 +159,22 @@ pub struct PiAdapter {
 }
 
 impl PiAdapter {
+    pub fn can_change_credentials(&self) -> bool {
+        self.last_attached_session.is_some()
+            && !self.is_streaming
+            && !self.retry.busy()
+            && self.active_compaction_id.is_none()
+            && self.pending_compaction.is_none()
+            && self.pending_prompt_admissions.is_empty()
+            && self.pending_command_states.is_empty()
+            && self.pending_new.is_empty()
+            && self.pending_resume.is_none()
+            && self.pending_fork.is_none()
+            && self.pending_reload.is_none()
+            && self.pending_interrupt.is_none()
+            && self.configuration_request.is_none()
+    }
+
     pub fn native_session_id(&self) -> &str {
         &self.session_id
     }
@@ -167,12 +183,8 @@ impl PiAdapter {
         self.side_available && self.last_attached_session.is_some()
     }
 
-    pub fn refresh_tip_availability(&self, app: &mut e_tui::TuiApp, native_auth_available: bool) {
-        self.tip_availability(native_auth_available).apply(app);
-    }
-
-    pub fn tip_availability(&self, native_auth_available: bool) -> crate::tips::Availability {
-        crate::tips::Availability {
+    pub fn tip_availability(&self, native_auth_available: bool) -> crate::Availability {
+        crate::Availability {
             attached_session: self.last_attached_session.clone(),
             saved_session: self.saved_session,
             native_auth: native_auth_available,
@@ -281,12 +293,12 @@ impl PiAdapter {
             return match request.unwrapped() {
                 AgentRequest::Steer { .. } => queue::event(
                     self,
-                    Some(e_tui::agent::AsapQueueOperation::Submit),
+                    Some(e_runtime::agent::AsapQueueOperation::Submit),
                     Some(message.into()),
                 ),
                 AgentRequest::ClearAsap => queue::event(
                     self,
-                    Some(e_tui::agent::AsapQueueOperation::Clear),
+                    Some(e_runtime::agent::AsapQueueOperation::Clear),
                     Some(message.into()),
                 ),
                 AgentRequest::CapturePromptState { record_id } => {
@@ -325,8 +337,10 @@ impl PiAdapter {
         {
             if self.deferred_requests.len() >= 64 {
                 let operation = match request.unwrapped() {
-                    AgentRequest::Steer { .. } => Some(e_tui::agent::AsapQueueOperation::Submit),
-                    AgentRequest::ClearAsap => Some(e_tui::agent::AsapQueueOperation::Clear),
+                    AgentRequest::Steer { .. } => {
+                        Some(e_runtime::agent::AsapQueueOperation::Submit)
+                    }
+                    AgentRequest::ClearAsap => Some(e_runtime::agent::AsapQueueOperation::Clear),
                     _ => None,
                 };
                 if let Some(operation) = operation {
@@ -380,7 +394,7 @@ impl PiAdapter {
                 self.pending_tool_result_messages.clear();
                 self.is_streaming = false;
                 let mut output =
-                    tool::finish_preparations(self, e_tui::agent::ActivityState::Cancelled);
+                    tool::finish_preparations(self, e_runtime::agent::ActivityState::Cancelled);
                 output.merge(self.timeline(TimelineFact::RunFinished));
                 output.merge(retry::settled(self, std::time::Instant::now()));
                 output.merge(session::refresh_stats(self));
@@ -415,7 +429,7 @@ impl PiAdapter {
                     message.get("role").and_then(Value::as_str) == Some("assistant")
                 }) =>
             {
-                tool::finish_preparations(self, e_tui::agent::ActivityState::Cancelled)
+                tool::finish_preparations(self, e_runtime::agent::ActivityState::Cancelled)
             }
             "message_update" => tool::message_update(self, &record),
             "message_end" => {
@@ -426,8 +440,10 @@ impl PiAdapter {
                 if let Some(message) = record.field("message") {
                     if message.get("role").and_then(Value::as_str) == Some("assistant") {
                         let state = match message.get("stopReason").and_then(Value::as_str) {
-                            Some("error" | "length") => Some(e_tui::agent::ActivityState::Failure),
-                            Some("aborted") => Some(e_tui::agent::ActivityState::Cancelled),
+                            Some("error" | "length") => {
+                                Some(e_runtime::agent::ActivityState::Failure)
+                            }
+                            Some("aborted") => Some(e_runtime::agent::ActivityState::Cancelled),
                             _ => None,
                         };
                         if let Some(state) = state {
@@ -679,7 +695,9 @@ impl PiAdapter {
             self.mcp.available = available;
             output
                 .events
-                .push(AgentEvent::Mcp(e_tui::mcp::McpEvent::Available(available)));
+                .push(AgentEvent::Mcp(e_runtime::mcp::McpEvent::Available(
+                    available,
+                )));
         }
         if auth_companion {
             output.commands.push(RpcCommand::Prompt {

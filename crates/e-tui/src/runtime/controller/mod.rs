@@ -66,14 +66,15 @@ fn paste_text(
     input: &mut InputState,
     input_page: &mut Option<InputPageSession>,
     text: &str,
+    threshold: usize,
 ) -> bool {
     if text.is_empty() {
         return false;
     }
     if let Some(page) = input_page {
-        page.paste(text)
+        page.paste(&crate::input::normalize_paste_text(text))
     } else {
-        input.paste(text);
+        input.paste_composer(text, threshold);
         true
     }
 }
@@ -170,6 +171,13 @@ impl RuntimeController {
         scheduler: &mut crate::runtime::scheduler::FrameScheduler,
         now: Instant,
     ) {
+        scheduler.set_selection_held(Self::reconcile_selection(state, committed), now);
+    }
+
+    pub fn reconcile_selection(
+        state: &Arc<Mutex<RuntimeState>>,
+        committed: &crate::ui::Presentation,
+    ) -> bool {
         let mut state = state.lock().unwrap();
         let context = crate::ui::selection_context(
             &state,
@@ -180,7 +188,7 @@ impl RuntimeController {
         if context != committed.selection_frame().context() {
             state.interaction.mouse_selection.clear();
         }
-        scheduler.set_selection_held(state.interaction.mouse_selection.is_dragging(), now);
+        state.interaction.mouse_selection.is_dragging()
     }
 
     pub fn apply_terminal_route(
@@ -198,7 +206,19 @@ impl RuntimeController {
         }
         let mut effects =
             terminal::apply_terminal_route(route, size, now, state, selection_frame, ui);
-        let app = state.lock().unwrap();
+        let mut app = state.lock().unwrap();
+        if app.preview.target.as_ref().is_some_and(|target| {
+            target.id.starts_with("draft-paste:")
+                && !ui.input.has_paste_preview(target.reference.key())
+        }) {
+            app.preview.select(None);
+        }
+        if let Some(write) = ui.input.paste_write.take() {
+            effects.push(UiAction::PasteFile(crate::action::PasteEffect::Publish {
+                write,
+                draft_only: app.is_new_conversation(),
+            }));
+        }
         if ui.input_page.is_none()
             && ui.approval.is_none()
             && !*ui.help_visible
@@ -276,6 +296,16 @@ impl RuntimeController {
         now: Instant,
     ) -> bool {
         effect::apply_effect_result(result, state, now)
+    }
+
+    pub fn take_clipboard_paste_effect(
+        state: &Mutex<RuntimeState>,
+    ) -> Option<crate::action::PasteEffect> {
+        let mut app = state.lock().unwrap();
+        Some(crate::action::PasteEffect::Publish {
+            write: app.interaction.input.paste_write.take()?,
+            draft_only: app.is_new_conversation(),
+        })
     }
 
     pub fn dispatch_next_queued(state: &Mutex<RuntimeState>) -> Vec<UiAction> {
@@ -742,7 +772,11 @@ mod tests {
             .queue
             .push("next".into(), crate::interaction::PromptDelivery::AfterTurn);
         let effects = RuntimeController::dispatch_next_queued(&state);
-        assert!(state.lock().unwrap().interaction.queue.is_empty());
+        let guard = state
+            .try_lock()
+            .expect("dispatch must release the state lock");
+        assert!(guard.interaction.queue.is_empty());
+        assert!(guard.session.working);
         assert!(matches!(
             effects.as_slice(),
             [UiAction::Agent(AgentRequest::Input { prompt })] if prompt.plain_text() == Some("next")

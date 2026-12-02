@@ -64,14 +64,35 @@ pub enum FrontendKind {
     #[default]
     Dsh,
     Pi,
+    Codex,
+    Antigravity,
+}
+
+impl From<e_runtime::BackendId> for FrontendKind {
+    fn from(backend: e_runtime::BackendId) -> Self {
+        match backend {
+            e_runtime::BackendId::Pi => Self::Pi,
+            e_runtime::BackendId::Dsh => Self::Dsh,
+            e_runtime::BackendId::Codex => Self::Codex,
+            e_runtime::BackendId::Antigravity => Self::Antigravity,
+        }
+    }
 }
 
 impl FrontendKind {
+    pub(crate) fn has_legacy_controls(self) -> bool {
+        matches!(self, Self::Pi | Self::Dsh)
+    }
+
     pub fn label(self) -> &'static str {
+        use e_runtime::BackendId;
         match self {
-            Self::Dsh => "dsh",
-            Self::Pi => "pi",
+            Self::Dsh => BackendId::Dsh,
+            Self::Pi => BackendId::Pi,
+            Self::Codex => BackendId::Codex,
+            Self::Antigravity => BackendId::Antigravity,
         }
+        .name()
     }
 }
 
@@ -298,6 +319,8 @@ pub struct TuiApp {
     pub viewport: Option<crate::viewport::ConversationViewport>,
     pub side_session_opening: bool,
     pub frontend: FrontendKind,
+    pub pending_backend: Option<e_runtime::BackendId>,
+    pub starting_backend: bool,
     pub config: Config,
     pub session: SessionModel,
     pub shell: crate::shell::ShellState,

@@ -1,6 +1,6 @@
 //! Pi model catalog, thinking-level, and selected-route projection.
 
-use e_tui::agent::{
+use e_runtime::agent::{
     AgentEvent, CatalogEvent, ModelDescriptor, ModelProvider, ModelReasoning, ModelSelection,
     ReasoningEffort,
 };

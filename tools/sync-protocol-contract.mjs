@@ -267,7 +267,8 @@ export function syncProtocolContract({ check = false } = {}) {
   for (const [path, expected] of outputMap(contract)) {
     let actual
     try { actual = readFileSync(path, 'utf8') } catch { actual = undefined }
-    if (actual === expected) continue
+    // Git may materialize these generated text files with CRLF.
+    if (actual?.replaceAll('\r\n', '\n') === expected) continue
     if (check) stale.push(path.slice(root.length + 1))
     else writeFileSync(path, expected, 'utf8')
   }

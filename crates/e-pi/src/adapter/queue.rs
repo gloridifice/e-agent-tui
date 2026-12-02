@@ -1,6 +1,6 @@
 //! Authoritative Pi queue projection; admission and clear responses are barriers.
 
-use e_tui::agent::{AgentEvent, AsapQueueOperation, InteractionEvent};
+use e_runtime::agent::{AgentEvent, AsapQueueOperation, InteractionEvent};
 use serde_json::Value;
 
 use super::{AdapterOutput, PiAdapter};

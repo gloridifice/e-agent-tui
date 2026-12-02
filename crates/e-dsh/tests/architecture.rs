@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 type Graph = BTreeMap<String, BTreeSet<String>>;
 
@@ -149,87 +150,6 @@ fn code_only_source(source: &str) -> String {
         index += 1;
     }
     out
-}
-
-#[test]
-fn runners_deliver_completions_from_every_action_batch() {
-    for (name, source) in [
-        ("dshe", include_str!("../src/main.rs")),
-        ("pie", include_str!("../../e-pi/src/main.rs")),
-    ] {
-        let source = production_source(source);
-        let batches: Vec<_> = source.split("let execution =").skip(1).collect();
-        assert!(!batches.is_empty(), "{name} must execute action batches");
-        for (index, batch) in batches.iter().enumerate() {
-            assert!(batch.contains("execute_ui_actions("));
-            assert!(
-                batch.contains("for result in execution.completed"),
-                "{name} action batch {index} drops completion results"
-            );
-            assert!(
-                batch.contains("RuntimeController::apply_effect_result("),
-                "{name} action batch {index} does not reduce results"
-            );
-        }
-    }
-}
-
-#[test]
-fn runners_process_admitted_input_before_claiming_queued_prompts() {
-    for (name, source) in [
-        ("dshe", include_str!("../src/main.rs")),
-        ("pie", include_str!("../../e-pi/src/main.rs")),
-    ] {
-        let source = production_source(source);
-        let input = source
-            .find("RuntimeController::apply_terminal_route(")
-            .unwrap();
-        let dispatch = source
-            .find("RuntimeController::dispatch_next_queued(")
-            .unwrap();
-        assert!(
-            input < dispatch,
-            "{name} dispatch must not outrun admitted Escape"
-        );
-    }
-}
-
-#[test]
-fn runners_share_selection_policy_and_publish_only_after_submission() {
-    for (name, source) in [
-        ("dshe", include_str!("../src/main.rs")),
-        ("pie", include_str!("../../e-pi/src/main.rs")),
-    ] {
-        let source = production_source(source);
-        let reconcile = source
-            .find("RuntimeController::reconcile_presentation(")
-            .unwrap();
-        let wait = source
-            .find("let frame_deadline = scheduler.deadline()")
-            .unwrap();
-        assert!(
-            reconcile < wait,
-            "{name} must reconcile capture before sleeping"
-        );
-        assert_eq!(
-            source.matches("scheduler.presentation_deadline(").count(),
-            2,
-            "{name} must gate both animation and notice deadlines"
-        );
-        assert_eq!(
-            source.matches(".commit_after_submission(").count(),
-            1,
-            "{name} must use the shared submission-checked presentation commit"
-        );
-        assert!(
-            !source.contains(".commit("),
-            "{name} must not bypass submission checking"
-        );
-        assert!(
-            !source.contains("same_geometry("),
-            "{name} must not duplicate snapshot policy"
-        );
-    }
 }
 
 #[derive(Debug)]
@@ -1025,7 +945,6 @@ fn lifecycle_models_are_sole_production_owners() {
         .join("e-tui/src");
     let runtime_state = fs::read_to_string(tui_root.join("runtime/state/mod.rs"))
         .expect("read shared runtime state");
-    let main = fs::read_to_string(dsh_root.join("src/main.rs")).expect("read composition root");
     let app = fs::read_to_string(tui_root.join("app.rs")).expect("read app root");
 
     for owner in [
@@ -1057,51 +976,6 @@ fn lifecycle_models_are_sole_production_owners() {
             "RuntimeState retained migrated mirror field: {forbidden}"
         );
     }
-    for forbidden in [
-        "let mut input = InputState::new",
-        "let mut scroll = ScrollState::default",
-        "let mut input_page:",
-        "let mut help_visible =",
-        "let mut copy_mode:",
-    ] {
-        assert!(
-            !production_source(&main).contains(forbidden),
-            "composition root retained migrated interaction mirror: {forbidden}"
-        );
-    }
-}
-
-#[test]
-fn persisted_config_has_one_strict_schema_and_one_default_source() {
-    let dsh_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let tui_root = dsh_root
-        .parent()
-        .expect("workspace crates directory")
-        .join("e-tui");
-    let config = fs::read_to_string(tui_root.join("src/config.rs")).expect("read UI config");
-    let store = fs::read_to_string(dsh_root.join("src/config.rs")).expect("read config store");
-    for forbidden in [
-        "struct CompleteConfig",
-        "struct PartialConfig",
-        "impl<'de> Deserialize<'de> for Config",
-        "fn into_config",
-    ] {
-        assert!(
-            !config.contains(forbidden),
-            "parallel config schema reintroduced: {forbidden}"
-        );
-    }
-    assert!(config.contains("#[serde(deny_unknown_fields)]"));
-    assert!(config.contains("toml::from_str(DEFAULT_CONFIG_SOURCE)"));
-    assert!(config.contains("overlay_known(&mut merged, user)"));
-    assert!(
-        store.contains("pub use e_tui::config::{Config"),
-        "e-dsh must re-export the one UI config schema"
-    );
-    assert!(
-        !config.contains("std::fs") && !config.contains("directories::"),
-        "e-tui config values must not own filesystem persistence"
-    );
 }
 
 #[test]
@@ -1132,70 +1006,6 @@ fn e_tui_has_no_dsh_or_infrastructure_imports() {
             );
         }
     }
-    let manifest = fs::read_to_string(tui_root.join("Cargo.toml")).expect("read e-tui manifest");
-    for forbidden in ["e-dsh", "tokio-tungstenite", "directories", "arboard"] {
-        assert!(
-            !manifest.contains(forbidden),
-            "e-tui manifest contains infrastructure dependency {forbidden}"
-        );
-    }
-}
-
-#[test]
-fn row_copy_mode_is_absent_while_semantic_provenance_remains() {
-    let dsh_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let tui_root = dsh_root
-        .parent()
-        .expect("workspace crates directory")
-        .join("e-tui/src");
-    for root in [dsh_root.join("src"), tui_root.clone()] {
-        for path in rust_files_recursive(&root) {
-            let source = fs::read_to_string(&path).expect("read Rust source");
-            let production = production_source(&source);
-            for forbidden in [
-                "CopyMode",
-                "CopyRowsCache",
-                "CopyOverlay",
-                "CopyAction",
-                "copy_mode_open",
-                "InputAction::CopyMode",
-            ] {
-                assert!(
-                    !production.contains(forbidden),
-                    "{} retains old row Copy Mode symbol {forbidden}",
-                    path.display()
-                );
-            }
-        }
-    }
-    let layout =
-        fs::read_to_string(tui_root.join("transcript_layout.rs")).expect("read provenance layout");
-    let reading = fs::read_to_string(tui_root.join("reading.rs")).expect("read Reading model");
-    assert!(layout.contains("ProvenanceLayoutRow"));
-    assert!(reading.contains("ReadingCopyPayload"));
-}
-
-#[test]
-fn preview_resolution_returns_events_without_ui_lock_access() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let resolver = fs::read_to_string(root.join("preview_resolver.rs")).expect("read resolver");
-    let ports = fs::read_to_string(root.join("runtime_ports.rs")).expect("read ports");
-    let executor = fs::read_to_string(
-        root.parent()
-            .and_then(Path::parent)
-            .expect("workspace crates directory")
-            .join("e-tui/src/runtime/executor.rs"),
-    )
-    .expect("read shared executor");
-    for forbidden in ["TuiApp", "AppState", "Mutex", ".lock()"] {
-        assert!(
-            !production_source(&resolver).contains(forbidden),
-            "Preview resolver reaches UI state through {forbidden}"
-        );
-    }
-    assert!(ports.contains("fn resolve_preview("));
-    assert!(executor.contains("EffectResult::PreviewResolved"));
-    assert!(executor.contains("ports.resolve_preview(request.clone()).await"));
 }
 
 #[test]
@@ -1289,43 +1099,88 @@ fn production_crate_graphs_are_acyclic_and_keep_leaf_boundaries() {
         tui_graph["command_catalog"].is_empty(),
         "command catalog must remain a leaf among top-level frontend modules"
     );
+}
 
-    let workspace_manifest = fs::read_to_string(
-        dsh_root
-            .parent()
-            .expect("workspace crates directory")
-            .parent()
-            .expect("workspace root")
-            .join("Cargo.toml"),
-    )
-    .expect("read workspace manifest");
-    let dsh_manifest =
-        fs::read_to_string(dsh_root.join("Cargo.toml")).expect("read e-dsh manifest");
-    let pi_manifest = fs::read_to_string(pi_root.join("Cargo.toml")).expect("read e-pi manifest");
-    let tui_manifest =
-        fs::read_to_string(tui_root.join("Cargo.toml")).expect("read e-tui manifest");
-    let workspace: toml::Value =
-        toml::from_str(&workspace_manifest).expect("parse workspace manifest");
-    let workspace_version = workspace["workspace"]["package"]["version"]
-        .as_str()
-        .expect("workspace package version");
-    let tui_dependency = &workspace["workspace"]["dependencies"]["e-tui"];
-    let synchronized_requirement = format!("={workspace_version}");
+#[test]
+fn workspace_has_one_product_bin_and_downward_production_dependencies() {
+    let output = Command::new(env!("CARGO"))
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args([
+            "metadata",
+            "--offline",
+            "--locked",
+            "--no-deps",
+            "--format-version",
+            "1",
+        ])
+        .output()
+        .expect("run cargo metadata");
     assert!(
-        tui_dependency["path"].as_str() == Some("crates/e-tui")
-            && tui_dependency["version"].as_str() == Some(synchronized_requirement.as_str())
-            && dsh_manifest.contains("e-tui.workspace = true"),
-        "e-dsh must inherit the synchronized, versioned local e-tui package"
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        pi_manifest.contains("e-tui.workspace = true") && !pi_manifest.contains("e-dsh"),
-        "e-pi must depend directly on the inherited e-tui package and not on e-dsh"
-    );
-    assert!(
-        !tui_manifest.contains("e-dsh")
-            && !tui_manifest.contains("../e-dsh")
-            && !tui_manifest.contains("e-pi")
-            && !tui_manifest.contains("../e-pi"),
-        "e-tui must not depend on an executable adapter"
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("Cargo metadata");
+    let packages: BTreeMap<_, _> = metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|package| (package["name"].as_str().unwrap(), package))
+        .collect();
+
+    let mut bins = Vec::new();
+    for (&name, package) in &packages {
+        for target in package["targets"].as_array().unwrap() {
+            if target["kind"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|kind| kind == "bin")
+            {
+                bins.push((name, target["name"].as_str().unwrap()));
+            }
+        }
+        let normal: BTreeSet<_> = package["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|dep| dep["kind"].is_null())
+            .map(|dep| dep["name"].as_str().unwrap())
+            .collect();
+        let workspace: BTreeSet<_> = normal
+            .iter()
+            .copied()
+            .filter(|dep| packages.contains_key(dep))
+            .collect();
+        let expected = match name {
+            "e-agent" => packages
+                .keys()
+                .copied()
+                .filter(|dep| *dep != "e-agent")
+                .collect(),
+            "e-runtime" => BTreeSet::new(),
+            _ => BTreeSet::from(["e-runtime"]),
+        };
+        assert_eq!(
+            workspace, expected,
+            "{name} workspace production dependencies"
+        );
+        let forbidden = match name {
+            "e-agent" => &[][..],
+            "e-tui" => &["arboard", "directories", "tokio-tungstenite"][..],
+            _ => &["arboard", "crossterm", "ratatui"][..],
+        };
+        for dependency in forbidden {
+            assert!(
+                !normal.contains(dependency),
+                "{name} must not depend on {dependency}"
+            );
+        }
+    }
+    assert_eq!(bins, [("e-agent", "eagent")]);
+    assert_eq!(
+        metadata["workspace_default_members"].as_array().unwrap(),
+        &[packages["e-agent"]["id"].clone()]
     );
 }

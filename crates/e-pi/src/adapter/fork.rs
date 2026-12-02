@@ -1,6 +1,6 @@
 //! Native session replacement with an optional post-replacement prompt.
 
-use e_tui::{
+use e_runtime::{
     action::QuestionAnswer,
     agent::{AgentEvent, InteractionEvent, Question, QuestionOption},
 };

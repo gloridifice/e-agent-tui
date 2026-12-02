@@ -24,7 +24,17 @@ pub(super) fn render_model_page(
                 Style::default().fg(theme.fg),
             ),
             Span::styled(
-                format!("  {}", crate::i18n::tr(language, "input_page.model.title")),
+                format!(
+                    "  {}",
+                    crate::i18n::tr(
+                        language,
+                        if page.read_only {
+                            "input_page.model.read_only"
+                        } else {
+                            "input_page.model.title"
+                        }
+                    )
+                ),
                 Style::default().fg(theme.dim),
             ),
         ])),
@@ -91,13 +101,16 @@ pub(super) fn render_model_page(
             let mark = config
                 .model_marks
                 .letter(active_provider, &model.id)
-                .filter(|&letter| config.key_mapping.model_letter_available(letter));
+                .filter(|&letter| {
+                    !page.read_only && config.key_mapping.model_letter_available(letter)
+                });
             let suffix = mark
                 .map(|letter| format!(" [{letter}]"))
                 .unwrap_or_default();
             let effort = config
                 .model_default_efforts
                 .get(active_provider, &model.id)
+                .filter(|_| !page.read_only)
                 .map(|effort| format!(" {effort}"))
                 .unwrap_or_default();
             let name_width = (columns[2].width as usize).saturating_sub(
@@ -128,13 +141,15 @@ pub(super) fn render_model_page(
             }
         }
     }
-    frame.render_widget(
-        Paragraph::new(format!(
-            "{}   {}",
-            crate::i18n::tr(language, "input_page.model.marks_hint"),
-            page_key_hints(config, KeyScope::Page)
-        ))
-        .style(Style::default().fg(theme.dim)),
-        regions.footer,
-    );
+    if !page.read_only {
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{}   {}",
+                crate::i18n::tr(language, "input_page.model.marks_hint"),
+                page_key_hints(config, KeyScope::Page)
+            ))
+            .style(Style::default().fg(theme.dim)),
+            regions.footer,
+        );
+    }
 }

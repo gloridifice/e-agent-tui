@@ -9,7 +9,7 @@ use std::{
 };
 
 use chrono::DateTime;
-use e_tui::{
+use e_runtime::{
     agent::SessionSummary,
     resume::{session_tree, ResumeBatch, ResumeRequest, SessionParents, MAX_RESUME_BATCH_SIZE},
 };

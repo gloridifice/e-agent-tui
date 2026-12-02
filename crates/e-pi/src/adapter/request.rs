@@ -1,6 +1,6 @@
 //! Outbound provider-neutral request routing for Pi RPC.
 
-use e_tui::{
+use e_runtime::{
     action::AgentRequest,
     agent::{AgentEvent, InteractionEvent, TimelineEvent},
 };
@@ -27,7 +27,7 @@ fn command_line(adapter: &mut PiAdapter, line: String, record_id: Option<u64>) -
     let skill = line.starts_with("/skill:");
     if line.trim() == "/reload" {
         if !adapter.reload_available {
-            return adapter.unsupported("Pi resource reload companion unavailable; restart pie");
+            return adapter.unsupported("Pi resource reload companion unavailable; restart eagent");
         }
         if adapter.is_streaming {
             return adapter.unsupported("Wait for Pi to become idle before /reload");
@@ -73,7 +73,7 @@ pub(super) fn prompt_command(
     record_id: Option<u64>,
 ) -> AdapterOutput {
     let mut message = normalize_skill_line(line);
-    let prompt = e_tui::PromptInput::text(message.clone());
+    let prompt = e_runtime::PromptInput::text(message.clone());
     let counted = id.starts_with("pie-command-") && prompt.skill_invocation().is_none();
     if adapter.pending_prompt_admissions.len() + adapter.pending_command_states.len()
         >= super::MAX_PENDING_PROMPT_ADMISSIONS
@@ -170,11 +170,11 @@ fn route_request(
         }
         AgentRequest::Steer { prompt } => {
             let Some(text) = prompt.plain_text().map(str::to_owned) else {
-                return super::queue::event(adapter, Some(e_tui::agent::AsapQueueOperation::Submit),
+                return super::queue::event(adapter, Some(e_runtime::agent::AsapQueueOperation::Submit),
                     Some("Pi image prompts must be pasted as temporary file paths".into()));
             };
             let id = adapter.request_id("asap");
-            adapter.pending_queue.operation = Some((id.clone(), e_tui::agent::AsapQueueOperation::Submit, super::queue::session_key(adapter)));
+            adapter.pending_queue.operation = Some((id.clone(), e_runtime::agent::AsapQueueOperation::Submit, super::queue::session_key(adapter)));
             AdapterOutput::command(RpcCommand::Prompt {
                 id: Some(id),
                 message: text,
@@ -183,7 +183,7 @@ fn route_request(
         }
         AgentRequest::ClearAsap => {
             let id = adapter.request_id("clear-asap");
-            adapter.pending_queue.operation = Some((id.clone(), e_tui::agent::AsapQueueOperation::Clear, super::queue::session_key(adapter)));
+            adapter.pending_queue.operation = Some((id.clone(), e_runtime::agent::AsapQueueOperation::Clear, super::queue::session_key(adapter)));
             AdapterOutput::command(RpcCommand::ClearQueue { id: Some(id) })
         }
         AgentRequest::NewInput { mode: _, prompt } => {

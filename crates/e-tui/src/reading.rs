@@ -1,5 +1,6 @@
 //! Width-independent semantic Reading Document and shared-layout geometry.
 
+use crate::agent::tool::ToolPreviewExt;
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,

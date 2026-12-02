@@ -1,6 +1,6 @@
 //! Pi message-content projection helpers.
 
-use e_tui::agent::timeline::{ContentBlock, MessageSource, TimelineFact, TokenUsage};
+use e_runtime::agent::timeline::{ContentBlock, MessageSource, TimelineFact, TokenUsage};
 use serde_json::Value;
 
 fn pi_skill_parts(text: &str) -> Option<(&str, &str, &str)> {

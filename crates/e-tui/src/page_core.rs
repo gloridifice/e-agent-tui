@@ -215,7 +215,7 @@ impl ViewportState {
 }
 
 pub enum PageEffect {
-    SelectAgent(e_runtime::BackendId),
+    SelectModelRoute(crate::model_picker::ModelRouteIntent),
     Send(AgentRequest),
     WriteClipboard(String),
     ConfigChanged,

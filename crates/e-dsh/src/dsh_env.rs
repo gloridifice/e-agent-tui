@@ -9,6 +9,7 @@ use std::process::Command;
 
 /// The dedicated DSH profile used for the bridge and launcher.
 pub const PROFILE_NAME: &str = "e";
+pub(crate) const BRIDGE_TOKEN_FILE: &str = "dsh-tui.token";
 
 /// Resolve the DSH home directory from raw environment values.
 ///

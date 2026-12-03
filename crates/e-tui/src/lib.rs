@@ -37,6 +37,7 @@ pub mod mcp;
 pub mod mermaid;
 pub mod model_defaults;
 pub mod model_marks;
+pub mod model_picker;
 pub mod mouse_selection;
 pub mod notice;
 pub mod page_core;

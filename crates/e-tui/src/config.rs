@@ -418,6 +418,143 @@ impl Default for Config {
 }
 
 impl Config {
+    fn backend_marks(
+        &self,
+        agent: e_runtime::BackendId,
+    ) -> Option<&crate::model_marks::ModelMarks> {
+        let mut scopes = self
+            .runtime_models
+            .iter()
+            .filter(|scope| scope.backend == agent.name());
+        let saved = scopes.next();
+        if scopes.next().is_some() {
+            return None;
+        }
+        if self
+            .model_scope
+            .as_ref()
+            .is_some_and(|scope| scope.backend == agent.name())
+        {
+            Some(&self.model_marks)
+        } else {
+            saved.map(|scope| &scope.model_marks)
+        }
+    }
+
+    pub(crate) fn route_effort(
+        &self,
+        agent: e_runtime::BackendId,
+        provider: &str,
+        model: &e_runtime::agent::ModelDescriptor,
+    ) -> Option<String> {
+        let mut scopes = self
+            .runtime_models
+            .iter()
+            .filter(|scope| scope.backend == agent.name());
+        let first = scopes.next();
+        if scopes.next().is_some() {
+            return None;
+        }
+        let defaults = if self
+            .model_scope
+            .as_ref()
+            .is_some_and(|scope| scope.backend == agent.name())
+        {
+            &self.model_default_efforts
+        } else {
+            &first?.model_default_efforts
+        };
+        crate::catalog::configured_model_effort(defaults, provider, model)
+    }
+
+    pub fn marked_route(
+        &self,
+        letter: char,
+    ) -> Option<(e_runtime::BackendId, &crate::model_marks::ModelMark)> {
+        use e_runtime::BackendId::*;
+        let mut routes = [Pi, Dsh, Codex, Antigravity]
+            .into_iter()
+            .filter_map(|agent| Some((agent, self.backend_marks(agent)?.get(letter)?)));
+        let route = routes.next()?;
+        routes.next().is_none().then_some(route)
+    }
+
+    pub(crate) fn active_mark(&self, letter: char) -> Option<&crate::model_marks::ModelMark> {
+        if let Some(scope) = &self.model_scope {
+            let (agent, mark) = self.marked_route(letter)?;
+            (agent.name() == scope.backend).then_some(mark)
+        } else {
+            self.model_marks.get(letter)
+        }
+    }
+
+    pub fn route_letter(
+        &self,
+        agent: e_runtime::BackendId,
+        provider: &str,
+        model: &str,
+    ) -> Option<char> {
+        let letter = self.backend_marks(agent)?.letter(provider, model)?;
+        (self.marked_route(letter)?.0 == agent).then_some(letter)
+    }
+
+    pub fn toggle_route_mark(
+        &mut self,
+        letter: char,
+        agent: e_runtime::BackendId,
+        provider: &str,
+        model: &str,
+    ) -> bool {
+        if !letter.is_ascii_lowercase()
+            || provider.is_empty()
+            || model.is_empty()
+            || self
+                .runtime_models
+                .iter()
+                .filter(|scope| scope.backend == agent.name())
+                .count()
+                > 1
+        {
+            return false;
+        }
+        let remove = self.route_letter(agent, provider, model) == Some(letter);
+        for scope in &mut self.runtime_models {
+            if e_runtime::BackendId::from_name(&scope.backend).is_some() {
+                scope.model_marks.remove_letter(letter);
+            }
+        }
+        if self.model_scope.is_some() {
+            self.model_marks.remove_letter(letter);
+        }
+        if !remove {
+            if self
+                .model_scope
+                .as_ref()
+                .is_some_and(|scope| scope.backend == agent.name())
+            {
+                self.model_marks.toggle(letter, provider, model);
+            } else {
+                let index = self
+                    .runtime_models
+                    .iter()
+                    .position(|scope| scope.backend == agent.name())
+                    .unwrap_or_else(|| {
+                        self.runtime_models.push(RuntimeModelPreferences {
+                            backend: agent.name().to_owned(),
+                            model_marks: Default::default(),
+                            model_default_efforts: Default::default(),
+                            prompt_macros: Default::default(),
+                        });
+                        self.runtime_models.len() - 1
+                    });
+                self.runtime_models[index]
+                    .model_marks
+                    .toggle(letter, provider, model);
+            }
+        }
+        true
+    }
+
     pub fn for_backend(&self, backend: &str) -> Self {
         let mut config = self.unscoped();
         let mut matching = config
@@ -481,9 +618,13 @@ impl Config {
             || !self.prompt_macros.entries().is_empty()
             || self.runtime_models.iter().enumerate().any(|(i, scope)| {
                 e_runtime::BackendId::from_name(&scope.backend).is_none()
-                    || self.runtime_models[..i]
-                        .iter()
-                        .any(|other| other.backend == scope.backend)
+                    || self.runtime_models[..i].iter().any(|other| {
+                        other.backend == scope.backend
+                            || ('a'..='z').any(|letter| {
+                                other.model_marks.get(letter).is_some()
+                                    && scope.model_marks.get(letter).is_some()
+                            })
+                    })
             })
     }
 

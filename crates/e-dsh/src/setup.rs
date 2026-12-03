@@ -13,7 +13,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -140,8 +140,24 @@ struct SetupRecord {
     wire_protocol: u64,
 }
 
+pub(crate) fn read_limited_text(path: &Path, limit: usize) -> std::io::Result<String> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::other("expected a regular file"));
+    }
+    let mut raw = String::new();
+    fs::File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_string(&mut raw)?;
+    if raw.len() > limit {
+        return Err(std::io::Error::other("file exceeds the read limit"));
+    }
+    Ok(raw)
+}
+
+const PROFILE_TEXT_LIMIT: usize = 1024 * 1024;
+
 fn read_setup_record(path: &Path) -> Option<SetupRecord> {
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = read_limited_text(path, 4096).ok()?;
     serde_json::from_str(raw.trim_start_matches('\u{feff}').trim()).ok()
 }
 
@@ -207,6 +223,7 @@ pub fn check_setup_status(home: &Path) -> SetupStatus {
     if record.schema_version != SETUP_SCHEMA_VERSION
         || record.profile != PROFILE_NAME
         || record.bridge_digest != BRIDGE_DIGEST
+        || record.wire_protocol != crate::protocol::WIRE_PROTOCOL_VERSION
     {
         return SetupStatus::Outdated;
     }
@@ -244,7 +261,7 @@ fn structure_valid(profile: &Path) -> bool {
         return false;
     }
     // Profile manifest must register the workspace bridge dependency.
-    if let Ok(raw) = fs::read_to_string(profile.join("package.json")) {
+    if let Ok(raw) = read_limited_text(&profile.join("package.json"), PROFILE_TEXT_LIMIT) {
         let Ok(value) =
             serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}').trim())
         else {
@@ -257,14 +274,14 @@ fn structure_valid(profile: &Path) -> bool {
         return false;
     }
     // Workspace must list the packages/* glob.
-    let workspace_ok = fs::read_to_string(profile.join("pnpm-workspace.yaml"))
+    let workspace_ok = read_limited_text(&profile.join("pnpm-workspace.yaml"), PROFILE_TEXT_LIMIT)
         .map(|raw| raw.lines().any(|line| line.trim() == "- packages/*"))
         .unwrap_or(false);
     if !workspace_ok {
         return false;
     }
     // Patch layer must register the bridge insert.
-    let patch_ok = fs::read_to_string(profile.join("cordis.patch.yml"))
+    let patch_ok = read_limited_text(&profile.join("cordis.patch.yml"), PROFILE_TEXT_LIMIT)
         .map(|raw| raw.contains("tui-bridge"))
         .unwrap_or(false);
     if !patch_ok {

@@ -115,7 +115,10 @@ impl ModelAliasSnapshot {
 
         let entries: Vec<_> = ('a'..='z')
             .filter_map(|letter| {
-                let mark = config.model_marks.get(letter)?;
+                let (agent, mark) = config.marked_route(letter)?;
+                if agent != e_runtime::BackendId::Pi {
+                    return None;
+                }
                 Some(Alias {
                     letter,
                     provider: &mark.provider,

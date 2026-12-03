@@ -75,10 +75,10 @@ pub(crate) fn configured_model_effort(
 impl CatalogModel {
     pub fn marked_model<'a>(
         &self,
-        marks: &'a crate::model_marks::ModelMarks,
+        config: &'a crate::Config,
         letter: char,
     ) -> Option<(&'a crate::model_marks::ModelMark, &ModelDescriptor)> {
-        let mark = marks.get(letter)?;
+        let mark = config.active_mark(letter)?;
         let model = self
             .model_providers
             .iter()

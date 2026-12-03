@@ -6,6 +6,7 @@ pub mod adapter;
 pub mod auth;
 mod compaction_store;
 mod constrained_child;
+mod discovery;
 pub mod framing;
 pub mod process;
 pub mod protocol;
@@ -13,6 +14,8 @@ pub mod session_index;
 pub mod session_runtime;
 pub mod session_worker;
 pub mod side;
+
+pub use discovery::discover_models;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Availability {

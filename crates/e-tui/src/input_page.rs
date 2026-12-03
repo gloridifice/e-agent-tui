@@ -45,6 +45,9 @@ pub struct ThemePage {
 #[path = "input_page/catalog.rs"]
 mod catalog_pages;
 pub use catalog_pages::{EffortPage, ModelPage, ResumePage};
+#[path = "input_page/picker.rs"]
+pub(crate) mod picker;
+pub use picker::ModelPicker;
 
 impl ThemePage {
     pub fn from_files(files: &[ThemeFile], current: &str) -> Self {
@@ -61,18 +64,8 @@ impl ThemePage {
     }
 }
 
-#[derive(Clone)]
-pub struct AgentChoice {
-    pub backend: e_runtime::BackendId,
-    pub unavailable: Option<String>,
-}
-
 pub enum InputPage {
-    Agent {
-        choices: Vec<AgentChoice>,
-        current: e_runtime::BackendId,
-        pending: bool,
-    },
+    ModelPicker(ModelPicker),
     Settings(SettingsState),
     Login(LoginState),
     Model(ModelPage),
@@ -110,14 +103,8 @@ impl InputPageSession {
         page
     }
 
-    pub fn agent(choices: Vec<AgentChoice>, current: e_runtime::BackendId, pending: bool) -> Self {
-        let mut page = Self::new(InputPage::Agent {
-            choices,
-            current,
-            pending,
-        });
-        page.rebuild_focus();
-        page
+    pub(crate) fn model_picker(picker: ModelPicker) -> Self {
+        Self::new(InputPage::ModelPicker(picker))
     }
 
     pub fn model() -> Self {
@@ -134,6 +121,13 @@ impl InputPageSession {
         let mut model = ModelPage::loading();
         model.for_compaction = true;
         Self::new(InputPage::Model(model))
+    }
+
+    pub(crate) fn for_model_backend(mut self, backend: e_runtime::BackendId) -> Self {
+        if let InputPage::Model(page) = &mut self.page {
+            page.backend = Some(backend);
+        }
+        self
     }
 
     pub fn effort() -> Self {
@@ -183,6 +177,9 @@ impl InputPageSession {
     }
 
     pub fn handle_key(&mut self, key: &KeyEvent, config: &mut Config) -> PageOutcome {
+        if let InputPage::ModelPicker(picker) = &mut self.page {
+            return picker.handle_input(config.key_mapping.model_input(key), config);
+        }
         let key = if matches!(&self.page, InputPage::Model(model) if !model.read_only) {
             config.key_mapping.model_input(key)
         } else {
@@ -196,20 +193,7 @@ impl InputPageSession {
         }
 
         let outcome = match &mut self.page {
-            InputPage::Agent { choices, .. } => match key {
-                Command(Action::Back | Action::Close) => PageOutcome::close(),
-                Command(Action::Confirm) => self
-                    .focus
-                    .current
-                    .as_ref()
-                    .and_then(|id| choices.iter().find(|choice| choice.backend.name() == id.0))
-                    .map(|choice| PageOutcome {
-                        close: true,
-                        effects: vec![PageEffect::SelectAgent(choice.backend)],
-                    })
-                    .unwrap_or_default(),
-                _ => PageOutcome::default(),
-            },
+            InputPage::ModelPicker(_) => unreachable!("picker handles its own columns"),
             InputPage::Settings(settings) => match settings.handle_input(key, config) {
                 SettingsAction::None => PageOutcome::default(),
                 SettingsAction::Changed => PageOutcome {
@@ -447,13 +431,7 @@ impl InputPageSession {
     pub fn rebuild_focus(&mut self) {
         let desired = self.page_focus_id();
         let nodes = match &self.page {
-            InputPage::Agent { choices, .. } => linear_focus_nodes(
-                &choices
-                    .iter()
-                    .map(|choice| FocusId::new(choice.backend.name()))
-                    .collect::<Vec<_>>(),
-                false,
-            ),
+            InputPage::ModelPicker(_) => return,
             InputPage::Settings(settings) => settings_focus_nodes(settings),
             InputPage::Login(login) => login_focus_nodes(login),
             InputPage::Model(model) => {
@@ -488,11 +466,7 @@ impl InputPageSession {
             InputPage::Login(login) => login_focus_targets(login)
                 .into_iter()
                 .find_map(|(id, pos)| (pos == login.pos).then_some(id)),
-            InputPage::Agent { current, .. } => self
-                .focus
-                .current
-                .clone()
-                .or_else(|| Some(FocusId::new(current.name()))),
+            InputPage::ModelPicker(_) => None,
             InputPage::Model(_) | InputPage::Effort(_) => self.focus.current.clone(),
             InputPage::Theme(theme) => self
                 .focus
@@ -540,7 +514,7 @@ impl InputPageSession {
                     question.sel = index;
                 }
             }
-            InputPage::Agent { .. }
+            InputPage::ModelPicker(_)
             | InputPage::Model(_)
             | InputPage::Effort(_)
             | InputPage::Theme(_)

@@ -23,4 +23,4 @@ tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3", features = ["jobapi2", "winnt"] }
+winapi = { version = "0.3", features = ["handleapi", "jobapi2", "processthreadsapi", "tlhelp32", "winnt"] }

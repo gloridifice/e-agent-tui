@@ -55,6 +55,7 @@ pub struct PiLaunchOptions {
     pub cwd: PathBuf,
     pub session: Option<String>,
     pub session_dir: Option<PathBuf>,
+    pub initial_route: Option<e_runtime::agent::ModelSelection>,
     pub trust: ProjectTrust,
     pub executable: String,
     /// Optional executable prefix arguments, primarily for wrappers.
@@ -72,6 +73,7 @@ impl PiLaunchOptions {
             cwd: cwd.into(),
             session: None,
             session_dir: None,
+            initial_route: None,
             trust: ProjectTrust::Native,
             executable: std::env::var("PIE_PI_COMMAND").unwrap_or_else(|_| "pi".into()),
             executable_args: Vec::new(),
@@ -115,6 +117,17 @@ impl PiLaunchOptions {
         }
         if let Some(session) = &self.session {
             args.extend(["--session".into(), session.clone()]);
+        }
+        if let Some(route) = &self.initial_route {
+            args.extend([
+                "--provider".into(),
+                route.provider.clone(),
+                "--model".into(),
+                route.model.clone(),
+            ]);
+            if let Some(effort) = &route.reasoning_effort {
+                args.extend(["--thinking".into(), effort.clone()]);
+            }
         }
         for extension in &self.extension_paths {
             args.extend([

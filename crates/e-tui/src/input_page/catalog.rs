@@ -192,6 +192,7 @@ impl ResumePage {
 pub struct ModelPage {
     pub read_only: bool,
     pub for_compaction: bool,
+    pub(crate) backend: Option<e_runtime::BackendId>,
     pub providers: Vec<ModelProvider>,
     pub active_provider: Option<String>,
     pub current: Option<(String, String)>,
@@ -203,6 +204,7 @@ impl ModelPage {
         Self {
             read_only: false,
             for_compaction: false,
+            backend: None,
             providers: Vec::new(),
             active_provider: None,
             current: None,
@@ -321,7 +323,11 @@ impl ModelPage {
         let Some((provider, model)) = self.focused_model(focus) else {
             return PageOutcome::default();
         };
-        config.model_marks.toggle(letter, provider, model);
+        if let Some(backend) = self.backend.filter(|_| config.model_scope.is_some()) {
+            config.toggle_route_mark(letter, backend, provider, model);
+        } else {
+            config.model_marks.toggle(letter, provider, model);
+        }
         PageOutcome {
             close: false,
             effects: vec![PageEffect::ConfigChanged],
@@ -329,7 +335,14 @@ impl ModelPage {
     }
 
     pub(super) fn select_mark(&self, letter: char, config: &Config) -> PageOutcome {
-        let Some(mark) = config.model_marks.get(letter) else {
+        let mark = match self.backend.filter(|_| config.model_scope.is_some()) {
+            Some(backend) => config
+                .marked_route(letter)
+                .filter(|(agent, _)| *agent == backend)
+                .map(|(_, mark)| mark),
+            None => config.model_marks.get(letter),
+        };
+        let Some(mark) = mark else {
             return PageOutcome::default();
         };
         if self.loading

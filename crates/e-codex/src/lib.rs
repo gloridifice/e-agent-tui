@@ -1,5 +1,6 @@
 //! Library-only adapter for the official Codex app-server stdio transport.
 
+mod catalog;
 mod history;
 mod interaction;
 mod policy;
@@ -8,11 +9,11 @@ mod protocol;
 mod wire;
 mod worker;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use e_runtime::{
-    spawn_runtime, BackendId, LaunchRequest, RuntimeError, RuntimeErrorKind, RuntimeFactory,
-    RuntimeHandle,
+    agent::ModelProvider, spawn_runtime, BackendId, LaunchRequest, RuntimeError, RuntimeErrorKind,
+    RuntimeFactory, RuntimeHandle,
 };
 
 /// Spawns one native Codex app-server per runtime binding.
@@ -35,22 +36,43 @@ impl CodexFactory {
         }
     }
 
+    /// Await on a Tokio runtime with the absolute workspace path, before opening a binding.
+    /// Uses only app-server initialization and provider/model lists. The probe owns
+    /// its process; cancelling the future drops it. An empty list or `Unsupported`
+    /// means the app-server was reachable but had no standalone catalog to offer.
+    /// Keep the returned provider/model IDs unchanged in `LaunchRequest::initial_route`.
+    /// Use an advertised effort ID, or leave it unset for the native default.
+    pub async fn discover_models(&self, cwd: &Path) -> Result<Vec<ModelProvider>, RuntimeError> {
+        self.validate_paths(cwd)?;
+        let executable = match self.executable.clone() {
+            Some(executable) => Some(executable),
+            None => tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tokio::task::spawn_blocking(process::discover),
+            )
+            .await
+            .map_err(|_| wire::fault("Codex executable lookup timed out"))?
+            .map_err(|_| wire::fault("Codex executable lookup did not finish"))?,
+        }
+        .ok_or_else(|| {
+            RuntimeError::new(
+                RuntimeErrorKind::Transport,
+                "Native Codex CLI was not located",
+            )
+        })?;
+        catalog::discover(&executable, cwd).await
+    }
+
     /// Enable scoped approval review for clients that display all fields,
     /// obtain explicit consent, and handle withdrawal.
     pub fn with_approval_review(mut self) -> Self {
         self.command_approvals = true;
         self
     }
-}
 
-impl RuntimeFactory for CodexFactory {
-    fn backend(&self) -> BackendId {
-        BackendId::Codex
-    }
-
-    fn open(&self, launch: LaunchRequest) -> Result<RuntimeHandle, RuntimeError> {
-        use RuntimeErrorKind::{Rejected, Unsupported};
-        if !launch.cwd.is_absolute()
+    fn validate_paths(&self, cwd: &Path) -> Result<(), RuntimeError> {
+        use RuntimeErrorKind::Rejected;
+        if !cwd.is_absolute()
             || self
                 .executable
                 .as_ref()
@@ -73,6 +95,18 @@ impl RuntimeFactory for CodexFactory {
                 "Codex requires a native .exe on Windows",
             ));
         }
+        Ok(())
+    }
+}
+
+impl RuntimeFactory for CodexFactory {
+    fn backend(&self) -> BackendId {
+        BackendId::Codex
+    }
+
+    fn open(&self, launch: LaunchRequest) -> Result<RuntimeHandle, RuntimeError> {
+        use RuntimeErrorKind::{Rejected, Unsupported};
+        self.validate_paths(&launch.cwd)?;
         if launch.continuation.as_ref().is_some_and(|reference| {
             reference.backend != BackendId::Codex
                 || reference.resume_ref != reference.source_id
@@ -80,20 +114,15 @@ impl RuntimeFactory for CodexFactory {
         }) {
             return Err(RuntimeError::new(Rejected, "Invalid Codex continuation"));
         }
-        if let Some(route) = &launch.initial_route {
-            if route.provider.trim().is_empty()
-                || route.model.trim().is_empty()
-                || route.provider.len() > 256
-                || route.model.len() > 256
-            {
-                return Err(RuntimeError::new(Rejected, "Invalid initial Codex route"));
-            }
-            if route.reasoning_effort.is_some() {
-                return Err(RuntimeError::new(
-                    Unsupported,
-                    "Codex initial reasoning-effort override is not qualified",
-                ));
-            }
+        if launch.initial_route.as_ref().is_some_and(|route| {
+            !protocol::valid_id(&route.provider)
+                || !protocol::valid_id(&route.model)
+                || route
+                    .reasoning_effort
+                    .as_deref()
+                    .is_some_and(|effort| !protocol::valid_id(effort))
+        }) {
+            return Err(RuntimeError::new(Rejected, "Invalid initial Codex route"));
         }
         policy::validate(&launch)?;
         if launch

@@ -129,7 +129,21 @@ impl Wire {
         Ok(id)
     }
 
-    pub(crate) async fn initialized(&mut self) -> Result<(), RuntimeError> {
+    pub(crate) async fn initialize(&mut self, experimental: bool) -> Result<(), RuntimeError> {
+        let mut params = json!({
+            "clientInfo":{"name":"eagent","title":"eagent","version":env!("CARGO_PKG_VERSION")}
+        });
+        if experimental {
+            params["capabilities"] = json!({"experimentalApi":true});
+        }
+        let result = self.exchange("initialize", params).await?;
+        if result
+            .get("userAgent")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            return Err(fault("Codex did not return its app-server identity"));
+        }
         self.write(json!({"method":"initialized"})).await
     }
 
@@ -246,6 +260,12 @@ pub(crate) fn fault(message: &'static str) -> RuntimeError {
 }
 
 pub(crate) fn rejection(method: &'static str, code: i64) -> RuntimeError {
+    if method == "modelProvider/list" && code == -32601 {
+        return RuntimeError::new(
+            Unsupported,
+            "Codex app-server does not expose standalone provider discovery",
+        );
+    }
     // Server error messages and data can contain user input, paths or credentials.
     RuntimeError::new(Rejected, format!("Codex rejected {method} (code {code})"))
 }

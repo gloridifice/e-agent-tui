@@ -21,7 +21,7 @@ pub(super) fn prefixed_prompt(
     let (letter, _) = crate::model_marks::prefix(text).ok_or("model_prefix.invalid")?;
     let (mark, model) = app
         .catalogs
-        .marked_model(&app.config.model_marks, letter)
+        .marked_model(&app.config, letter)
         .ok_or("model_prefix.invalid")?;
     if stripped_prompt(prompt).is_empty() {
         return Err("model_prefix.empty");

@@ -8,7 +8,7 @@ use std::{
 use e_runtime::{RuntimeError, RuntimeErrorKind};
 use serde_json::Value;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::mpsc,
     task::JoinHandle,
@@ -21,6 +21,8 @@ pub(crate) const MAX_FRAME: usize = 8 * 1024 * 1024;
 const INBOX: usize = 8;
 const WRITE_LIMIT: Duration = Duration::from_secs(5);
 const CLOSE_LIMIT: Duration = Duration::from_secs(5);
+const DISCOVERY_LIMIT: Duration = Duration::from_secs(12);
+const MAX_MODELS_OUTPUT: u64 = 64 * 1024;
 
 pub(crate) fn error(kind: RuntimeErrorKind, text: impl Into<String>) -> RuntimeError {
     RuntimeError::new(kind, text)
@@ -33,6 +35,94 @@ pub(crate) fn discover() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
         .map(|path| path.join(&name))
         .find(|path| path.is_file())
+}
+
+pub(crate) async fn list_models(program: &Path, cwd: &Path) -> Result<Vec<u8>, RuntimeError> {
+    let mut cmd = Command::new(program);
+    cmd.arg("models")
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let (mut child, mut tree) = spawn_owned(cmd, "models")?;
+    let result = timeout(DISCOVERY_LIMIT, async {
+        let mut output = Vec::new();
+        child
+            .stdout
+            .take()
+            .expect("piped stdout")
+            .take(MAX_MODELS_OUTPUT + 1)
+            .read_to_end(&mut output)
+            .await
+            .map_err(|_| {
+                error(
+                    RuntimeErrorKind::Transport,
+                    "Could not read agy models output",
+                )
+            })?;
+        if output.len() as u64 > MAX_MODELS_OUTPUT {
+            return Err(error(
+                RuntimeErrorKind::Transport,
+                "agy models exceeded the output limit",
+            ));
+        }
+        let status = child.wait().await.map_err(|_| {
+            error(
+                RuntimeErrorKind::Transport,
+                "Could not read agy models exit status",
+            )
+        })?;
+        if !status.success() {
+            return Err(error(
+                RuntimeErrorKind::Rejected,
+                "agy models failed; check native Antigravity sign-in and CLI support",
+            ));
+        }
+        Ok(output)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(error(
+            RuntimeErrorKind::Transport,
+            "agy models discovery deadline elapsed",
+        ))
+    });
+    close_process(&mut child, &mut tree).await?;
+    result
+}
+
+fn spawn_owned(mut cmd: Command, subcommand: &str) -> Result<(Child, ProcessTree), RuntimeError> {
+    cmd.kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000 | 0x00000004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
+    let child = cmd.spawn().map_err(|err| {
+        error(
+            RuntimeErrorKind::Transport,
+            format!("Cannot start agy {subcommand}: {err}. Install and sign in to Antigravity separately."),
+        )
+    })?;
+    let tree = ProcessTree::attach(&child).map_err(|err| {
+        error(
+            RuntimeErrorKind::Transport,
+            format!("Cannot own agy process tree: {err}"),
+        )
+    })?;
+    Ok((child, tree))
+}
+
+async fn close_process(child: &mut Child, tree: &mut ProcessTree) -> Result<(), RuntimeError> {
+    let terminated = tree.terminate();
+    let _ = child.start_kill();
+    let reaped = matches!(timeout(CLOSE_LIMIT, child.wait()).await, Ok(Ok(_)));
+    if !reaped || terminated.is_err() {
+        return Err(error(
+            RuntimeErrorKind::Uncertain,
+            "Could not confirm agy process cleanup",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) struct Transport {
@@ -52,26 +142,8 @@ impl Transport {
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        cmd.process_group(0);
-        #[cfg(windows)]
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        let mut child = cmd.spawn().map_err(|err| {
-            error(
-                RuntimeErrorKind::Transport,
-                format!(
-                    "Cannot start agy acp: {err}. Install and sign in to Antigravity separately."
-                ),
-            )
-        })?;
-        let tree = ProcessTree::attach(&child).map_err(|err| {
-            error(
-                RuntimeErrorKind::Transport,
-                format!("Cannot own agy process tree: {err}"),
-            )
-        })?;
+            .stderr(Stdio::piped());
+        let (mut child, tree) = spawn_owned(cmd, "acp")?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let mut stderr = child.stderr.take().expect("piped stderr");
@@ -138,16 +210,7 @@ impl Transport {
         drop(self.stdin.take());
         self.reader.abort();
         self.stderr.abort();
-        let tree = self.tree.terminate();
-        let _ = self.child.start_kill();
-        let reaped = matches!(timeout(CLOSE_LIMIT, self.child.wait()).await, Ok(Ok(_)));
-        if !reaped || tree.is_err() {
-            return Err(error(
-                RuntimeErrorKind::Uncertain,
-                "Could not confirm agy process cleanup",
-            ));
-        }
-        Ok(())
+        close_process(&mut self.child, &mut self.tree).await
     }
 }
 
@@ -271,6 +334,11 @@ impl ProcessTree {
                 return Err(io::Error::last_os_error());
             }
             debug_assert_eq!(owned.as_raw_handle(), job.cast());
+            resume_initial_thread(
+                child
+                    .id()
+                    .ok_or_else(|| io::Error::other("missing agy pid"))?,
+            )?;
             Ok(Self(Some(owned)))
         }
     }
@@ -285,6 +353,47 @@ impl ProcessTree {
         }
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn resume_initial_thread(pid: u32) -> io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use winapi::um::{
+        handleapi::INVALID_HANDLE_VALUE,
+        processthreadsapi::{OpenThread, ResumeThread},
+        tlhelp32::{
+            CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+        },
+        winnt::THREAD_SUSPEND_RESUME,
+    };
+
+    // The process is still suspended, so the only thread belongs to the launcher itself.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let snapshot = OwnedHandle::from_raw_handle(snapshot.cast());
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of_val(&entry) as u32;
+        let mut valid = Thread32First(snapshot.as_raw_handle().cast(), &mut entry);
+        while valid != 0 {
+            if entry.th32OwnerProcessID == pid {
+                let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                if thread.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let thread = OwnedHandle::from_raw_handle(thread.cast());
+                if ResumeThread(thread.as_raw_handle().cast()) == u32::MAX {
+                    return Err(io::Error::last_os_error());
+                }
+                return Ok(());
+            }
+            entry.dwSize = std::mem::size_of_val(&entry) as u32;
+            valid = Thread32Next(snapshot.as_raw_handle().cast(), &mut entry);
+        }
+    }
+    Err(io::Error::other("suspended agy thread not found"))
 }
 
 impl Drop for ProcessTree {

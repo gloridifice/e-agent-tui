@@ -1,5 +1,5 @@
 use super::*;
-use crate::{app::lerp_color, ui::component::status};
+use crate::{app::lerp_color, model_picker::ModelRouteTarget, ui::component::status};
 
 const WORKING_INDICATOR_PHASE_OFFSET: f64 = 0.13;
 const WORKING_INDICATOR_START_PHASE: f64 = 0.25;
@@ -74,19 +74,20 @@ pub(super) fn render_input_header(
                 .then_some(state.config.default_mode.as_str())
         });
     let mut left_spans = indicator;
-    if state.session.session_id.is_none() {
+    let pending = state.pending_model_target();
+    let connection = state.session.session_id.is_none().then(|| {
+        crate::i18n::tr(
+            state.config.language,
+            if state.pending_backend.is_some() && !state.starting_backend {
+                "status.detached"
+            } else {
+                "common.loading"
+            },
+        )
+    });
+    if let Some(status) = connection.as_ref().filter(|_| pending.is_none()) {
         left_spans.push(Span::styled(" ", dim));
-        left_spans.push(Span::styled(
-            crate::i18n::tr(
-                state.config.language,
-                if state.pending_backend.is_some() && !state.starting_backend {
-                    "status.detached"
-                } else {
-                    "common.loading"
-                },
-            ),
-            dim,
-        ));
+        left_spans.push(Span::styled(status.clone(), dim));
     }
     if let Some(mode) = mode.filter(|mode| {
         state.pending_backend.is_none() && !mode.eq_ignore_ascii_case(state.frontend.label())
@@ -94,12 +95,16 @@ pub(super) fn render_input_header(
         left_spans.push(Span::styled(" ", dim));
         left_spans.push(Span::styled(mode.to_owned(), dim));
     }
-    if let Some(model) = state
-        .session
-        .model
-        .as_deref()
-        .filter(|model| !model.trim().is_empty())
-    {
+    let model = match pending {
+        Some(ModelRouteTarget::Exact(route)) => Some(route.model.clone()),
+        Some(ModelRouteTarget::BackendDefault) => Some(crate::i18n::tr(
+            state.config.language,
+            "input_page.picker.backend_default",
+        )),
+        None if state.pending_backend.is_none() => state.session.model.clone(),
+        None => None,
+    };
+    if let Some(model) = model.as_deref().filter(|model| !model.trim().is_empty()) {
         left_spans.push(Span::styled(" ", dim));
         let temporary = state
             .session
@@ -120,10 +125,16 @@ pub(super) fn render_input_header(
             .model_color(theme, theme.input.status_hint.fg));
         left_spans.push(Span::styled(model.to_owned(), style));
     }
-    let effort = state.catalogs.effort_status().map(|status| {
-        let label = status
-            .label
-            .unwrap_or_else(|| crate::i18n::tr(state.config.language, "status.effort_default"));
+    let effort = match pending {
+        Some(ModelRouteTarget::Exact(route)) => route.reasoning_effort.clone(),
+        _ if state.pending_backend.is_none() => state.catalogs.effort_status().map(|status| {
+            status
+                .label
+                .unwrap_or_else(|| crate::i18n::tr(state.config.language, "status.effort_default"))
+        }),
+        _ => None,
+    }
+    .map(|label| {
         Span::styled(
             label,
             dim.fg(state
@@ -143,6 +154,11 @@ pub(super) fn render_input_header(
             label.push_span(Span::styled(" ", dim));
         }
         label.push_span(effort);
+    }
+    if let Some(status) = connection.filter(|_| pending.is_some()) {
+        if label.width() + 3 + UnicodeWidthStr::width(status.as_str()) <= available {
+            label.push_span(Span::styled(format!(" · {status}"), dim));
+        }
     }
     let label = crate::wrap::ellipsize_line(label, available);
     let mut spans = vec![Span::styled(" ", dim)];

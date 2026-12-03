@@ -1,0 +1,140 @@
+import { closeSync, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const PACKAGE = "@earendil-works/pi-coding-agent";
+const MAX_MODELS = 2048;
+const MAX_FRAME = 1024 * 1024;
+
+function readText(path, limit) {
+  const fd = openSync(path, "r");
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > limit) throw new Error("unsupported file");
+    const bytes = Buffer.alloc(stat.size + 1);
+    const length = readSync(fd, bytes, 0, bytes.length, null);
+    if (length > stat.size) throw new Error("file changed during read");
+    return bytes.toString("utf8", 0, length).replace(/^\uFEFF/, "");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function manifest(root) {
+  const data = JSON.parse(readText(join(root, "package.json"), 64 * 1024));
+  if (data.name !== PACKAGE) throw new Error("not Pi");
+  const bin = typeof data.bin === "string" ? data.bin : data.bin?.pi;
+  if (!bin || !statSync(resolve(root, bin)).isFile()) throw new Error("missing Pi entry");
+  return bin;
+}
+
+function rootForEntry(entry) {
+  const path = realpathSync(entry);
+  for (let root = dirname(path); root !== dirname(root); root = dirname(root)) {
+    try {
+      if (realpathSync(resolve(root, manifest(root))) === path) return root;
+    } catch {
+      // The native entry can be nested beneath dist/.
+    }
+  }
+  throw new Error("unrecognized Pi entry");
+}
+
+function rootForLauncher(entry) {
+  try {
+    return rootForEntry(entry);
+  } catch {
+    // Windows npm and managed Pi installations can expose a text shim.
+  }
+  const path = realpathSync(entry);
+  const dir = dirname(path);
+  const shim = readText(path, 32 * 1024).replaceAll("\\", "/");
+  if (/(?:%~dp0|\$basedir\/)pi-launcher\.js["\s]/.test(shim)) {
+    const launcher = readText(join(dir, "pi-launcher.js"), 32 * 1024);
+    if (!launcher.includes(`"${PACKAGE}"`) || !launcher.includes('"current-version"')) {
+      throw new Error("unrecognized managed launcher");
+    }
+    const install = join(dir, "..", "install");
+    const version = readText(join(install, "current-version"), 256).trim();
+    if (!/^[0-9A-Za-z._+-]+$/.test(version) || version === "." || version === "..") {
+      throw new Error("invalid managed release");
+    }
+    const root = join(install, "releases", version, "node_modules", PACKAGE);
+    manifest(root);
+    return root;
+  }
+  const match = shim.match(/(?:%dp0%|\$basedir)\/(\.\.\/)?node_modules\/@earendil-works\/pi-coding-agent\/([^"\s]+)/);
+  if (match) {
+    const root = join(dir, match[1] ?? "", "node_modules", PACKAGE);
+    if (resolve(root, match[2]) === resolve(root, manifest(root))) return root;
+  }
+  throw new Error("unrecognized Pi launcher");
+}
+
+async function discover(kind, entry) {
+  let sdk, ReadOnlyAuthStorage, InMemoryCodingAgentModelsStore;
+  try {
+    const root = kind === "entry" ? rootForEntry(entry) : rootForLauncher(entry);
+    const load = relative => import(pathToFileURL(join(root, "dist", relative)).href);
+    sdk = await load("index.js");
+    ({ ReadOnlyAuthStorage } = await load("core/auth-storage.js"));
+    ({ InMemoryCodingAgentModelsStore } = await load("core/models-store.js"));
+    if (!sdk.ModelRuntime?.create || !ReadOnlyAuthStorage || !InMemoryCodingAgentModelsStore) {
+      return { status: "unsupported" };
+    }
+  } catch {
+    return { status: "unsupported" };
+  }
+
+  const dir = sdk.getAgentDir();
+  const authPath = join(dir, "auth.json");
+  const modelsPath = join(dir, "models.json");
+  try {
+    for (const path of [authPath, modelsPath]) {
+      try {
+        const stat = statSync(path);
+        if (!stat.isFile()) return { status: "invalid_config" };
+        if (stat.size > 4 * MAX_FRAME) return { status: "too_large" };
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
+    const runtime = await sdk.ModelRuntime.create({
+      credentials: new ReadOnlyAuthStorage(authPath),
+      modelsPath,
+      modelsStore: new InMemoryCodingAgentModelsStore(),
+      allowModelNetwork: false,
+      refreshOnCreate: false,
+    });
+    const models = await runtime.getAvailable(undefined, { signal: AbortSignal.timeout(6_000) });
+    if (runtime.getError()) return { status: "invalid_config" };
+    if (!models.length) return { status: "no_models" };
+    if (models.length > MAX_MODELS) return { status: "too_large" };
+    const seen = new Set();
+    const validId = value => typeof value === "string" && value.trim() === value &&
+      value.length > 0 && value.length <= 1024 && !/[\u0000-\u001f\u007f-\u009f]/u.test(value);
+    const result = [];
+    for (const model of models) {
+      const { provider, id, contextWindow, reasoning } = model;
+      if (!validId(provider) || !validId(id)) return { status: "invalid_config" };
+      const key = `${provider}\0${id}`;
+      if (seen.has(key)) return { status: "invalid_config" };
+      seen.add(key);
+      const map = model.thinkingLevelMap;
+      const thinkingLevelMap = map && Object.fromEntries(
+        ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+          .filter(level => Object.hasOwn(map, level))
+          .map(level => [level, map[level] === null ? null : true]),
+      );
+      const name = validId(model.name) ? model.name : id;
+      result.push({ provider, id, name, contextWindow, reasoning, thinkingLevelMap });
+    }
+    return { status: "models", models: result };
+  } catch {
+    return { status: "invalid_config" };
+  }
+}
+
+const [kind, entry] = process.argv.slice(1);
+const reply = JSON.stringify(await discover(kind, entry));
+process.stdout.write(Buffer.byteLength(reply) <= MAX_FRAME ? reply : '{"status":"too_large"}');

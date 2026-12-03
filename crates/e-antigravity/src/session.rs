@@ -299,18 +299,14 @@ async fn setup(
         retired_permissions: VecDeque::new(),
         next_permission: 1,
     };
-    if let Some(route) = launch.initial_route {
-        let already_selected = session.catalog.route().is_some_and(|current| {
-            current.model == route.model
-                && (route.reasoning_effort.is_none()
-                    || current.reasoning_effort == route.reasoning_effort)
-        });
-        if !already_selected {
-            if session.uncertain {
-                return Err(error(RuntimeErrorKind::Uncertain, "Cannot apply a different route to an Antigravity continuation without a native idle fence"));
-            }
-            session.set_route(transport, &route, endpoint).await?;
+    if let Some(route) = launch
+        .initial_route
+        .filter(|route| !session.catalog.confirms(route))
+    {
+        if session.uncertain {
+            return Err(error(RuntimeErrorKind::Uncertain, "Cannot apply a different route to an Antigravity continuation without a native idle fence"));
         }
+        session.set_route(transport, &route, None).await?;
     }
     let selected = session.catalog.route();
     send(
@@ -629,7 +625,7 @@ impl Session {
             AgentRequest::ModelGet => self.publish_models(endpoint, op).await,
             AgentRequest::ModelSet { provider, model, reasoning_effort } => {
                 self.require_idle()?;
-                let result = self.set_route(transport, &ModelSelection { provider, model, reasoning_effort }, endpoint).await;
+                let result = self.set_route(transport, &ModelSelection { provider, model, reasoning_effort }, Some(endpoint)).await;
                 self.publish_models(endpoint, op).await?;
                 result
             }
@@ -667,7 +663,7 @@ impl Session {
         &mut self,
         transport: &mut Transport,
         route: &ModelSelection,
-        endpoint: &RuntimeEndpoint,
+        endpoint: Option<&RuntimeEndpoint>,
     ) -> Result<(), RuntimeError> {
         if route.provider != PROVIDER {
             return Err(error(
@@ -675,11 +671,20 @@ impl Session {
                 "The model route does not belong to Antigravity",
             ));
         }
+        if route.reasoning_effort.is_some() && self.catalog.get(Field::Effort).is_none() {
+            return Err(error(RuntimeErrorKind::Unsupported, "This Antigravity catalog encodes effort in the model choice or does not offer independent effort"));
+        }
         self.mutate(transport, Field::Model, &route.model, endpoint)
             .await?;
         if let Some(effort) = &route.reasoning_effort {
             self.mutate(transport, Field::Effort, effort, endpoint)
                 .await?;
+        }
+        if !self.catalog.confirms(route) {
+            return Err(error(
+                RuntimeErrorKind::Uncertain,
+                "Antigravity did not confirm the entire requested route",
+            ));
         }
         Ok(())
     }
@@ -689,7 +694,7 @@ impl Session {
         transport: &mut Transport,
         field: Field,
         target: &str,
-        endpoint: &RuntimeEndpoint,
+        endpoint: Option<&RuntimeEndpoint>,
     ) -> Result<(), RuntimeError> {
         let current = self.catalog.get(field).ok_or_else(|| {
             error(
@@ -701,19 +706,20 @@ impl Session {
             return Ok(());
         }
         let (method, params) = current.mutation(&self.id, target, field)?;
-        let value = self
-            .control(transport, endpoint, method, params)
-            .await
-            .map_err(|err| {
-                if err.kind == RuntimeErrorKind::Transport {
-                    error(
-                        RuntimeErrorKind::Uncertain,
-                        "Could not verify the Antigravity setting mutation",
-                    )
-                } else {
-                    err
-                }
-            })?;
+        let value = match endpoint {
+            Some(endpoint) => self.control(transport, endpoint, method, params).await,
+            None => exchange(transport, method, params, None).await,
+        }
+        .map_err(|err| {
+            if err.kind == RuntimeErrorKind::Transport {
+                error(
+                    RuntimeErrorKind::Uncertain,
+                    "Could not verify the Antigravity setting mutation",
+                )
+            } else {
+                err
+            }
+        })?;
         self.catalog.apply_mutation(field, method, target, &value)
     }
 

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use e_agent::storage::{Conversation, ConversationId, RecordContent, Store, TaskId, Watermark};
 use e_runtime::{
-    agent::{AgentStatus, TimelineFact, TimelineRecord},
+    agent::{AgentStatus, ModelSelection, TimelineFact, TimelineRecord},
     BackendId, PromptInput,
 };
 use e_tui::{
@@ -14,12 +14,22 @@ use e_tui::{
 struct Draft {
     agent: String,
     composer: SavedComposer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route: Option<DraftRoute>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DraftRoute {
+    provider: String,
+    model: String,
+    effort: Option<String>,
 }
 
 pub(crate) struct LocalConversation {
     pub lease: Conversation,
     pub cwd: PathBuf,
     pub agent: BackendId,
+    pub pending_route: Option<ModelSelection>,
     title: String,
     before: Option<Watermark>,
     draft: Option<SavedComposer>,
@@ -48,7 +58,7 @@ impl LocalConversation {
             }
         };
         let info = lease.info().await?;
-        let draft = lease
+        let mut draft = lease
             .draft()
             .await?
             .map(|json| serde_json::from_str::<Draft>(&json))
@@ -71,6 +81,14 @@ impl LocalConversation {
             agent,
             title: info.title,
             before,
+            pending_route: draft
+                .as_mut()
+                .and_then(|draft| draft.route.take())
+                .map(|route| ModelSelection {
+                    provider: route.provider,
+                    model: route.model,
+                    reasoning_effort: route.effort,
+                }),
             draft: draft.map(|draft| draft.composer),
             initial,
         })
@@ -80,6 +98,14 @@ impl LocalConversation {
         state.application_conversation = true;
         state.pending_backend = detached.then_some(self.agent);
         state.frontend = self.agent.into();
+        if detached {
+            state.set_pending_model_route(self.pending_route.clone().map(|route| {
+                e_tui::model_picker::ModelRouteIntent {
+                    backend: self.agent,
+                    target: e_tui::model_picker::ModelRouteTarget::Exact(route),
+                }
+            }));
+        }
         state.session.session_cwd = Some(self.cwd.to_string_lossy().into_owned());
         state.session.session_title = Some(std::mem::take(&mut self.title));
         state.apply_snapshot(&std::mem::take(&mut self.initial), false);
@@ -172,6 +198,11 @@ impl LocalConversation {
             let state = state.lock().unwrap();
             Draft {
                 agent: state.frontend.label().into(),
+                route: self.pending_route.as_ref().map(|route| DraftRoute {
+                    provider: route.provider.clone(),
+                    model: route.model.clone(),
+                    effort: route.reasoning_effort.clone(),
+                }),
                 composer: state
                     .interaction
                     .input

@@ -13,6 +13,9 @@ use ratatui::layout::Rect;
 mod switching;
 use switching::{Candidate, LaunchPlan};
 
+#[path = "model_discovery.rs"]
+mod model_discovery;
+
 #[path = "delegation_tasks.rs"]
 mod delegation_tasks;
 
@@ -89,6 +92,7 @@ struct Conversation {
     id: SessionId,
     state: Arc<std::sync::Mutex<RuntimeState>>,
     worker: Option<Worker>,
+    discovery_count: usize,
     next_epoch: u64,
     projection_epoch: u64,
     projection_run: u32,
@@ -155,6 +159,7 @@ impl Conversation {
             state: Arc::new(std::sync::Mutex::new(state)),
             command_port: super::super::command_port::CommandPort::detached(),
             worker: None,
+            discovery_count: 0,
             next_epoch: 0,
             projection_epoch: 0,
             projection_run: 0,
@@ -196,7 +201,10 @@ impl Conversation {
         backend: BackendId,
         seed: Option<SideSessionSeed>,
     ) -> anyhow::Result<()> {
-        let plan = LaunchPlan::reserve(self, options, backend, seed.is_some()).await?;
+        let mut plan = LaunchPlan::reserve(self, options, backend, seed.is_some()).await?;
+        if seed.is_none() {
+            plan.route = self.local.pending_route.clone();
+        }
         self.editor = seed.as_ref().map(|seed| seed.editor_text.clone());
         let candidate = self.spawn(options, config, plan, seed).await?;
         self.install(candidate);
@@ -249,6 +257,7 @@ impl Conversation {
                             .map(|native| native.resume_ref.clone())
                     });
                 launch.session_dir = plan.pi_dir.clone();
+                launch.initial_route = plan.route.clone();
                 launch.app_bridge = bridge.as_ref().map(delegation::Bridge::pi_launch);
                 launch.system_guidance = system_guidance;
                 let aliases = config::ModelAliasSnapshot::new(&config.for_backend(backend.name()))
@@ -278,7 +287,7 @@ impl Conversation {
                     binding,
                     cwd: self.local.cwd.clone(),
                     continuation: None,
-                    initial_route: None,
+                    initial_route: plan.route.clone(),
                     policy: Default::default(),
                     host_tools: Vec::new(),
                     host_mcp: None,
@@ -288,6 +297,7 @@ impl Conversation {
             _ => Worker::Native(options.native_launch(backend, &self.local.cwd).open(
                 binding,
                 continuation,
+                plan.route.clone(),
                 bridge.as_ref().map(delegation::Bridge::host_mcp),
                 system_guidance,
             )?),
@@ -346,7 +356,7 @@ impl Conversation {
             return;
         }
         if self.failed {
-            self.error("Agent startup failed. Reopen this e conversation to retry; your draft was not sent.");
+            self.error("Agent startup failed. Choose a route in /model before retrying; your draft was not sent.");
             return;
         }
         if let Some(prompt) = &prompt {
@@ -619,6 +629,22 @@ impl Conversation {
                 .map_err(|error| error.to_string())?;
             plan.confirm(attached, continuation, &self.local.cwd)
                 .map_err(|error| error.to_string())?;
+            if let Some(expected) = &plan.route {
+                let current = events
+                    .iter()
+                    .rev()
+                    .find_map(|event| match event {
+                        AgentEvent::Catalog(e_runtime::agent::CatalogEvent::Models {
+                            current,
+                            ..
+                        }) => Some(current.as_ref()),
+                        _ => None,
+                    })
+                    .flatten();
+                if !current.is_some_and(|actual| switching::matches_route(expected, actual)) {
+                    return Err("The agent did not confirm the selected model and effort; no prompt was sent".into());
+                }
+            }
             if plan.backend == BackendId::Pi
                 && (attached.provider.is_none() || attached.model.is_none())
             {
@@ -709,8 +735,9 @@ impl Conversation {
         {
             let mut state = self.state.lock().unwrap();
             state.pending_backend = None;
+            state.set_pending_model_route(None);
+            self.local.pending_route = None;
             state.starting_backend = false;
-            state.agent_choices.clear();
         }
         if let Some((submission, expected)) = self.first_files.take() {
             if let Err(error) = self.send_files(&submission, Some(&expected)).await {
@@ -1418,6 +1445,8 @@ pub(super) async fn run_frontend(
     e_tui::syntax::warm_up();
     phases.mark("syntax warm-up");
     let mut workspace = SessionWorkspace::new(());
+    let mut probes = model_discovery::start(&options, local.cwd.clone());
+    let mut discovered = Vec::<(BackendId, e_tui::model_picker::ModelDiscovery)>::new();
     let mut conversations = vec![Conversation::open(
         workspace.focused(),
         local,
@@ -1471,6 +1500,11 @@ pub(super) async fn run_frontend(
                 worker.set_error_auto_retry(config.error_auto_retry);
             }
             let mut state = slot.state.lock().unwrap();
+            for (backend, status) in &discovered[slot.discovery_count..] {
+                state.publish_model_discovery(*backend, status.clone());
+                scheduler.request(DirtyReason::Content, Instant::now());
+            }
+            slot.discovery_count = discovered.len();
             if slot.frontend == e_tui::FrontendKind::Dsh {
                 crate::dsh::tips::refresh_availability(&mut state);
             }
@@ -1524,6 +1558,9 @@ pub(super) async fn run_frontend(
         let mut side_attached = false;
         let mut update_started = None;
         tokio::select! {
+            result = probes.join_next(), if !probes.is_empty() => {
+                if let Some(Ok(entry)) = result { discovered.push(entry); }
+            }
             (id, inbound) = next_inbound(&mut conversations) => {
                 update_started = Some(Instant::now());
                 let slot = conversations.iter_mut().find(|slot| slot.id == id).unwrap();
@@ -1981,7 +2018,10 @@ pub(super) async fn run_frontend(
             let side_preparing = workspace
                 .pending()
                 .is_some_and(|creation| creation.source() == slot.id);
-            if let Err(error) = slot.select_agent(&options, &config, side_preparing).await {
+            if let Err(error) = slot
+                .select_route(&options, &config, side_preparing, &mut cleanup)
+                .await
+            {
                 slot.error(error.to_string());
             }
             slot.activate_if_requested(&options, &config).await;

@@ -8,8 +8,8 @@ mod wire;
 use std::path::{Path, PathBuf};
 
 use e_runtime::{
-    spawn_runtime, BackendId, LaunchPolicy, LaunchRequest, RuntimeError, RuntimeErrorKind,
-    RuntimeFactory, RuntimeHandle,
+    agent::ModelProvider, spawn_runtime, BackendId, LaunchPolicy, LaunchRequest, RuntimeError,
+    RuntimeErrorKind, RuntimeFactory, RuntimeHandle,
 };
 
 use crate::{catalog::PROVIDER, transport::error};
@@ -55,6 +55,43 @@ impl AntigravityFactory {
         })
     }
 
+    /// Await on a Tokio runtime with the absolute workspace path, before opening a binding.
+    /// Runs only `agy models`, not ACP or a session. The probe owns its process;
+    /// cancelling the future drops it. An empty list means the CLI gave no models.
+    /// Keep the single provider ID and exact model ID in `LaunchRequest::initial_route`;
+    /// suffixes are part of the model ID, not separate effort settings. At launch,
+    /// an explicit effort requires a matching option reported by the ACP session.
+    pub async fn discover_models(&self, cwd: &Path) -> Result<Vec<ModelProvider>, RuntimeError> {
+        validate_workspace(cwd)?;
+        let executable = match self.executable.clone() {
+            Some(executable) => Some(executable),
+            None => tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tokio::task::spawn_blocking(transport::discover),
+            )
+            .await
+            .map_err(|_| {
+                error(
+                    RuntimeErrorKind::Transport,
+                    "agy executable lookup timed out",
+                )
+            })?
+            .map_err(|_| {
+                error(
+                    RuntimeErrorKind::Transport,
+                    "agy executable lookup did not finish",
+                )
+            })?,
+        }
+        .ok_or_else(|| {
+            error(
+                RuntimeErrorKind::Transport,
+                "Native agy executable was not located",
+            )
+        })?;
+        catalog::from_tsv(&transport::list_models(&executable, cwd).await?)
+    }
+
     /// Opt in only for clients that show complete approval details, obtain
     /// explicit one-time consent, and clear retired decisions.
     pub fn with_permission_review(mut self) -> Self {
@@ -69,12 +106,7 @@ impl RuntimeFactory for AntigravityFactory {
     }
 
     fn open(&self, launch: LaunchRequest) -> Result<RuntimeHandle, RuntimeError> {
-        if !launch.cwd.is_absolute() || launch.cwd.to_str().is_none() {
-            return Err(error(
-                RuntimeErrorKind::Rejected,
-                "Antigravity requires an absolute UTF-8 workspace path",
-            ));
-        }
+        validate_workspace(&launch.cwd)?;
         if launch.continuation.as_ref().is_some_and(|item| {
             item.backend != self.backend()
                 || item.resume_ref != item.source_id
@@ -127,4 +159,14 @@ impl RuntimeFactory for AntigravityFactory {
             session::run(executable, launch, permission_review, endpoint)
         }))
     }
+}
+
+fn validate_workspace(cwd: &Path) -> Result<(), RuntimeError> {
+    if !cwd.is_absolute() || cwd.to_str().is_none() {
+        return Err(error(
+            RuntimeErrorKind::Rejected,
+            "Antigravity requires an absolute UTF-8 workspace path",
+        ));
+    }
+    Ok(())
 }

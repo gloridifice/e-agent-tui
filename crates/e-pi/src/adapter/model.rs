@@ -59,7 +59,10 @@ pub(super) fn available_model_catalog(adapter: &PiAdapter) -> AdapterOutput {
     }
 }
 
-pub(super) fn model_catalog(adapter: &PiAdapter, models: &[Value]) -> AdapterOutput {
+pub(crate) fn normalize_model_providers(
+    models: &[Value],
+    default_effort: Option<&str>,
+) -> Vec<ModelProvider> {
     let mut providers: Vec<ModelProvider> = Vec::new();
     for model in models {
         let Some(provider_id) = model.get("provider").and_then(Value::as_str) else {
@@ -81,7 +84,7 @@ pub(super) fn model_catalog(adapter: &PiAdapter, models: &[Value]) -> AdapterOut
                         description: None,
                     })
                     .collect(),
-                default_effort: adapter.thinking_level.clone(),
+                default_effort: default_effort.map(str::to_owned),
             });
         let descriptor = ModelDescriptor {
             id: model_id.to_owned(),
@@ -113,6 +116,11 @@ pub(super) fn model_catalog(adapter: &PiAdapter, models: &[Value]) -> AdapterOut
             });
         }
     }
+    providers
+}
+
+pub(super) fn model_catalog(adapter: &PiAdapter, models: &[Value]) -> AdapterOutput {
+    let providers = normalize_model_providers(models, adapter.thinking_level.as_deref());
     let current = adapter.current_model.as_ref().and_then(|model| {
         Some(ModelSelection {
             provider: model.get("provider")?.as_str()?.to_owned(),

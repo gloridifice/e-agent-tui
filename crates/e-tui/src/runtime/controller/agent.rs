@@ -519,8 +519,12 @@ pub(super) fn apply_catalog(
             }
             refresh_input_catalogs(state, ui, &catalogs);
             if let Some(page) = ui.input_page.as_mut() {
-                page.apply_model(providers, selected);
-                page.apply_effort(&catalogs);
+                if let crate::input_page::InputPage::ModelPicker(picker) = &mut page.page {
+                    picker.publish_live(providers, catalogs.current_model.clone());
+                } else {
+                    page.apply_model(providers, selected);
+                    page.apply_effort(&catalogs);
+                }
             }
         }
     }

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 pub(super) struct LaunchPlan {
     pub binding: Binding,
     pub backend: BackendId,
+    pub route: Option<e_runtime::agent::ModelSelection>,
     pub compatibility: String,
     pub watermark: Watermark,
     pub reuse: Option<(BindingId, NativeContinuation)>,
@@ -43,26 +44,16 @@ impl LaunchOptions {
         }
         launch
     }
+}
 
-    pub(super) fn choices(
-        &self,
-        cwd: &Path,
-        attached: bool,
-        active: e_tui::FrontendKind,
-    ) -> Vec<e_tui::input_page::AgentChoice> {
-        [BackendId::Pi, BackendId::Codex, BackendId::Antigravity, BackendId::Dsh].into_iter().map(|backend| {
-            let unavailable = match backend {
-                _ if attached && active == e_tui::FrontendKind::Dsh && backend.name() != active.label() => Some(format!("Switch-away from {} is not qualified; use a separate /new conversation", active.label())),
-                BackendId::Pi if self.pi.locate_executable().is_none() => Some("Pi executable not found; configure --pi or PIE_PI_COMMAND".into()),
-                BackendId::Dsh if attached => Some("Attached switching is not qualified for DSH; use a separate /new conversation".into()),
-                BackendId::Antigravity if attached => Some("Attached switching is not qualified for Antigravity; use a separate /new conversation".into()),
-                BackendId::Dsh => e_dsh::setup::require_ready(&e_dsh::launcher::dsh_home()).err().map(|_| "DSH bridge unavailable; run eagent dsh setup".into()),
-                BackendId::Codex | BackendId::Antigravity => self.native_launch(backend, cwd).locate_executable().is_none().then(|| format!("{} executable not found; configure an absolute executable path", backend.name())),
-                BackendId::Pi => None,
-            };
-            e_tui::input_page::AgentChoice { backend, unavailable }
-        }).collect()
-    }
+pub(super) fn matches_route(
+    expected: &e_runtime::agent::ModelSelection,
+    actual: &e_runtime::agent::ModelSelection,
+) -> bool {
+    expected.provider == actual.provider
+        && expected.model == actual.model
+        && (expected.reasoning_effort.is_none()
+            || expected.reasoning_effort == actual.reasoning_effort)
 }
 
 impl LaunchPlan {
@@ -76,8 +67,10 @@ impl LaunchPlan {
         let lease = &slot.local.lease;
         anyhow::ensure!(lease.unsettled(None).await?.is_empty(), "Unsettled native delivery. Inspect `eagent history pending <e-id>` after closing; do not replay uncertain input");
         let watermark = lease.watermark().await?;
-        anyhow::ensure!(matches!(backend, BackendId::Pi | BackendId::Codex) || watermark == Watermark::default(),
-            "This backend does not have qualified conversation continuation; select Pi/Codex or use /new for a separate conversation");
+        anyhow::ensure!(
+            backend != BackendId::Dsh || watermark == Watermark::default(),
+            "DSH does not support an application history handoff; open a separate conversation"
+        );
         let cwd = slot.local.cwd.canonicalize()?;
         let executable = options.native_launch(backend, &cwd);
         let profile = match backend {
@@ -138,6 +131,7 @@ impl LaunchPlan {
                 epoch,
             },
             backend,
+            route: None,
             compatibility,
             watermark,
             reuse,
@@ -384,63 +378,90 @@ impl Conversation {
         Ok(())
     }
 
-    pub(super) async fn select_agent(
+    pub(super) async fn select_route(
         &mut self,
         options: &LaunchOptions,
         config: &Config,
         side_preparing: bool,
+        cleanup: &mut tokio::task::JoinSet<WorkerCleanup>,
     ) -> anyhow::Result<()> {
-        let (selection, pending, starting, refresh) = {
+        use e_tui::model_picker::ModelRouteTarget;
+        let (intent, pending, starting, current) = {
             let mut state = self.state.lock().unwrap();
+            let Some(intent) = state.take_model_route_intent() else {
+                return Ok(());
+            };
             (
-                state.agent_selection.take(),
+                intent,
                 state.pending_backend.is_some(),
                 state.starting_backend,
-                state.agent_choices.is_empty(),
+                state.catalogs.current_model.clone(),
             )
         };
-        if refresh || selection.is_some() {
-            let choices = options.choices(&self.local.cwd, !pending, self.frontend);
-            self.state.lock().unwrap().agent_choices = choices;
-        }
-        let Some(target) = selection else {
-            return Ok(());
+        let target = intent.backend;
+        let route = match &intent.target {
+            ModelRouteTarget::Exact(route) => Some(route.clone()),
+            ModelRouteTarget::BackendDefault => None,
         };
         anyhow::ensure!(
             !starting && self.candidate.is_none(),
             "An agent is already preparing; wait or press Esc to cancel the switch"
         );
-        if target.name() == self.frontend.label() && !self.failed {
+        let same_backend = target.name() == self.frontend.label();
+        if !pending
+            && same_backend
+            && route
+                .as_ref()
+                .is_none_or(|r| current.as_ref().is_some_and(|c| matches_route(r, c)))
+        {
             return Ok(());
-        }
-        let unavailable = self
-            .state
-            .lock()
-            .unwrap()
-            .agent_choices
-            .iter()
-            .find(|choice| choice.backend == target)
-            .and_then(|choice| choice.unavailable.clone());
-        if let Some(reason) = unavailable {
-            anyhow::bail!("{reason}");
         }
         if pending {
             self.task_switch_barrier().await?;
             anyhow::ensure!(self.local.lease.unsettled(None).await?.is_empty(),
                 "Unsettled native delivery. Inspect `eagent history pending <e-id>` after closing; do not replay uncertain input");
-            // A failed startup is retired by the runner before resetting the detached pane.
-            anyhow::ensure!(
-                !self.failed,
-                "Close and reopen this e conversation to retry startup"
-            );
+            if self.failed {
+                anyhow::ensure!(
+                    !self.ready
+                        && self.first_admission.is_none()
+                        && self.command_port.transcript().is_none(),
+                    "Close and reopen this e conversation to recover the binding"
+                );
+                if let Some(worker) = self.worker.take() {
+                    retire(worker, cleanup);
+                }
+                self.active_plan = None;
+                self.failure = None;
+                self.failed = false;
+            }
             self.frontend = target.into();
             let mut state = self.state.lock().unwrap();
             state.frontend = target.into();
             state.config = config.for_backend(target.name());
             state.pending_backend = Some(target);
+            state.set_pending_model_route(Some(intent));
+            self.local.pending_route = route;
             self.ports.set_frontend(self.frontend, &mut state)?;
             return Ok(());
         }
+        if same_backend && target != BackendId::Codex {
+            self.switch_barrier(side_preparing).await?;
+            if let Some(route) = route {
+                self.command_port
+                    .send_agent_request(AgentRequest::ModelSet {
+                        provider: route.provider,
+                        model: route.model,
+                        reasoning_effort: route.reasoning_effort,
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e))?;
+            }
+            return Ok(());
+        }
+        anyhow::ensure!(
+            target != BackendId::Dsh,
+            "DSH cannot be an attached switch target; open a new conversation"
+        );
         anyhow::ensure!(
             matches!(
                 self.frontend,
@@ -451,7 +472,8 @@ impl Conversation {
             "Switch-away is not qualified for this backend; use a separate /new conversation"
         );
         self.switch_barrier(side_preparing).await?;
-        let plan = LaunchPlan::reserve(self, options, target, false).await?;
+        let mut plan = LaunchPlan::reserve(self, options, target, same_backend).await?;
+        plan.route = route;
         self.candidate = Some(self.spawn(options, config, plan, None).await?);
         self.state
             .lock()

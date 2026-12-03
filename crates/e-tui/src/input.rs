@@ -1950,7 +1950,7 @@ impl InputState {
         if self.display_blocks().iter().any(|(start, _, _)| *start < 3) {
             return None;
         }
-        let (_, model) = catalogs.marked_model(&config.model_marks, letter)?;
+        let (_, model) = catalogs.marked_model(config, letter)?;
         Some(if model.name.is_empty() {
             &model.id
         } else {

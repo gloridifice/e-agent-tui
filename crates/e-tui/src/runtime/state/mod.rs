@@ -9,7 +9,12 @@ use ratatui::style::Color;
 
 const FRONTEND_REPLAY_EVENT_CAP: usize = 2_000;
 
-use crate::AgentRequest;
+use crate::{
+    input_page::{InputPage, InputPageSession, ModelPicker},
+    model_picker::{ModelDiscovery, ModelRouteIntent, ModelRouteTarget},
+    AgentRequest,
+};
+use e_runtime::BackendId;
 mod animation;
 mod reduction;
 mod session;
@@ -65,6 +70,8 @@ pub struct RuntimeState {
     pub awaiting_first_admission: bool,
     pub open_new_conversation: bool,
     pub app_task_action: Option<AppTaskAction>,
+    model_discovery: std::collections::HashMap<BackendId, ModelDiscovery>,
+    model_route_intent: Option<ModelRouteIntent>,
     pub side_sessions_available: bool,
     pub side_commands: std::collections::VecDeque<super::sessions::SideSessionCommand>,
     #[cfg(test)]
@@ -94,6 +101,8 @@ impl Default for RuntimeState {
             awaiting_first_admission: false,
             open_new_conversation: false,
             app_task_action: None,
+            model_discovery: Default::default(),
+            model_route_intent: None,
             side_sessions_available: false,
             side_commands: Default::default(),
             #[cfg(test)]
@@ -103,6 +112,61 @@ impl Default for RuntimeState {
 }
 
 impl RuntimeState {
+    /// Publish one independent discovery result to this pane and its open picker.
+    /// The runner schedules the redraw and supplies only safe diagnostics.
+    pub fn publish_model_discovery(&mut self, backend: BackendId, discovery: ModelDiscovery) {
+        self.model_discovery.insert(backend, discovery.clone());
+        if let Some(InputPageSession {
+            page: InputPage::ModelPicker(picker),
+            ..
+        }) = &mut self.interaction.input_page
+        {
+            picker.publish(backend, discovery);
+        }
+    }
+
+    pub fn take_model_route_intent(&mut self) -> Option<ModelRouteIntent> {
+        self.model_route_intent.take()
+    }
+
+    /// Reflect an accepted detached route; this does not admit or dispatch input.
+    pub fn set_pending_model_route(&mut self, route: Option<ModelRouteIntent>) {
+        self.pending_model_route = route;
+    }
+
+    pub(crate) fn request_model_route(&mut self, route: ModelRouteIntent) {
+        if self.session.macro_execution.is_some() {
+            self.push_error_message("Wait for the prompt macro route to be restored");
+        } else {
+            self.model_route_intent = Some(route);
+        }
+    }
+
+    pub(crate) fn open_model_picker(&self) -> InputPageSession {
+        let backend = self
+            .pending_backend
+            .unwrap_or_else(|| self.frontend.backend());
+        let detached = self.pending_backend.is_some();
+        let (target, providers) = if detached {
+            (self.pending_model_target().cloned(), Vec::new())
+        } else {
+            (
+                self.catalogs
+                    .current_model
+                    .clone()
+                    .map(ModelRouteTarget::Exact),
+                self.catalogs.model_providers.clone(),
+            )
+        };
+        InputPageSession::model_picker(ModelPicker::new(
+            self.model_discovery.clone(),
+            backend,
+            target,
+            detached,
+            providers,
+        ))
+    }
+
     pub fn theme(&self) -> crate::config::Theme {
         self.config.theme()
     }

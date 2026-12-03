@@ -19,6 +19,7 @@ use e_runtime::{
 use crate::{
     bridge::prompt_state::PromptStateTransport,
     bridge_io::BridgeIo,
+    dsh_env::BRIDGE_TOKEN_FILE,
     launcher,
     protocol::{ClientMessage, WIRE_PROTOCOL_VERSION},
     setup,
@@ -60,7 +61,7 @@ impl Drop for Service {
 }
 
 fn read_token(home: &Path) -> Result<String, RuntimeError> {
-    let path = home.join("dsh-tui.token");
+    let path = home.join(BRIDGE_TOKEN_FILE);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match std::fs::read_to_string(&path) {

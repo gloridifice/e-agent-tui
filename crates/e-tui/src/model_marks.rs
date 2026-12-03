@@ -65,6 +65,10 @@ impl ModelMarks {
             .map(|mark| mark.letter)
     }
 
+    pub(crate) fn remove_letter(&mut self, letter: char) {
+        self.0.retain(|mark| mark.letter != letter);
+    }
+
     pub fn toggle(&mut self, letter: char, provider: &str, model: &str) {
         if !letter.is_ascii_lowercase() {
             return;

@@ -98,12 +98,11 @@ pub(super) fn render_model_page(
                 provider == active_provider && current == &model.id
             });
             let style = input_page_item_style(theme, focus.is(&id), selected);
-            let mark = config
-                .model_marks
-                .letter(active_provider, &model.id)
-                .filter(|&letter| {
-                    !page.read_only && config.key_mapping.model_letter_available(letter)
-                });
+            let mark = match page.backend.filter(|_| config.model_scope.is_some()) {
+                Some(backend) => config.route_letter(backend, active_provider, &model.id),
+                None => config.model_marks.letter(active_provider, &model.id),
+            }
+            .filter(|&letter| !page.read_only && config.key_mapping.model_letter_available(letter));
             let suffix = mark
                 .map(|letter| format!(" [{letter}]"))
                 .unwrap_or_default();

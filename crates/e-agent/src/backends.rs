@@ -79,10 +79,37 @@ impl NativeLaunch {
         }
     }
 
+    pub async fn discover_models(
+        self,
+    ) -> Result<Vec<e_runtime::agent::ModelProvider>, e_runtime::RuntimeError> {
+        match self.backend {
+            BackendId::Codex => {
+                self.executable
+                    .map(e_codex::CodexFactory::new)
+                    .unwrap_or_default()
+                    .discover_models(&self.cwd)
+                    .await
+            }
+            BackendId::Antigravity => {
+                match self.executable {
+                    Some(path) => e_antigravity::AntigravityFactory::with_executable(path)?,
+                    None => e_antigravity::AntigravityFactory::new(),
+                }
+                .discover_models(&self.cwd)
+                .await
+            }
+            _ => Err(e_runtime::RuntimeError::new(
+                e_runtime::RuntimeErrorKind::Rejected,
+                "Expected a Codex or Antigravity discovery target",
+            )),
+        }
+    }
+
     pub fn open(
         self,
         binding: Binding,
         continuation: Option<e_runtime::NativeContinuation>,
+        initial_route: Option<e_runtime::agent::ModelSelection>,
         host_mcp: Option<e_runtime::HostMcpServer>,
         system_guidance: Vec<String>,
     ) -> anyhow::Result<RuntimeHandle> {
@@ -115,7 +142,7 @@ impl NativeLaunch {
             binding,
             cwd: self.cwd,
             continuation,
-            initial_route: None,
+            initial_route,
             policy: Default::default(),
             host_tools: Vec::new(),
             host_mcp,

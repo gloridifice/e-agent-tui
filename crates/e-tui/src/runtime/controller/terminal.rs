@@ -435,15 +435,15 @@ pub(super) fn apply_terminal_route(
             *ui.help_visible = true;
         }
         TerminalRoute::Global(action) => {
-            if state.lock().unwrap().session.macro_execution.is_some()
-                && matches!(
-                    action,
-                    Action::ChooseModel
-                        | Action::ChooseEffort
-                        | Action::ResumeSession
-                        | Action::OpenMcp
-                )
-            {
+            let macro_blocks = {
+                let app = state.lock().unwrap();
+                app.session.macro_execution.is_some()
+                    && (matches!(
+                        action,
+                        Action::ChooseEffort | Action::ResumeSession | Action::OpenMcp
+                    ) || (action == Action::ChooseModel && !app.application_conversation))
+            };
+            if macro_blocks {
                 state
                     .lock()
                     .unwrap()
@@ -463,20 +463,18 @@ pub(super) fn apply_terminal_route(
                     ui.pane_resize.cancel();
                     state.lock().unwrap().toggle_preview_fullscreen();
                 }
-                Action::ChooseModel if state.lock().unwrap().pending_backend.is_some() => {
-                    state
-                        .lock()
-                        .unwrap()
-                        .push_error_message("Send a message before opening native model controls");
-                }
                 Action::ChooseModel => {
-                    *ui.input_page =
-                        Some(if state.lock().unwrap().frontend.has_legacy_controls() {
-                            InputPageSession::model()
+                    let app = state.lock().unwrap();
+                    if app.application_conversation {
+                        *ui.input_page = Some(app.open_model_picker());
+                    } else {
+                        *ui.input_page = Some(if app.frontend.has_legacy_controls() {
+                            InputPageSession::model().for_model_backend(app.frontend.backend())
                         } else {
                             InputPageSession::model_catalog()
                         });
-                    effects.push(agent_action(AgentRequest::ModelGet));
+                        effects.push(agent_action(AgentRequest::ModelGet));
+                    }
                 }
                 Action::ChooseEffort | Action::ResumeSession => {
                     let (application, detached) = {

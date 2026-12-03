@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     path::PathBuf,
 };
 
@@ -14,12 +14,12 @@ use serde_json::{json, Value};
 use tokio::time::{sleep_until, timeout, Duration, Instant};
 
 use crate::{
-    history,
+    catalog, history,
     interaction::{self, Kind, Pending},
     policy::ChildPolicy,
     process,
     protocol::{
-        self, Delta, Model, Page, ScopedItem, ScopedTurn, Thread, ThreadReply, ThreadStatus, Turn,
+        self, Delta, Page, ScopedItem, ScopedTurn, Thread, ThreadReply, ThreadStatus, Turn,
         TurnReply, TurnStatus,
     },
     wire::{decode_value, fault, rejection, Frame, Id, Wire, MAX_FRAME, RPC_TIMEOUT},
@@ -185,17 +185,9 @@ impl Actor {
     }
 
     async fn start(&mut self, wire: &mut Wire, launch: &LaunchRequest) -> Result<(), RuntimeError> {
-        let initialized = wire.exchange("initialize", json!({
-            "clientInfo":{"name":"eagent","title":"eagent","version":env!("CARGO_PKG_VERSION")}
-        })).await?;
-        if initialized
-            .get("userAgent")
-            .and_then(Value::as_str)
-            .is_none()
-        {
-            return Err(fault("Codex did not return its app-server identity"));
-        }
-        wire.initialized().await?;
+        let additional_context = matches!(launch.policy, e_runtime::LaunchPolicy::NativeDefault)
+            && !launch.system_guidance.is_empty();
+        wire.initialize(additional_context).await?;
         let cwd = launch.cwd.to_str().ok_or_else(|| {
             RuntimeError::new(Rejected, "Codex requires a Unicode workspace path")
         })?;
@@ -214,9 +206,15 @@ impl Actor {
                 });
             }
         }
-        if let Some(model) = &launch.initial_route {
-            params["model"] = json!(model.model);
-            params["modelProvider"] = json!(model.provider);
+        if let Some(route) = &launch.initial_route {
+            params["model"] = json!(route.model);
+            params["modelProvider"] = json!(route.provider);
+            if launch.continuation.is_none() {
+                params["allowProviderModelFallback"] = json!(false);
+            }
+            if let Some(effort) = &route.reasoning_effort {
+                params["config"]["model_reasoning_effort"] = json!(effort);
+            }
         }
         let method = if let Some(continuation) = &launch.continuation {
             let candidate = read_thread(wire, &continuation.resume_ref).await?;
@@ -270,20 +268,42 @@ impl Actor {
             ));
         }
         let current = reply.current();
+        if !protocol::valid_id(&current.provider) || !protocol::valid_id(&current.model) {
+            return Err(fault("Codex reported an invalid native model route"));
+        }
         if launch.initial_route.as_ref().is_some_and(|requested| {
-            requested.provider != current.provider || requested.model != current.model
+            requested.provider != current.provider
+                || requested.model != current.model
+                || (requested.reasoning_effort.is_some()
+                    && requested.reasoning_effort != current.reasoning_effort)
         }) {
             return Err(RuntimeError::new(
                 Rejected,
-                "Codex did not confirm the requested model/provider",
+                "Codex did not confirm the requested provider, model and effort",
             ));
+        }
+        let models = catalog::live_models(wire, &current.provider).await?;
+        if let Some(effort) = launch
+            .initial_route
+            .as_ref()
+            .and_then(|route| route.reasoning_effort.as_ref())
+        {
+            let qualified = models.models.iter().any(|model| {
+                model.id == current.model
+                    && model.reasoning.as_ref().is_some_and(|reasoning| {
+                        reasoning.efforts.iter().any(|choice| &choice.id == effort)
+                    })
+            });
+            if !qualified {
+                return Err(RuntimeError::new(
+                    Rejected,
+                    "Codex does not advertise that effort for the requested route",
+                ));
+            }
         }
         self.thread = reply.thread.id.clone();
         self.cwd.clone_from(&reply.thread.cwd);
-        self.models = vec![protocol::catalog(
-            current.provider.clone(),
-            models(wire, &current.provider).await?,
-        )];
+        self.models = vec![models];
         self.current = Some(current);
         let (records, truncated) = if launch.continuation.is_some() {
             match history::snapshot(wire, &self.thread).await {
@@ -1151,34 +1171,6 @@ fn bind_turn(active: &mut Active, turn: &Turn) -> Result<(), RuntimeError> {
         active.id = Some(turn.id.clone());
     }
     Ok(())
-}
-
-async fn models(wire: &mut Wire, provider: &str) -> Result<Vec<Model>, RuntimeError> {
-    let mut cursor = None;
-    let mut seen = HashSet::new();
-    let mut all = Vec::new();
-    for _ in 0..8 {
-        let page: Page<Model> = decode_value(
-            wire.exchange(
-                "model/list",
-                json!({"cursor":cursor,"limit":64,"includeHidden":false,"modelProvider":provider}),
-            )
-            .await?,
-        )?;
-        if page.data.len() > 64 {
-            return Err(fault("Codex exceeded the model catalog page limit"));
-        }
-        all.extend(page.data);
-        cursor = page.next_cursor;
-        match &cursor {
-            None => return Ok(all),
-            Some(next) if !seen.insert(next.clone()) => {
-                return Err(fault("Codex model catalog repeated its pagination cursor"))
-            }
-            _ => (),
-        }
-    }
-    Err(fault("Codex model catalog exceeded the supported bound"))
 }
 
 async fn read_thread(wire: &mut Wire, thread: &str) -> Result<Thread, RuntimeError> {

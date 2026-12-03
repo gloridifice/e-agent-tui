@@ -75,7 +75,7 @@ pub(crate) fn temporary_route_compatible(line: &str) -> bool {
     if is_colon_skill_invocation(name) || (name == "skill" && !input.trim().is_empty()) {
         return true;
     }
-    if matches!(name, "fork" | "clone" | "logout" | "mcp") {
+    if name.eq_ignore_ascii_case("agent") || matches!(name, "fork" | "clone" | "logout" | "mcp") {
         return false;
     }
     builtin_command(name).is_none_or(|command| command.action == CommandAction::Forward)
@@ -156,9 +156,12 @@ pub(crate) fn record_route(
 }
 
 pub(crate) fn command_mutates_backend(line: &str) -> bool {
-    let Some((name, _)) = parse_line(line) else {
+    let Some((name, args)) = parse_line(line) else {
         return true;
     };
+    if name.eq_ignore_ascii_case("agent") || (name == "model" && args.trim().is_empty()) {
+        return false;
+    }
     !builtin_command(name).is_some_and(|command| {
         matches!(
             command.action,
@@ -172,7 +175,6 @@ pub(crate) fn command_mutates_backend(line: &str) -> bool {
                 | CommandAction::Theme
                 | CommandAction::PromptMacro
                 | CommandAction::Side
-                | CommandAction::Agent
                 | CommandAction::Tasks
                 | CommandAction::Delegate
         )
@@ -304,21 +306,12 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
             }
             return outcome;
         }
-        if app.application_conversation && name == "agent" {
-            let target = raw_input.trim();
-            if target.is_empty() {
-                let current = e_runtime::BackendId::from_name(app.frontend.label())
-                    .expect("registered frontend");
-                *context.input_page = Some(InputPageSession::agent(
-                    app.agent_choices.clone(),
-                    current,
-                    app.pending_backend.is_some(),
-                ));
-            } else if let Some(target) = e_runtime::BackendId::from_name(target) {
-                app.agent_selection = Some(target);
-            } else {
-                app.push_error_message("Unknown or ambiguous agent. Use /agent to choose pi, codex, antigravity or dsh.");
-            }
+        if name.eq_ignore_ascii_case("agent") {
+            app.push_error_message(tr(context.language, "command.agent.retired"));
+            return outcome;
+        }
+        if app.application_conversation && name == "model" && raw_input.trim().is_empty() {
+            *context.input_page = Some(app.open_model_picker());
             return outcome;
         }
         if app.pending_backend.is_some() {
@@ -351,9 +344,15 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
         submit_skill(line, &context, &mut outcome);
         return outcome;
     }
-    let frontend = context.state.lock().unwrap().frontend;
+    let (frontend, application, mcp_available) = {
+        let app = context.state.lock().unwrap();
+        (
+            app.frontend,
+            app.application_conversation,
+            app.mcp_available,
+        )
+    };
     let is_pi = frontend == crate::FrontendKind::Pi;
-    let mcp_available = context.state.lock().unwrap().mcp_available;
     if name == "mcp" && mcp_available {
         let parts = raw_input.split_whitespace().collect::<Vec<_>>();
         let action = match parts.as_slice() {
@@ -422,7 +421,9 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
                 | CommandAction::Login
                 | CommandAction::Compact
                 | CommandAction::Effort
-        ) || (command.action == CommandAction::Model && !raw_input.trim().is_empty()))
+        ) || (!application
+            && command.action == CommandAction::Model
+            && !raw_input.trim().is_empty()))
     {
         push_error(
             context.state,
@@ -526,7 +527,7 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
                 // come from the host catalog, and a pending selection is applied
                 // to the next materialized session (including a deferred `/new`).
                 *context.input_page = Some(if frontend.has_legacy_controls() {
-                    InputPageSession::model()
+                    InputPageSession::model().for_model_backend(frontend.backend())
                 } else {
                     InputPageSession::model_catalog()
                 });
@@ -582,7 +583,7 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
                         );
                     }
                 } else {
-                    outcome.outbound.push(AgentRequest::ModelSet {
+                    let selection = ModelSelection {
                         provider: provider.id.clone(),
                         model: model.id.clone(),
                         reasoning_effort: crate::catalog::configured_model_effort(
@@ -590,7 +591,24 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
                             &provider.id,
                             model,
                         ),
-                    });
+                    };
+                    if application {
+                        use crate::model_picker::{ModelRouteIntent, ModelRouteTarget};
+                        context
+                            .state
+                            .lock()
+                            .unwrap()
+                            .request_model_route(ModelRouteIntent {
+                                backend: frontend.backend(),
+                                target: ModelRouteTarget::Exact(selection),
+                            });
+                    } else {
+                        outcome.outbound.push(AgentRequest::ModelSet {
+                            provider: selection.provider,
+                            model: selection.model,
+                            reasoning_effort: selection.reasoning_effort,
+                        });
+                    }
                 }
             }
         }
@@ -622,7 +640,10 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
                             );
                         }
                     } else {
-                        *context.input_page = Some(InputPageSession::compaction_model());
+                        *context.input_page = Some(
+                            InputPageSession::compaction_model()
+                                .for_model_backend(frontend.backend()),
+                        );
                         outcome.outbound.push(AgentRequest::ModelGet);
                     }
                 }
@@ -766,16 +787,6 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
                     Err(message) => push_error(context.state, message),
                 }
             }
-        }
-        CommandAction::Agent => {
-            let target = raw_input.trim();
-            let reason = match target {
-                "" => format!("Active backend: {}. In-place switching is unavailable; select pi, dsh, codex or antigravity at startup with --agent", frontend.label()),
-                target if target == frontend.label() => format!("{target} is already the active backend"),
-                target if e_runtime::BackendId::from_name(target).is_some() => format!("Cannot switch to {target}: safe continuation and history handoff are not qualified"),
-                _ => "Unknown agent. Use pi, dsh, codex or antigravity at startup".into(),
-            };
-            push_error(context.state, reason);
         }
         CommandAction::Tasks => {
             use super::state::AppTaskAction;

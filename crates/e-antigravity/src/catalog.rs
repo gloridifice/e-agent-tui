@@ -17,9 +17,49 @@ use crate::{
 pub(crate) const PROVIDER: &str = "antigravity";
 const MAX_OPTIONS: usize = 256;
 
+pub(crate) fn from_tsv(bytes: &[u8]) -> Result<Vec<ModelProvider>, RuntimeError> {
+    let malformed = || {
+        error(
+            RuntimeErrorKind::Transport,
+            "agy models returned an invalid model directory",
+        )
+    };
+    let text = std::str::from_utf8(bytes).map_err(|_| malformed())?;
+    let mut seen = HashSet::new();
+    let mut models = Vec::new();
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let (id, label) = line.split_once('\t').ok_or_else(malformed)?;
+        if models.len() >= MAX_OPTIONS
+            || !valid_id(id)
+            || !seen.insert(id)
+            || label.trim().is_empty()
+            || label.len() > 256
+            || label.chars().any(char::is_control)
+        {
+            return Err(malformed());
+        }
+        models.push(ModelDescriptor {
+            id: id.into(),
+            name: label.into(),
+            description: None,
+            context_window: None,
+            reasoning: None,
+        });
+    }
+    if models.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![ModelProvider {
+        id: PROVIDER.into(),
+        name: "Antigravity".into(),
+        models,
+    }])
+}
+
 #[derive(Default)]
 pub(crate) struct Catalog {
     pub model: Option<Selection>,
+    exact_variants: bool,
     pub effort: Option<Selection>,
     pub mode: Option<Selection>,
 }
@@ -37,6 +77,15 @@ struct Choice {
 }
 
 impl Selection {
+    fn variant_for(&self, model: &str, effort: &str) -> Option<&str> {
+        let combined = format!("{model}-{effort}");
+        self.choices
+            .iter()
+            .find(|choice| choice.id == combined)
+            .or_else(|| self.choices.iter().find(|choice| choice.id == model))
+            .map(|choice| choice.id.as_str())
+    }
+
     pub(crate) fn mutation(
         &self,
         session: &str,
@@ -92,9 +141,18 @@ impl Catalog {
                 "modelId",
             ),
             mode: legacy(value.get("modes"), "currentModeId", "availableModes", "id"),
+            exact_variants: false,
             effort: None,
         };
         if let Some(config) = value.get("configOptions").and_then(Value::as_array) {
+            if let (Some(variants), Some(model), Some(effort)) = (
+                &catalog.model,
+                config_selection(config, "model"),
+                config_selection(config, "thought_level"),
+            ) {
+                catalog.exact_variants = variants.variant_for(&model.current, &effort.current)
+                    == Some(variants.current.as_str());
+            }
             catalog.apply_config(config);
         }
         catalog
@@ -103,7 +161,15 @@ impl Catalog {
     pub(crate) fn apply_config(&mut self, options: &[Value]) {
         let model = config_selection(options, "model");
         let mode = config_selection(options, "mode");
-        if model.is_some()
+        let effort = config_selection(options, "thought_level");
+        if self.exact_variants {
+            if let (Some(variants), Some(model), Some(effort)) = (&mut self.model, &model, &effort)
+            {
+                if let Some(id) = variants.variant_for(&model.current, &effort.current) {
+                    variants.current = id.to_owned();
+                }
+            }
+        } else if model.is_some()
             || self
                 .model
                 .as_ref()
@@ -119,7 +185,7 @@ impl Catalog {
         {
             self.mode = mode;
         }
-        self.effort = config_selection(options, "thought_level");
+        self.effort = if self.exact_variants { None } else { effort };
     }
 
     pub(crate) fn route(&self) -> Option<ModelSelection> {
@@ -128,6 +194,20 @@ impl Catalog {
             model: self.model.as_ref()?.current.clone(),
             reasoning_effort: self.effort.as_ref().map(|effort| effort.current.clone()),
         })
+    }
+
+    pub(crate) fn confirms(&self, requested: &ModelSelection) -> bool {
+        requested.provider == PROVIDER
+            && self
+                .model
+                .as_ref()
+                .is_some_and(|model| model.current == requested.model)
+            && requested.reasoning_effort.as_ref().is_none_or(|requested| {
+                self.effort.as_ref().is_some_and(|effort| {
+                    &effort.current == requested
+                        && effort.choices.iter().any(|choice| &choice.id == requested)
+                })
+            })
     }
 
     pub(crate) fn models(&self) -> CatalogEvent {
@@ -209,11 +289,17 @@ impl Catalog {
                 ));
             }
         } else {
-            let selection = match field {
-                Field::Model => &mut self.model,
-                Field::Effort => &mut self.effort,
-            };
-            selection
+            // The legacy ACP model setter has an empty success response.
+            if method != "session/set_model"
+                || !matches!(field, Field::Model)
+                || !(value.is_null() || value.as_object().is_some_and(|object| object.is_empty()))
+            {
+                return Err(error(
+                    RuntimeErrorKind::Uncertain,
+                    "Unexpected ACP model selection response",
+                ));
+            }
+            self.model
                 .as_mut()
                 .ok_or_else(|| {
                     error(
@@ -222,9 +308,7 @@ impl Catalog {
                     )
                 })?
                 .current = target.into();
-            if matches!(field, Field::Model) {
-                self.effort = None;
-            }
+            self.effort = None;
         }
         Ok(())
     }

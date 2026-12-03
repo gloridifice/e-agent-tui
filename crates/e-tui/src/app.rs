@@ -112,6 +112,10 @@ impl FrontendKind {
     }
 
     pub fn label(self) -> &'static str {
+        self.backend().name()
+    }
+
+    pub(crate) fn backend(self) -> e_runtime::BackendId {
         use e_runtime::BackendId;
         match self {
             Self::Dsh => BackendId::Dsh,
@@ -119,7 +123,6 @@ impl FrontendKind {
             Self::Codex => BackendId::Codex,
             Self::Antigravity => BackendId::Antigravity,
         }
-        .name()
     }
 }
 
@@ -346,9 +349,8 @@ pub struct TuiApp {
     pub viewport: Option<crate::viewport::ConversationViewport>,
     pub side_session_opening: bool,
     pub frontend: FrontendKind,
-    pub agent_choices: Vec<crate::input_page::AgentChoice>,
-    pub agent_selection: Option<e_runtime::BackendId>,
     pub pending_backend: Option<e_runtime::BackendId>,
+    pub(crate) pending_model_route: Option<crate::model_picker::ModelRouteIntent>,
     pub starting_backend: bool,
     pub config: Config,
     pub session: SessionModel,
@@ -387,6 +389,14 @@ fn is_normal_preview_eligible(item: &DisplayItem) -> bool {
 }
 
 impl TuiApp {
+    pub(crate) fn pending_model_target(&self) -> Option<&crate::model_picker::ModelRouteTarget> {
+        let backend = self.pending_backend?;
+        self.pending_model_route
+            .as_ref()
+            .filter(|intent| intent.backend == backend)
+            .map(|intent| &intent.target)
+    }
+
     pub fn theme(&self) -> Theme {
         self.config.theme()
     }
@@ -510,7 +520,7 @@ impl TuiApp {
             (P::CurrentEfforts, self.catalogs.current_efforts().is_some_and(|efforts| !efforts.is_empty())),
             (P::AnyEfforts, self.catalogs.model_providers.iter().flat_map(|provider| &provider.models).any(|model| model.reasoning.as_ref().is_some_and(|reasoning| !reasoning.efforts.is_empty()))),
             (P::ModelLetters, ('a'..='z').any(|letter| self.config.key_mapping.model_letter_available(letter))),
-            (P::ModelMark, ('a'..='z').any(|letter| self.config.key_mapping.model_letter_available(letter) && self.catalogs.marked_model(&self.config.model_marks, letter).is_some())),
+            (P::ModelMark, ('a'..='z').any(|letter| self.config.key_mapping.model_letter_available(letter) && self.catalogs.marked_model(&self.config, letter).is_some())),
             (P::QuickLinks, !self.link_copy.links.is_empty()),
             (P::Compaction, self.session.active_compaction.is_some()),
             (P::NewModes, !self.catalogs.new_modes.is_empty()),

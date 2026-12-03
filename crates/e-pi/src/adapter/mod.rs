@@ -799,6 +799,7 @@ mod extension;
 mod fork;
 mod mcp;
 mod model;
+pub(crate) use model::normalize_model_providers;
 mod prompt_state;
 mod queue;
 #[cfg(test)]

@@ -1,10 +1,15 @@
 use e_runtime::agent::{
     ActivityState, AgentStatus, AttachedSession, ContentBlock, MessageSource, ModelDescriptor,
-    ModelProvider, ModelReasoning, ModelSelection, ReasoningEffort, TimelineFact, ToolActivity,
-    ToolCapability, ToolReference,
+    ModelReasoning, ModelSelection, ReasoningEffort, TimelineFact, ToolActivity, ToolCapability,
+    ToolReference,
 };
+use std::collections::HashSet;
+
+use e_runtime::RuntimeError;
 use serde::Deserialize;
 use serde_json::Value;
+
+use crate::wire::fault;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,7 +24,7 @@ pub(crate) struct Model {
     pub model: String,
     display_name: String,
     description: String,
-    hidden: bool,
+    pub hidden: bool,
     default_reasoning_effort: String,
     supported_reasoning_efforts: Vec<Effort>,
 }
@@ -31,33 +36,52 @@ struct Effort {
     description: String,
 }
 
-pub(crate) fn catalog(provider: String, models: Vec<Model>) -> ModelProvider {
-    ModelProvider {
-        id: provider.clone(),
-        name: provider,
-        models: models
-            .into_iter()
-            .filter(|model| !model.hidden)
-            .map(|model| ModelDescriptor {
-                id: model.model,
-                name: model.display_name,
-                description: Some(model.description),
-                context_window: None,
-                reasoning: Some(ModelReasoning {
-                    efforts: model
-                        .supported_reasoning_efforts
-                        .into_iter()
-                        .map(|effort| ReasoningEffort {
-                            id: effort.reasoning_effort.clone(),
-                            name: effort.reasoning_effort,
-                            description: Some(effort.description),
-                        })
-                        .collect(),
-                    default_effort: Some(model.default_reasoning_effort),
-                }),
-            })
-            .collect(),
+impl Model {
+    pub(crate) fn descriptor(self) -> Result<ModelDescriptor, RuntimeError> {
+        if !valid_id(&self.model) || self.supported_reasoning_efforts.len() > 32 {
+            return Err(fault("Codex returned invalid model metadata"));
+        }
+        let mut seen = HashSet::new();
+        let mut efforts = Vec::new();
+        for effort in self.supported_reasoning_efforts {
+            if !valid_id(&effort.reasoning_effort) || !seen.insert(effort.reasoning_effort.clone())
+            {
+                return Err(fault("Codex returned ambiguous reasoning effort metadata"));
+            }
+            efforts.push(ReasoningEffort {
+                id: effort.reasoning_effort.clone(),
+                name: effort.reasoning_effort,
+                description: display_text(&effort.description, 256),
+            });
+        }
+        let default_effort = seen
+            .contains(&self.default_reasoning_effort)
+            .then_some(self.default_reasoning_effort);
+        Ok(ModelDescriptor {
+            name: label(&self.display_name, &self.model),
+            id: self.model,
+            description: display_text(&self.description, 512),
+            context_window: None,
+            reasoning: (!efforts.is_empty()).then_some(ModelReasoning {
+                efforts,
+                default_effort,
+            }),
+        })
     }
+}
+
+pub(crate) fn label(name: &str, id: &str) -> String {
+    display_text(name, 256).unwrap_or_else(|| id.to_owned())
+}
+
+fn display_text(text: &str, limit: usize) -> Option<String> {
+    let text = &text[..text.floor_char_boundary(limit.min(text.len()))];
+    let text: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 #[derive(Deserialize)]

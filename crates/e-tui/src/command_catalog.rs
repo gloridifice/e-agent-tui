@@ -47,7 +47,6 @@ pub enum CommandAction {
     History,
     PromptMacro,
     Side,
-    Agent,
     Tasks,
     Delegate,
     Quit,
@@ -211,7 +210,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         subcommands: HISTORY_SUBCOMMANDS,
         default_subcommand: Some(FixedSubcommandAction::HistoryShow),
     },
-    command!("agent", "command.agent.description", None, None, Agent),
     command!("tasks", "command.tasks.description", None, None, Tasks),
     command!(
         "delegate",
@@ -391,6 +389,9 @@ pub fn match_command_catalog(
     integrated: &[CommandDescriptor],
 ) -> Vec<CommandCandidate> {
     let query = query.to_lowercase();
+    if query == "agent" {
+        return Vec::new();
+    }
     let mut candidates: Vec<(u8, String, usize, CommandCandidate)> = Vec::new();
 
     for command in BUILTIN_COMMANDS {
@@ -414,7 +415,9 @@ pub fn match_command_catalog(
     }
 
     for command in integrated {
-        if command.name != "side" && builtin_command(&command.name).is_some() {
+        if command.name == "agent"
+            || (command.name != "side" && builtin_command(&command.name).is_some())
+        {
             continue;
         }
         let name = command.name.to_lowercase();

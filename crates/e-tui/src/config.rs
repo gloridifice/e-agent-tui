@@ -322,6 +322,25 @@ impl RuntimeModelPreferences {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StartupModelPreference {
+    pub agent: String,
+    pub provider: String,
+    pub model: String,
+}
+
+impl StartupModelPreference {
+    pub fn route(&self) -> Option<(e_runtime::BackendId, &str, &str)> {
+        let backend = e_runtime::BackendId::from_name(&self.agent)?;
+        let valid = |id: &str| {
+            !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+        };
+        (backend != e_runtime::BackendId::Dsh && valid(&self.provider) && valid(&self.model))
+            .then_some((backend, self.provider.as_str(), self.model.as_str()))
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -351,6 +370,7 @@ pub struct Config {
     pub model_default_efforts: crate::model_defaults::ModelDefaultEfforts,
     pub prompt_macros: crate::prompt_macros::PromptMacros,
     pub runtime_models: Vec<RuntimeModelPreferences>,
+    pub startup_model: StartupModelPreference,
     #[serde(skip)]
     pub model_scope: Option<RuntimeModelPreferences>,
     /// Agent-preset mode for bare `/new` and the session a fresh TUI process
@@ -441,12 +461,10 @@ impl Config {
         }
     }
 
-    pub(crate) fn route_effort(
+    fn route_defaults(
         &self,
         agent: e_runtime::BackendId,
-        provider: &str,
-        model: &e_runtime::agent::ModelDescriptor,
-    ) -> Option<String> {
+    ) -> Option<&crate::model_defaults::ModelDefaultEfforts> {
         let mut scopes = self
             .runtime_models
             .iter()
@@ -455,16 +473,52 @@ impl Config {
         if scopes.next().is_some() {
             return None;
         }
-        let defaults = if self
+        if self
             .model_scope
             .as_ref()
             .is_some_and(|scope| scope.backend == agent.name())
         {
-            &self.model_default_efforts
+            Some(&self.model_default_efforts)
         } else {
-            &first?.model_default_efforts
-        };
-        crate::catalog::configured_model_effort(defaults, provider, model)
+            first.map(|scope| &scope.model_default_efforts)
+        }
+    }
+
+    pub fn has_route_effort(
+        &self,
+        agent: e_runtime::BackendId,
+        provider: &str,
+        model: &str,
+    ) -> bool {
+        self.route_defaults(agent)
+            .and_then(|defaults| defaults.get(provider, model))
+            .is_some()
+    }
+
+    pub fn route_effort(
+        &self,
+        agent: e_runtime::BackendId,
+        provider: &str,
+        model: &e_runtime::agent::ModelDescriptor,
+    ) -> Option<String> {
+        crate::catalog::configured_model_effort(self.route_defaults(agent)?, provider, model)
+    }
+
+    pub(crate) fn model_selection_effort(
+        &self,
+        agent: e_runtime::BackendId,
+        provider: &str,
+        model: &e_runtime::agent::ModelDescriptor,
+    ) -> Option<String> {
+        self.route_effort(agent, provider, model).or_else(|| {
+            let reasoning = model.reasoning.as_ref()?;
+            let default = reasoning.default_effort.as_ref()?;
+            reasoning
+                .efforts
+                .iter()
+                .any(|level| &level.id == default)
+                .then(|| default.clone())
+        })
     }
 
     pub fn marked_route(

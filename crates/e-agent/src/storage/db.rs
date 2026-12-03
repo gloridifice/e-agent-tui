@@ -14,7 +14,7 @@ use crate::artifacts::{self, Artifact, ArtifactId, ArtifactKind};
 use super::{model::*, root, Error, Result};
 
 const APPLICATION_ID: i64 = 0x45414754;
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 7;
 
 pub(super) struct Database {
     pub(super) sql: Connection,
@@ -55,6 +55,25 @@ impl Database {
             if version < 5 {
                 tx.execute_batch(include_str!("app-tasks.sql"))?;
             }
+            if version < 6 {
+                tx.execute_batch(
+                    "CREATE TABLE last_used_model (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    backend TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL
+                ) STRICT;",
+                )?;
+            }
+            if version < 7 {
+                tx.execute_batch(
+                    "ALTER TABLE conversations ADD COLUMN project_root TEXT;
+                     ALTER TABLE conversations ADD COLUMN git_common_dir TEXT;
+                     ALTER TABLE conversations ADD COLUMN previous_workspace TEXT;
+                     ALTER TABLE conversations ADD COLUMN worktree_root TEXT;
+                     ALTER TABLE app_tasks ADD COLUMN workspace TEXT;",
+                )?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             root::sync_parent(&root.join("history.sqlite3"))?;
@@ -94,7 +113,8 @@ impl Database {
 
     pub(super) fn active(&self, id: &ConversationId) -> Result<ConversationInfo> {
         self.sql.query_row(
-            "SELECT id, workspace, title, active_binding FROM conversations WHERE id = ? AND deleted = 0",
+            "SELECT id, workspace, title, active_binding, project_root, git_common_dir, previous_workspace, worktree_root
+             FROM conversations WHERE id = ? AND deleted = 0",
             [id], conversation,
         ).optional()?.ok_or(Error::Missing("conversation not found or pending deletion"))
     }
@@ -104,8 +124,8 @@ impl Database {
         after: Option<ConversationId>,
     ) -> Result<Vec<ConversationInfo>> {
         let mut query = self.sql.prepare(
-            "SELECT id, workspace, title, active_binding FROM conversations
-            WHERE deleted = 0 AND id > ? ORDER BY id LIMIT ?",
+            "SELECT id, workspace, title, active_binding, project_root, git_common_dir, previous_workspace, worktree_root
+            FROM conversations WHERE deleted = 0 AND id > ? ORDER BY id LIMIT ?",
         )?;
         let rows = query.query_map(
             params![
@@ -115,6 +135,29 @@ impl Database {
             conversation,
         )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn last_used_model(&self) -> Result<Option<UsedModel>> {
+        let row = self
+            .sql
+            .query_row(
+                "SELECT backend, provider, model FROM last_used_model WHERE singleton = 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        row.map(|(backend, provider, model)| {
+            let backend = e_runtime::BackendId::from_name(&backend)
+                .ok_or(Error::Invalid("invalid persisted model backend"))?;
+            let model = UsedModel {
+                backend,
+                provider,
+                model,
+            };
+            model.validate()?;
+            Ok(model)
+        })
+        .transpose()
     }
 
     pub(super) fn recent(&self) -> Result<Vec<ResumeSummary>> {
@@ -176,6 +219,7 @@ impl Database {
         id: &ConversationId,
         operation: &OperationId,
         record: Record,
+        model: Option<UsedModel>,
     ) -> Result<Watermark> {
         let dir = self.artifact_dir(id)?;
         let tx = self.sql.transaction_with_behavior(Immediate)?;
@@ -197,6 +241,14 @@ impl Database {
             ));
         }
         let mark = append_record(&tx, &dir, id, record)?;
+        if let Some(model) = model {
+            tx.execute(
+                "INSERT INTO last_used_model (singleton, backend, provider, model) VALUES (1, ?, ?, ?)
+                ON CONFLICT (singleton) DO UPDATE SET backend = excluded.backend,
+                    provider = excluded.provider, model = excluded.model",
+                params![model.backend.name(), model.provider, model.model],
+            )?;
+        }
         tx.commit()?;
         Ok(mark)
     }
@@ -517,11 +569,24 @@ fn schema_version(sql: &Connection) -> Result<i64> {
 }
 
 fn conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationInfo> {
+    let checkout = row
+        .get::<_, Option<String>>(4)?
+        .zip(row.get::<_, Option<String>>(5)?)
+        .zip(row.get::<_, Option<String>>(7)?)
+        .map(|((main, common_dir), root)| GitCheckout {
+            project: GitProject {
+                main: main.into(),
+                common_dir: common_dir.into(),
+            },
+            root: root.into(),
+        });
     Ok(ConversationInfo {
         id: row.get(0)?,
         workspace: PathBuf::from(row.get::<_, String>(1)?),
         title: row.get(2)?,
         active_binding: row.get(3)?,
+        checkout,
+        previous_workspace: row.get::<_, Option<String>>(6)?.map(PathBuf::from),
     })
 }
 

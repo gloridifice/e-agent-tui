@@ -428,6 +428,7 @@ pub struct EffortPage {
     pub default_effort: Option<String>,
     pub loading: bool,
     pub unavailable: bool,
+    pub(super) backend: Option<e_runtime::BackendId>,
 }
 
 impl EffortPage {
@@ -446,23 +447,31 @@ impl EffortPage {
             default_effort: None,
             loading: true,
             unavailable: false,
+            backend: None,
         }
     }
 
-    /// Populate from the sole catalog owner: only the exact current route's
-    /// adapter-declared efforts become selectable. An absent route or empty
-    /// effort list becomes an unavailable state with no fake focus.
     pub fn apply_catalog(&mut self, catalog: &CatalogModel) {
-        self.efforts.clear();
-        self.current = catalog.current_model.clone();
-        self.default_effort = None;
-        self.loading = false;
-        self.unavailable = true;
-        if let Some(reasoning) = catalog.current_model_reasoning() {
-            self.efforts = reasoning.efforts.clone();
-            self.default_effort = reasoning.default_effort.clone();
-            self.unavailable = self.efforts.is_empty();
+        if self.backend.is_none() {
+            self.apply_route(
+                catalog.current_model.clone(),
+                catalog.current_model_reasoning(),
+            );
         }
+    }
+
+    pub(super) fn apply_route(
+        &mut self,
+        current: Option<ModelSelection>,
+        reasoning: Option<&crate::agent::ModelReasoning>,
+    ) {
+        self.current = current;
+        self.efforts = reasoning
+            .map(|info| info.efforts.clone())
+            .unwrap_or_default();
+        self.default_effort = reasoning.and_then(|info| info.default_effort.clone());
+        self.loading = false;
+        self.unavailable = self.efforts.is_empty();
     }
 
     fn effort_focus(id: &str) -> FocusId {
@@ -514,6 +523,16 @@ impl EffortPage {
         let Some(current) = self.current.as_ref() else {
             return PageOutcome::default();
         };
+        if let Some(backend) = self.backend {
+            let route = ModelSelection {
+                reasoning_effort: Some(effort_id.to_owned()),
+                ..current.clone()
+            };
+            return PageOutcome {
+                close: true,
+                effects: vec![PageEffect::SelectEffort(backend, route)],
+            };
+        }
         PageOutcome::send(
             AgentRequest::ModelSet {
                 provider: current.provider.clone(),

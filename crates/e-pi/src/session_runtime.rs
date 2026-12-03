@@ -35,6 +35,29 @@ impl PiSessionRuntime {
         })
     }
 
+    pub fn cancel_side(&mut self) -> crate::adapter::AdapterOutput {
+        use e_runtime::{agent::InteractionEvent, AgentEvent, AgentRequest};
+        let Some((command, chooser)) = self.side.cancel() else {
+            return Default::default();
+        };
+        let mut output = if let Some(request_id) = chooser {
+            let mut output = self.adapter.request(AgentRequest::CancelQuestions {
+                request_id: request_id.clone(),
+            });
+            output.events.push(AgentEvent::Interaction(
+                InteractionEvent::QuestionResolved {
+                    request_id,
+                    outcome: "cancelled".into(),
+                },
+            ));
+            output
+        } else {
+            Default::default()
+        };
+        output.commands.push(command);
+        output
+    }
+
     pub fn prepare_side(
         &mut self,
         kind: e_runtime::side::SideSessionKind,

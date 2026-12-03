@@ -483,6 +483,8 @@ pub(super) fn apply_terminal_route(
                     };
                     if application && action == Action::ResumeSession {
                         state.lock().unwrap().push_system_message("List e conversations with `eagent resume`; open one with `eagent resume <e-id>`.");
+                    } else if application && action == Action::ChooseEffort {
+                        *ui.input_page = state.lock().unwrap().open_effort_picker();
                     } else if detached {
                         state.lock().unwrap().push_error_message(
                             "Send a message before opening native model controls",
@@ -947,15 +949,20 @@ pub(super) fn apply_ordinary_key(
         outcome.effects.extend(enter_reading(size, now, state, ui));
     }
     if let Some(pending) = outcome.command {
-        if state.lock().unwrap().session.macro_execution.is_some()
-            && runtime_command::command_mutates_backend(&pending.line)
-        {
-            ui.input.restore_prompt(pending.original);
-            state
-                .lock()
-                .unwrap()
-                .push_error_message("Wait for the prompt macro route to be restored");
-            return outcome.effects;
+        if runtime_command::command_mutates_backend(&pending.line) {
+            let mut app = state.lock().unwrap();
+            let blocked = if app.side_session_opening || app.side_session_failed {
+                Some("This command requires a ready side session")
+            } else if app.session.macro_execution.is_some() {
+                Some("Wait for the prompt macro route to be restored")
+            } else {
+                None
+            };
+            if let Some(reason) = blocked {
+                ui.input.restore_prompt(pending.original);
+                app.push_error_message(reason);
+                return outcome.effects;
+            }
         }
         let command_name = pending
             .line

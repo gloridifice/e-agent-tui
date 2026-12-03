@@ -3,7 +3,8 @@ use crate::{delegation, local_conversation::LocalConversation};
 use crossterm::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use e_runtime::{AgentEvent, AgentRequest, BackendId, PromptInput};
 use e_tui::runtime::sessions::{
-    SessionId, SidePreparationResult, SideSessionCommand, SideSessionKind, SideSessionSeed,
+    SessionId, SideCreation, SidePreparationResult, SideSessionCommand, SideSessionKind,
+    SideSessionSeed,
 };
 use e_tui::runtime::AgentRequestPort;
 use e_tui::viewport::{ConversationSplit, ConversationViewport};
@@ -18,6 +19,10 @@ mod model_discovery;
 
 #[path = "delegation_tasks.rs"]
 mod delegation_tasks;
+
+#[path = "side_startup.rs"]
+mod side_startup;
+use side_startup::SideStartup;
 
 struct Settings<'a> {
     config: &'a mut Config,
@@ -109,7 +114,8 @@ struct Conversation {
     frontend: e_tui::FrontendKind,
     startup: Vec<AgentEvent>,
     continuation: Option<e_runtime::NativeContinuation>,
-    local: LocalConversation,
+    local: Option<LocalConversation>,
+    side_draft_touched: bool,
     first_send: Option<PromptInput>,
     first_admission: Option<FirstAdmission>,
     model_aliases: Option<config::ModelAliasSnapshot>,
@@ -130,24 +136,44 @@ struct Conversation {
 impl Conversation {
     fn open(
         id: SessionId,
-        mut local: LocalConversation,
+        local: LocalConversation,
+        config: &Config,
+        detached: bool,
+    ) -> anyhow::Result<Self> {
+        Self::open_pane(id, Some(local), config, detached)
+    }
+
+    fn open_pane(
+        id: SessionId,
+        mut local: Option<LocalConversation>,
         config: &Config,
         detached: bool,
     ) -> anyhow::Result<Self> {
         let mut state = RuntimeState::default();
-        let scoped = config.for_backend(local.agent.name());
+        let agent = local.as_ref().map_or(BackendId::Pi, |local| local.agent);
+        let scoped = config.for_backend(agent.name());
         state.tui.config = scoped.clone();
         state.tui.interaction = e_tui::InteractionModel::new(&scoped);
-        local.hydrate(&mut state, detached)?;
-        let frontend = state.frontend;
-        if config.has_unqualified_model_preferences() {
-            state.push_system_message("Unqualified or ambiguous model marks, efforts and prompt macros are inactive. Recreate them in the intended agent.");
+        if let Some(local) = &mut local {
+            local.hydrate(&mut state, detached)?;
+        } else {
+            state.frontend = agent.into();
+            state.side_session_opening = true;
+            state.session.history_exhausted = true;
         }
-        if let Some(error) = &config.key_mapping_error {
-            state.push_error_message(error.clone());
+        let frontend = state.frontend;
+        if local.is_some() {
+            if config.has_unqualified_model_preferences() {
+                state.push_system_message("Unqualified or ambiguous model marks, efforts and prompt macros are inactive. Recreate them in the intended agent.");
+            }
+            if let Some(error) = &config.key_mapping_error {
+                state.push_error_message(error.clone());
+            }
         }
         let mut ports = AppRuntimePorts {
-            paste_files: crate::composer_artifacts::ComposerArtifacts::new(local.lease.clone()),
+            paste_files: local.as_ref().map_or_else(Default::default, |local| {
+                crate::composer_artifacts::ComposerArtifacts::new(local.lease.clone())
+            }),
             frontend,
             history: Arc::new(std::sync::Mutex::new(HistoryRecorder::Unavailable)),
             shell: Default::default(),
@@ -177,6 +203,7 @@ impl Conversation {
             startup: Vec::new(),
             continuation: None,
             local,
+            side_draft_touched: false,
             first_send: None,
             first_admission: None,
             model_aliases: None,
@@ -194,19 +221,30 @@ impl Conversation {
         })
     }
 
+    fn local(&self) -> &LocalConversation {
+        self.local.as_ref().expect("initialized conversation")
+    }
+
+    fn local_mut(&mut self) -> &mut LocalConversation {
+        self.local.as_mut().expect("initialized conversation")
+    }
+
+    async fn checkpoint(&self) -> anyhow::Result<()> {
+        if let Some(local) = &self.local {
+            local.checkpoint(&self.state).await?;
+        }
+        Ok(())
+    }
+
     async fn start(
         &mut self,
         options: &LaunchOptions,
         config: &Config,
         backend: BackendId,
-        seed: Option<SideSessionSeed>,
     ) -> anyhow::Result<()> {
-        let mut plan = LaunchPlan::reserve(self, options, backend, seed.is_some()).await?;
-        if seed.is_none() {
-            plan.route = self.local.pending_route.clone();
-        }
-        self.editor = seed.as_ref().map(|seed| seed.editor_text.clone());
-        let candidate = self.spawn(options, config, plan, seed).await?;
+        let mut plan = LaunchPlan::reserve(self, options, backend, false).await?;
+        plan.route = self.local().pending_route.clone();
+        let candidate = self.spawn(options, config, plan, None).await?;
         self.install(candidate);
         Ok(())
     }
@@ -231,11 +269,14 @@ impl Conversation {
         } else {
             None
         };
-        let system_guidance = bridge.as_ref().map_or_else(Vec::new, |_| {
+        let mut system_guidance = bridge.as_ref().map_or_else(Vec::new, |_| {
             e_runtime::delegation_guidance::parent_orchestration_sections(
-                matches!(backend, BackendId::Pi | BackendId::Codex).then_some("spawn_agent"),
+                (backend == BackendId::Pi).then_some("resolve_model_alias"),
             )
         });
+        if self.local().previous_workspace.is_some() {
+            system_guidance.push("This conversation has switched worktrees. Its current working directory is authoritative. Treat historical file contents, paths and tool results as context from possibly different checkouts; verify files in the current checkout before acting.".into());
+        }
         let history = if backend == BackendId::Pi {
             Arc::new(std::sync::Mutex::new(HistoryRecorder::Pi(
                 execution_history_store::HistoryRecorder::new("e-pi"),
@@ -247,7 +288,7 @@ impl Conversation {
         let worker = match backend {
             BackendId::Pi => {
                 let mut launch = options.pi.clone();
-                launch.cwd = self.local.cwd.clone();
+                launch.cwd = self.local().cwd.clone();
                 launch.session = seed
                     .as_ref()
                     .and_then(|seed| seed.session_id.clone())
@@ -285,7 +326,7 @@ impl Conversation {
                 );
                 Worker::Native(factory.open(LaunchRequest {
                     binding,
-                    cwd: self.local.cwd.clone(),
+                    cwd: self.local().cwd.clone(),
                     continuation: None,
                     initial_route: plan.route.clone(),
                     policy: Default::default(),
@@ -294,7 +335,7 @@ impl Conversation {
                     system_guidance: Vec::new(),
                 })?)
             }
-            _ => Worker::Native(options.native_launch(backend, &self.local.cwd).open(
+            _ => Worker::Native(options.native_launch(backend, &self.local().cwd).open(
                 binding,
                 continuation,
                 plan.route.clone(),
@@ -342,7 +383,57 @@ impl Conversation {
         }
     }
 
+    fn refresh_startup_effort(
+        &mut self,
+        config: &Config,
+        discovered: &[(BackendId, e_tui::model_picker::ModelDiscovery)],
+        probes_pending: bool,
+    ) {
+        use e_tui::model_picker::{ModelDiscovery, ModelRouteIntent, ModelRouteTarget};
+        let local = self.local_mut();
+        if !local.resolve_startup_effort {
+            return;
+        }
+        let backend = local.agent;
+        let Some(route) = &mut local.pending_route else {
+            local.resolve_startup_effort = false;
+            return;
+        };
+        if !config.has_route_effort(backend, &route.provider, &route.model) {
+            local.resolve_startup_effort = false;
+            return;
+        }
+        let status = discovered
+            .iter()
+            .find(|(agent, _)| *agent == backend)
+            .map(|(_, status)| status);
+        if status.is_none() && probes_pending {
+            return;
+        }
+        local.resolve_startup_effort = false;
+        if let Some(ModelDiscovery::Available { providers, .. }) = status {
+            if let Some(model) = providers
+                .iter()
+                .find(|p| p.id == route.provider)
+                .and_then(|p| p.models.iter().find(|model| model.id == route.model))
+            {
+                route.reasoning_effort = config.route_effort(backend, &route.provider, model);
+            }
+        }
+        let route = route.clone();
+        self.state
+            .lock()
+            .unwrap()
+            .set_pending_model_route(Some(ModelRouteIntent {
+                backend,
+                target: ModelRouteTarget::Exact(route),
+            }));
+    }
+
     async fn activate_if_requested(&mut self, options: &LaunchOptions, config: &Config) {
+        if self.local().resolve_startup_effort {
+            return;
+        }
         let (backend, prompt) = {
             let mut state = self.state.lock().unwrap();
             (state.pending_backend, state.first_send.take())
@@ -360,12 +451,12 @@ impl Conversation {
             return;
         }
         if let Some(prompt) = &prompt {
-            if let Err(error) = self.local.qualify(prompt) {
+            if let Err(error) = self.local().qualify(prompt) {
                 self.error(error.to_string());
                 return;
             }
         }
-        if let Err(error) = self.local.checkpoint(&self.state).await {
+        if let Err(error) = self.checkpoint().await {
             self.error(format!("Could not save the first draft: {error}"));
             return;
         }
@@ -374,7 +465,7 @@ impl Conversation {
             .lock()
             .unwrap()
             .push_system_message(format!("Starting {}…", backend.name()));
-        match self.start(options, config, backend, None).await {
+        match self.start(options, config, backend).await {
             Ok(()) => {
                 self.first_send = prompt;
                 self.first_files = files;
@@ -406,7 +497,9 @@ impl Conversation {
             actions.retain(|action| {
                 !matches!(action, e_tui::UiAction::Agent(AgentRequest::History { .. }))
             });
-            self.local.page(&self.state).await;
+            if let Some(local) = &mut self.local {
+                local.page(&self.state).await;
+            }
         }
         let file = actions.iter().find_map(|action| match action {
             e_tui::UiAction::PasteFile(e_tui::action::PasteEffect::Check(submission)) => {
@@ -430,7 +523,7 @@ impl Conversation {
             && self.bridge.is_some()
             && actions.iter().any(changes_pi_session)
         {
-            match self.local.lease.has_unsettled_tasks().await {
+            match self.local().lease.has_unsettled_tasks().await {
                 Ok(false) => self.delegation.drop_receiver(),
                 result => {
                     actions.retain(|action| !changes_pi_session(action));
@@ -450,6 +543,20 @@ impl Conversation {
                 }
             }
         }
+        actions.retain(|action| {
+            let e_tui::UiAction::Agent(request) = action else {
+                return true;
+            };
+            let Some(result) = self.delegation.answer(request) else {
+                return true;
+            };
+            if let Err(error) = result {
+                self.error(error.to_string());
+            }
+            false
+        });
+        self.delegation
+            .sync_interactions(&mut self.state.lock().unwrap());
         let mut execution =
             execute_ui_actions(actions, &mut self.command_port, scheduler, &mut self.ports).await;
         if let Some(rejection) = self.command_port.take_rejection() {
@@ -556,13 +663,45 @@ impl Conversation {
             && self.frontend == e_tui::FrontendKind::Pi
         {
             if let (Some(plan), Some(log)) = (&self.active_plan, self.command_port.transcript()) {
-                if let Some(native) = plan.pi_native(&self.local.cwd, log.session()) {
+                if let Some(native) = self
+                    .local
+                    .as_ref()
+                    .and_then(|local| plan.pi_native(&local.cwd, log.session()))
+                {
                     log.save_native(native)
                         .await
                         .map_err(|error| error.to_string())?;
                 }
             }
         }
+        let model = if matches!(
+            event,
+            AgentEvent::Interaction(e_runtime::agent::InteractionEvent::PromptAdmission {
+                expects_run: true,
+                ..
+            })
+        ) || matches!(event, AgentEvent::Timeline(TimelineEvent::Append(record)) if matches!(record.fact, TimelineFact::UserMessage { .. }))
+        {
+            let backend = BackendId::from_name(self.frontend.label()).expect("registered frontend");
+            let state = self.state.lock().unwrap();
+            let valid = |id: &str| {
+                !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+            };
+            state
+                .catalogs
+                .current_model
+                .as_ref()
+                .filter(|model| {
+                    backend != BackendId::Dsh && valid(&model.provider) && valid(&model.model)
+                })
+                .map(|model| e_agent::storage::UsedModel {
+                    backend,
+                    provider: model.provider.clone(),
+                    model: model.model.clone(),
+                })
+        } else {
+            None
+        };
         if let Some(log) = self.command_port.transcript() {
             let rejected = if self.frontend == e_tui::FrontendKind::Pi {
                 log.pi_rejection(event)
@@ -588,7 +727,7 @@ impl Conversation {
                 }
                 return Ok(());
             }
-            if let Err(error) = log.observe(operation, event).await {
+            if let Err(error) = log.observe(operation, event, model).await {
                 self.error(format!("Application transcript requires recovery: {error}"));
             } else if log.admitted() {
                 self.file_recovery = None;
@@ -623,11 +762,11 @@ impl Conversation {
         if attachments.next().is_some() {
             return Err("Ambiguous startup attachment; nothing was sent".into());
         }
-        if application {
-            self.local
+        if application || self.state.lock().unwrap().side_session_opening {
+            self.local()
                 .confirm_attachment(attached)
                 .map_err(|error| error.to_string())?;
-            plan.confirm(attached, continuation, &self.local.cwd)
+            plan.confirm(attached, continuation, &self.local().cwd)
                 .map_err(|error| error.to_string())?;
             if let Some(expected) = &plan.route {
                 let current = events
@@ -652,7 +791,9 @@ impl Conversation {
                     "Pi did not confirm a model for the fresh session; nothing was sent".into(),
                 );
             }
-            if events.iter().any(|event| match event {
+        }
+        if application
+            && events.iter().any(|event| match event {
                 AgentEvent::Timeline(TimelineEvent::Snapshot { records, truncated }) => {
                     plan.reuse.is_none()
                         && (*truncated
@@ -676,11 +817,9 @@ impl Conversation {
                         | TimelineFact::RunStarted
                 ),
                 _ => false,
-            }) {
-                return Err(
-                    "Native startup did not confirm a fresh session; nothing was sent".into(),
-                );
-            }
+            })
+        {
+            return Err("Native startup did not confirm a fresh session; nothing was sent".into());
         }
         Ok(attached)
     }
@@ -732,12 +871,13 @@ impl Conversation {
             .ok_or("Readiness came from a retired worker")?;
         self.command_port.connect(worker.requests(), self.frontend);
         self.ready = true;
+        self.local_mut().pending_route = None;
         {
             let mut state = self.state.lock().unwrap();
             state.pending_backend = None;
             state.set_pending_model_route(None);
-            self.local.pending_route = None;
             state.starting_backend = false;
+            state.workspace_unavailable = false;
         }
         if let Some((submission, expected)) = self.first_files.take() {
             if let Err(error) = self.send_files(&submission, Some(&expected)).await {
@@ -800,12 +940,13 @@ impl Conversation {
             return self.send_files(&submission, None).await;
         }
         anyhow::ensure!(
-            self.worker.is_none(),
-            "Wait for the agent to finish starting"
+            self.worker.is_none() && !self.state.lock().unwrap().side_session_opening,
+            "Wait for the agent to finish starting before sending file chips"
         );
-        let (_, paths) = crate::composer_artifacts::resolve(&self.local.lease, &submission).await?;
+        let (_, paths) =
+            crate::composer_artifacts::resolve(&self.local().lease, &submission).await?;
         let prompt = self.file_prompt(&submission, paths)?;
-        self.local.qualify(&prompt)?;
+        self.local().qualify(&prompt)?;
         self.first_files = Some((submission, prompt));
         Ok(())
     }
@@ -834,9 +975,9 @@ impl Conversation {
     ) -> anyhow::Result<()> {
         self.idle_source_barrier(false)?;
         let (ids, paths) =
-            crate::composer_artifacts::resolve(&self.local.lease, submission).await?;
+            crate::composer_artifacts::resolve(&self.local().lease, submission).await?;
         let prompt = self.file_prompt(submission, paths)?;
-        self.local.qualify(&prompt)?;
+        self.local().qualify(&prompt)?;
         anyhow::ensure!(
             expected.is_none_or(|expected| expected == &prompt),
             "Draft changed while starting; press Enter again"
@@ -857,7 +998,10 @@ impl Conversation {
             log.original_echo(event);
         }
         if let Some(plan) = &self.active_plan {
-            if matches!(plan.backend, BackendId::Pi | BackendId::Codex) {
+            if matches!(
+                plan.backend,
+                BackendId::Pi | BackendId::Codex | BackendId::Antigravity
+            ) {
                 if matches!(&event, AgentEvent::Timeline(e_runtime::agent::TimelineEvent::Append(record)) if matches!(record.fact, e_runtime::agent::TimelineFact::RunStarted))
                 {
                     self.projection_run = self.projection_run.saturating_add(1);
@@ -1147,8 +1291,8 @@ impl Conversation {
             state.interaction = interaction;
             state.app_task_action.take()
         };
-        if let Some(action) = task_action {
-            match self.app_task_command(action, options).await {
+        if let Some(action) = task_action.filter(|_| self.local.is_some()) {
+            match self.app_task_command(action, options, config).await {
                 Ok(message) => self.state.lock().unwrap().push_system_message(message),
                 Err(error) => self.error(error.to_string()),
             }
@@ -1201,6 +1345,29 @@ impl Conversation {
         Ok(execution.quit)
     }
 
+    fn finish_side(&mut self) {
+        if let Some(artifact) = self.artifact.take() {
+            artifact.commit();
+        }
+        let mut state = self.state.lock().unwrap();
+        state.side_session_opening = false;
+        if let Some(text) = self.editor.take().filter(|_| {
+            !self.side_draft_touched
+                && state.interaction.input.buf.is_empty()
+                && state.interaction.input_page.is_none()
+                && state.interaction.queue.is_empty()
+        }) {
+            state.interaction.input.restore_text(text);
+        }
+    }
+
+    fn side_error(&self, error: impl std::fmt::Display) {
+        let mut state = self.state.lock().unwrap();
+        state.side_session_opening = false;
+        state.side_session_failed = true;
+        state.push_error_message(format!("Side session did not start: {error}"));
+    }
+
     fn error(&self, error: impl Into<String>) {
         self.state.lock().unwrap().push_error_message(error.into());
     }
@@ -1216,7 +1383,11 @@ impl Conversation {
                 "Saved native continuation could not be verified or reopened; nothing was sent.",
             );
         }
-        self.error(error.clone());
+        if self.state.lock().unwrap().side_session_opening {
+            self.side_error(&error);
+        } else {
+            self.error(error.clone());
+        }
         self.failure = Some(error);
         self.failed = true;
         self.bridge = None;
@@ -1277,12 +1448,20 @@ impl Conversation {
             None => Ok(()),
         };
         self.delegation.shutdown().await;
-        let recovery = self.local.lease.recover_tasks().await.map_err(|error| {
-            e_runtime::RuntimeError::new(
-                e_runtime::RuntimeErrorKind::Uncertain,
-                format!("Could not reconcile application tasks on close: {error}"),
-            )
-        });
+        let recovery = match &self.local {
+            Some(local) => local
+                .lease
+                .recover_tasks()
+                .await
+                .map(|_| ())
+                .map_err(|error| {
+                    e_runtime::RuntimeError::new(
+                        e_runtime::RuntimeErrorKind::Uncertain,
+                        format!("Could not reconcile application tasks on close: {error}"),
+                    )
+                }),
+            None => Ok(()),
+        };
         let history = Arc::clone(&self.ports.history);
         let _ = tokio::task::spawn_blocking(move || history.lock().unwrap().shutdown()).await;
         if let Some(artifact) = self.artifact {
@@ -1393,9 +1572,6 @@ fn allocate(
     for slot in conversations {
         let focused = slot.id == workspace.focused();
         let mut state = slot.state.lock().unwrap();
-        state.side_session_opening = workspace
-            .pending()
-            .is_some_and(|creation| creation.source() == slot.id);
         state.viewport = if workspace.side().is_none() {
             None
         } else {
@@ -1432,12 +1608,12 @@ pub(super) async fn run_frontend(
     options: LaunchOptions,
     local: LocalConversation,
     store: e_agent::storage::Store,
+    mut config: Config,
 ) -> anyhow::Result<()> {
     let mut phases =
         e_tui::profile::PhaseTimers::new(std::env::var("DSH_TUI_TIMING").as_deref() == Ok("1"));
     #[allow(unused_variables)]
     let _tracy = e_tui::profile::start_tracy(std::env::var("DSH_TUI_TRACY").as_deref() == Ok("1"));
-    let mut config = crate::pi::config::load();
     let mut themes = crate::pi::effects::load_themes(&crate::pi::config::themes_dir());
     config.resolved_theme = e_tui::theme::resolve(&config.theme, &themes);
     let mut theme = config.theme();
@@ -1445,7 +1621,6 @@ pub(super) async fn run_frontend(
     e_tui::syntax::warm_up();
     phases.mark("syntax warm-up");
     let mut workspace = SessionWorkspace::new(());
-    let mut probes = model_discovery::start(&options, local.cwd.clone());
     let mut discovered = Vec::<(BackendId, e_tui::model_picker::ModelDiscovery)>::new();
     let mut conversations = vec![Conversation::open(
         workspace.focused(),
@@ -1453,6 +1628,11 @@ pub(super) async fn run_frontend(
         &config,
         true,
     )?];
+    let mut probes = if conversations[0].state.lock().unwrap().workspace_unavailable {
+        tokio::task::JoinSet::new()
+    } else {
+        model_discovery::start(&options, conversations[0].local().cwd.clone())
+    };
     let mut herdr = None;
     let sync_output = std::env::var("DSHE_DISABLE_SYNC_OUTPUT").as_deref() != Ok("1");
     #[cfg(windows)]
@@ -1478,7 +1658,7 @@ pub(super) async fn run_frontend(
     let mut scheduler = FrameScheduler::new(Instant::now());
     let mut cleanup = tokio::task::JoinSet::new();
     let mut confirming: Option<SessionId> = None;
-    let mut pending_source = None;
+    let mut side_startup = None::<SideStartup>;
     let mut preview_restore: Option<PreviewRestore> = None;
     let mut fatal = None;
 
@@ -1519,6 +1699,10 @@ pub(super) async fn run_frontend(
             if workspace.get(slot.id).is_none() {
                 continue;
             }
+            if state.side_session_opening {
+                slot.side_draft_touched |=
+                    !state.interaction.input.buf.is_empty() || !state.interaction.queue.is_empty();
+            }
             let now = Instant::now();
             if slot.spinner.is_none() && animation_active(&state, now) {
                 slot.spinner = Some(now);
@@ -1555,11 +1739,20 @@ pub(super) async fn run_frontend(
         let mut close_confirmed = false;
         let mut command = None;
         let mut prepared = None;
-        let mut side_attached = false;
         let mut update_started = None;
         tokio::select! {
             result = probes.join_next(), if !probes.is_empty() => {
                 if let Some(Ok(entry)) = result { discovered.push(entry); }
+            }
+            result = SideStartup::next(&mut side_startup) => {
+                if let Some(creation) = workspace.pending() {
+                    let slot = conversations.iter_mut().find(|slot| slot.id == creation.session()).unwrap();
+                    if let Err(error) = result.and_then(|launch| launch.install(slot)) {
+                        workspace.settle_side(creation);
+                        slot.side_error(error);
+                    }
+                    scheduler.request(DirtyReason::Content, Instant::now());
+                }
             }
             (id, inbound) = next_inbound(&mut conversations) => {
                 update_started = Some(Instant::now());
@@ -1591,10 +1784,8 @@ pub(super) async fn run_frontend(
                             }
                             if id == workspace.main().id() { phases.mark("Pi session ready"); }
                             if let Some(creation) = workspace.pending().filter(|creation| creation.session() == id && !slot.failed) {
-                                if workspace.finish_side(creation, ()).is_ok() {
-                                    side_attached = true;
-                                    if let Some(artifact) = slot.artifact.take() { artifact.commit(); }
-                                    if let Some(text) = slot.editor.take() { slot.state.lock().unwrap().interaction.input.restore_text(text); }
+                                if workspace.settle_side(creation) {
+                                    slot.finish_side();
                                 }
                             }
                         }
@@ -1619,16 +1810,12 @@ pub(super) async fn run_frontend(
                     Inbound::Effect(result) => {
                         RuntimeController::apply_effect_result(result, &slot.state, Instant::now());
                     }
-                    Inbound::TaskBridge(request) => slot.bridge_request(request, &options).await,
+                    Inbound::TaskBridge(request) => slot.bridge_request(request, &options, &config).await,
                     Inbound::TaskProgress(progress) => slot.task_progress(progress).await,
                 }
                 if let Some(creation) = workspace.pending().filter(|creation| slot.failed && creation.session() == id) {
-                    let reason = slot.failure.as_deref().unwrap_or("unknown failure");
-                    let message = format!("Side session initialization failed: {reason}");
-                    workspace.cancel_side(creation);
-                    if let Some(source) = conversations.iter().find(|slot| slot.id == creation.source()) { source.error(message); }
-                    let index = conversations.iter().position(|slot| slot.id == id).unwrap();
-                    cleanup.spawn(conversations.remove(index).shutdown());
+                    workspace.settle_side(creation);
+                    cleanup.spawn(side_startup::retire(slot.worker.take(), slot.artifact.take(), slot.failure.clone()));
                 }
                 scheduler.request(DirtyReason::Content, Instant::now());
             }
@@ -1660,18 +1847,22 @@ pub(super) async fn run_frontend(
                     false
                 };
                 let cancel_creation = matches!(&event, Event::Key(key) if key.code == KeyCode::Esc && key.kind != KeyEventKind::Release)
-                    && workspace.pending().is_some()
-                    && !conversations.iter().any(|slot| slot.state.lock().unwrap().interaction.input_page.is_some());
+                    && confirming.is_none()
+                    && workspace.pending().is_some_and(|creation| {
+                        workspace.focused() == creation.session()
+                            && conversations.iter().find(|slot| slot.id == creation.session()).is_some_and(|slot| {
+                                let state = slot.state.lock().unwrap();
+                                state.interaction.input_page.is_none() && !state.interaction.help_visible
+                                    && state.interaction.input.search.is_none() && state.mcp.is_none()
+                                    && state.reading.is_none() && state.history_page.is_none()
+                            })
+                    });
                 if divider_handled {
                     for slot in &mut conversations {
                         slot.state.lock().unwrap().interaction.mouse_selection.clear();
                     }
                 } else if cancel_creation {
-                    let creation = workspace.pending().unwrap();
-                    workspace.cancel_side(creation);
-                    pending_source = None;
-                    if let Some(worker) = conversations.iter().find(|slot| slot.id == creation.source()).and_then(|slot| slot.worker.as_ref()) { worker.cancel_side(creation); }
-                    if let Some(index) = conversations.iter().position(|slot| slot.id == creation.session()) { cleanup.spawn(conversations.remove(index).shutdown()); }
+                    close = Some(workspace.focused());
                 } else if let Some(id) = confirming {
                     if let Event::Key(key) = event {
                         if key.kind != KeyEventKind::Release {
@@ -1738,26 +1929,6 @@ pub(super) async fn run_frontend(
                 }
             }
         }
-        if side_attached {
-            let fullscreen = conversations
-                .iter()
-                .find(|slot| slot.id == workspace.main().id())
-                .is_some_and(|slot| slot.state.lock().unwrap().preview.fullscreen);
-            let width = config.message_pane_percent;
-            preview_restore = Some(PreviewRestore { width, fullscreen });
-            config.message_pane_percent = e_tui::config::PaneWidthPercent::from_basis_points(
-                e_tui::config::PaneWidthPercent::MAX_BASIS_POINTS,
-            )
-            .expect("maximum pane percentage is valid");
-            for slot in &mut conversations {
-                slot.saved_preview_width = Some(width);
-                let mut state = slot.state.lock().unwrap();
-                state.config.message_pane_percent = config.message_pane_percent;
-                state.preview.fullscreen = false;
-                state.interaction.pane_resize.cancel();
-                state.interaction.mouse_selection.clear();
-            }
-        }
         let mut config_changed = false;
         for slot in &mut conversations {
             if let Some(updated) = slot.pending_config.take() {
@@ -1786,62 +1957,19 @@ pub(super) async fn run_frontend(
             }
         }
         if let Some((creation, result, artifact)) = prepared {
-            if workspace.pending() != Some(creation) {
-                if let Some(artifact) = artifact {
-                    cleanup.spawn(async move {
-                        artifact.cleanup().await;
-                        Ok(())
-                    });
-                }
-            } else {
-                match result {
-                    SidePreparationResult::Ready(seed) => {
-                        let candidate = async {
-                            let local = LocalConversation::open(
-                                &store,
-                                None,
-                                PathBuf::from(&seed.workspace),
-                                BackendId::Pi,
-                            )
-                            .await?;
-                            let mut candidate =
-                                Conversation::open(creation.session(), local, &config, false)?;
-                            candidate
-                                .start(&options, &config, BackendId::Pi, Some(seed))
-                                .await?;
-                            Ok::<_, anyhow::Error>(candidate)
-                        }
-                        .await;
-                        match candidate {
-                            Ok(mut candidate) => {
-                                candidate.artifact = artifact;
-                                conversations.push(candidate);
-                            }
-                            Err(error) => {
-                                if let Some(artifact) = artifact {
-                                    artifact.cleanup().await;
-                                }
-                                workspace.cancel_side(creation);
-                                if let Some(source) = conversations
-                                    .iter()
-                                    .find(|slot| slot.id == creation.source())
-                                {
-                                    source.error(error.to_string());
-                                }
-                            }
-                        }
-                    }
-                    other => {
-                        workspace.cancel_side(creation);
-                        if let SidePreparationResult::Failed(error) = other {
-                            if let Some(source) = conversations
-                                .iter()
-                                .find(|slot| slot.id == creation.source())
-                            {
-                                source.error(error);
-                            }
-                        }
-                    }
+            if let Some(startup) = side_startup
+                .as_mut()
+                .filter(|startup| startup.accepts(creation))
+            {
+                if matches!(result, SidePreparationResult::Cancelled)
+                    && conversations
+                        .iter()
+                        .find(|slot| slot.id == creation.session())
+                        .is_some_and(|slot| !slot.side_draft_touched)
+                {
+                    close = Some(creation.session());
+                } else {
+                    startup.prepared(result, artifact);
                 }
             }
         }
@@ -1882,36 +2010,74 @@ pub(super) async fn run_frontend(
                     if area.width < ConversationSplit::MIN_WIDTH {
                         Err("Not enough conversation width to open a side session".into())
                     } else {
-                        match workspace.begin_side(kind) {
-                            Ok(creation) => {
-                                let source = conversations
-                                    .iter()
-                                    .find(|slot| slot.id == creation.source())
-                                    .unwrap();
-                                match source
-                                    .worker
-                                    .as_ref()
-                                    .ok_or_else(|| {
-                                        "Send a message before opening a native side session"
-                                            .to_owned()
-                                    })
-                                    .and_then(|worker| worker.prepare_side(creation))
-                                {
-                                    Ok(()) => {
-                                        pending_source = Some((
-                                            creation,
-                                            source.state.lock().unwrap().session.session_id.clone(),
-                                        ));
-                                        Ok(())
-                                    }
-                                    Err(error) => {
-                                        workspace.cancel_side(creation);
-                                        Err(error)
-                                    }
+                        (|| -> anyhow::Result<()> {
+                            anyhow::ensure!(
+                                workspace.side().is_none(),
+                                "Close the existing side session before creating another"
+                            );
+                            let source = conversations
+                                .iter()
+                                .find(|slot| slot.id == workspace.focused())
+                                .unwrap();
+                            let worker = source
+                                .worker
+                                .as_ref()
+                                .context("Send a message before opening a native side session")?;
+                            anyhow::ensure!(
+                                source.ready
+                                    && !source.failed
+                                    && source
+                                        .availability
+                                        .as_ref()
+                                        .is_some_and(|available| available.side_sessions),
+                                "The current runtime does not support side sessions"
+                            );
+                            let creation = workspace.begin_side(kind, ())?;
+                            let opened =
+                                Conversation::open_pane(creation.session(), None, &config, false)
+                                    .and_then(|side| {
+                                        worker
+                                            .prepare_side(creation)
+                                            .map_err(anyhow::Error::msg)?;
+                                        Ok(side)
+                                    });
+                            let side = match opened {
+                                Ok(side) => side,
+                                Err(error) => {
+                                    workspace.settle_side(creation);
+                                    let _ = workspace.close(creation.session());
+                                    return Err(error);
                                 }
+                            };
+                            let fullscreen = source.state.lock().unwrap().preview.fullscreen;
+                            side.state.lock().unwrap().session.session_cwd =
+                                Some(source.local().cwd.to_string_lossy().into_owned());
+                            side_startup = Some(SideStartup::start(
+                                creation,
+                                source,
+                                store.clone(),
+                                options.clone(),
+                                config.clone(),
+                            ));
+                            conversations.push(side);
+                            let width = config.message_pane_percent;
+                            preview_restore = Some(PreviewRestore { width, fullscreen });
+                            config.message_pane_percent =
+                                e_tui::config::PaneWidthPercent::from_basis_points(
+                                    e_tui::config::PaneWidthPercent::MAX_BASIS_POINTS,
+                                )
+                                .expect("maximum pane percentage is valid");
+                            for slot in &mut conversations {
+                                slot.saved_preview_width = Some(width);
+                                let mut state = slot.state.lock().unwrap();
+                                state.config.message_pane_percent = config.message_pane_percent;
+                                state.preview.fullscreen = false;
+                                state.interaction.pane_resize.cancel();
+                                state.interaction.mouse_selection.clear();
                             }
-                            Err(error) => Err(error.to_string()),
-                        }
+                            Ok(())
+                        })()
+                        .map_err(|error| error.to_string())
                     }
                 }
                 _ => Ok(()),
@@ -1927,7 +2093,7 @@ pub(super) async fn run_frontend(
             let index = conversations.iter().position(|slot| slot.id == id).unwrap();
             if workspace.side().is_none() {
                 let slot = &conversations[index];
-                match slot.local.checkpoint(&slot.state).await {
+                match slot.checkpoint().await {
                     Ok(()) => break 'running,
                     Err(error) => {
                         slot.error(format!("Cannot close without saving the composer: {error}"))
@@ -1940,6 +2106,7 @@ pub(super) async fn run_frontend(
                         || state.session.status != e_tui::SessionStatus::Idle
                         || state.shell.active.is_some()
                         || !state.interaction.queue.is_empty()
+                        || (state.side_session_opening && !state.interaction.input.buf.is_empty())
                 };
                 // A confirmed target remains stable even if a different conversation becomes focused.
                 if busy && !close_confirmed {
@@ -1948,10 +2115,19 @@ pub(super) async fn run_frontend(
                 } else {
                     confirming = None;
                     let slot = &conversations[index];
-                    if let Err(error) = slot.local.checkpoint(&slot.state).await {
+                    if let Err(error) = slot.checkpoint().await {
                         slot.error(format!("Cannot close without saving the composer: {error}"));
                         scheduler.request(DirtyReason::Interactive, Instant::now());
                         continue 'running;
+                    }
+                    if let Some(creation) = workspace
+                        .pending()
+                        .filter(|creation| creation.session() == id)
+                    {
+                        workspace.settle_side(creation);
+                        if let Some(startup) = side_startup.take() {
+                            startup.cancel(&conversations, &mut cleanup);
+                        }
                     }
                     let _ = workspace.close(id);
                     cleanup.spawn(conversations.remove(index).shutdown());
@@ -1971,8 +2147,36 @@ pub(super) async fn run_frontend(
             scheduler.request(DirtyReason::Interactive, Instant::now());
         }
         for slot in &mut conversations {
-            if workspace.get(slot.id).is_none() {
+            if workspace.get(slot.id).is_none()
+                || slot.local.is_none()
+                || slot.state.lock().unwrap().side_session_opening
+            {
                 continue;
+            }
+            let side_preparing = workspace
+                .pending()
+                .is_some_and(|creation| creation.source() == slot.id);
+            let (worktree, workspace_unavailable) = {
+                let mut state = slot.state.lock().unwrap();
+                (state.worktree_command.take(), state.workspace_unavailable)
+            };
+            if let Some(target) = worktree {
+                match slot
+                    .worktree_command(&target, side_preparing, &mut cleanup)
+                    .await
+                {
+                    Ok(message) => {
+                        let mut state = slot.state.lock().unwrap();
+                        let recovered = workspace_unavailable && !state.workspace_unavailable;
+                        state.push_system_message(message);
+                        drop(state);
+                        if recovered && probes.is_empty() && discovered.is_empty() {
+                            probes = model_discovery::start(&options, slot.local().cwd.clone());
+                        }
+                    }
+                    Err(error) => slot.error(format!("{error:#}")),
+                }
+                scheduler.request(DirtyReason::Interactive, Instant::now());
             }
             let new = std::mem::take(&mut slot.state.lock().unwrap().open_new_conversation);
             if new {
@@ -1993,12 +2197,20 @@ pub(super) async fn run_frontend(
                     slot.error("Wait for current work to settle before opening a new conversation");
                 } else {
                     let replacement = async {
-                        slot.local.checkpoint(&slot.state).await?;
+                        slot.checkpoint().await?;
                         let backend = BackendId::from_name(slot.frontend.label())
                             .expect("registered frontend");
-                        let local =
-                            LocalConversation::open(&store, None, slot.local.cwd.clone(), backend)
-                                .await?;
+                        let preferred = startup_model::choose(&store, &config, None).await?;
+                        let mut local = LocalConversation::open(
+                            &store,
+                            None,
+                            slot.local().cwd.clone(),
+                            backend,
+                        )
+                        .await?;
+                        if let Some(preferred) = preferred {
+                            local.set_startup_model(preferred);
+                        }
                         let mut replacement = Conversation::open(slot.id, local, &config, true)?;
                         replacement.saved_preview_width = slot.saved_preview_width;
                         Ok::<_, anyhow::Error>(replacement)
@@ -2015,17 +2227,15 @@ pub(super) async fn run_frontend(
                 }
                 scheduler.request(DirtyReason::Interactive, Instant::now());
             }
-            let side_preparing = workspace
-                .pending()
-                .is_some_and(|creation| creation.source() == slot.id);
             if let Err(error) = slot
                 .select_route(&options, &config, side_preparing, &mut cleanup)
                 .await
             {
                 slot.error(error.to_string());
             }
+            slot.refresh_startup_effort(&config, &discovered, !probes.is_empty());
             slot.activate_if_requested(&options, &config).await;
-            if slot.failed || !slot.ready {
+            if slot.failed || !slot.ready || confirming == Some(slot.id) {
                 continue;
             }
             match slot.offer_native_result().await {
@@ -2058,33 +2268,31 @@ pub(super) async fn run_frontend(
                 }
             }
         }
-        if let Some((creation, identity)) = &pending_source {
-            if workspace.pending() == Some(*creation)
-                && conversations
-                    .iter()
-                    .find(|slot| slot.id == creation.source())
-                    .is_none_or(|slot| slot.state.lock().unwrap().session.session_id != *identity)
+        if let Some(creation) = workspace.pending() {
+            if side_startup
+                .as_ref()
+                .is_some_and(|startup| !startup.source_is_current(&conversations))
             {
-                let creation = *creation;
-                workspace.cancel_side(creation);
-                if let Some(source) = conversations
-                    .iter()
-                    .find(|slot| slot.id == creation.source())
-                {
-                    if let Some(worker) = &source.worker {
-                        worker.cancel_side(creation);
-                    }
+                workspace.settle_side(creation);
+                if let Some(startup) = side_startup.take() {
+                    startup.cancel(&conversations, &mut cleanup);
                 }
-                if let Some(index) = conversations
-                    .iter()
-                    .position(|slot| slot.id == creation.session())
+                if let Some(side) = conversations
+                    .iter_mut()
+                    .find(|slot| slot.id == creation.session())
                 {
-                    cleanup.spawn(conversations.remove(index).shutdown());
+                    side.side_error("Source session closed or changed during preparation");
+                    side.bridge = None;
+                    cleanup.spawn(side_startup::retire(
+                        side.worker.take(),
+                        side.artifact.take(),
+                        None,
+                    ));
                 }
+                scheduler.request(DirtyReason::Content, Instant::now());
             }
-        }
-        if workspace.pending().is_none() {
-            pending_source = None;
+        } else if let Some(startup) = side_startup.take() {
+            startup.cancel(&conversations, &mut cleanup);
         }
         allocate(&mut workspace, &mut conversations, area, &config);
         if let Some(started) = update_started {
@@ -2225,16 +2433,19 @@ pub(super) async fn run_frontend(
             scheduler.complete(Instant::now());
         }
     }
+    if let Some(startup) = side_startup.take() {
+        startup.cancel(&conversations, &mut cleanup);
+    }
     let history_ids: Vec<_> = conversations
         .iter()
         .filter(|slot| workspace.get(slot.id).is_some())
-        .map(|slot| slot.local.lease.id().clone())
+        .filter_map(|slot| slot.local.as_ref().map(|local| local.lease.id().clone()))
         .collect();
     for slot in conversations
         .iter()
         .filter(|slot| workspace.get(slot.id).is_some())
     {
-        if let Err(error) = slot.local.checkpoint(&slot.state).await {
+        if let Err(error) = slot.checkpoint().await {
             fatal.get_or_insert(format!("Could not save draft: {error}"));
         }
     }

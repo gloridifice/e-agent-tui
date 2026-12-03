@@ -1,14 +1,20 @@
 //! Fenced code, diff, syntax highlighting, and Mermaid block presentation.
 
 use pulldown_cmark::{Event, Parser};
-use ratatui::text::{Line, Span};
+use ratatui::{
+    style::Style,
+    text::{Line, Span},
+};
 
 use crate::{
     i18n::tr_args,
     render::{RenderLine, RenderOptions},
     theme::Theme,
     ui::component::diff,
+    wrap::{LayoutLine, NON_COPYABLE_MODIFIER},
 };
+
+const CODE_INSET: &str = "  ";
 
 // ---------------------------------------------------------------------------
 // Mermaid (D9): grok-mermaid WASM -> styled box art; trap falls back to the
@@ -82,6 +88,7 @@ pub(super) fn render_mermaid_block(
         raw_line: Some(0),
         atomic: true,
         fill: true,
+        code_body: false,
         copy: None,
     });
 
@@ -126,6 +133,7 @@ pub(super) fn render_mermaid_block(
                     raw_line: None,
                     atomic: true,
                     fill: true,
+                    code_body: false,
                     copy: None,
                 });
             }
@@ -148,6 +156,7 @@ pub(super) fn render_mermaid_block(
                 raw_line: None,
                 atomic: true,
                 fill: true,
+                code_body: false,
                 copy: None,
             });
             for (i, line) in content.iter().enumerate() {
@@ -160,6 +169,7 @@ pub(super) fn render_mermaid_block(
                     raw_line: Some(i + 1),
                     atomic: true,
                     fill: true,
+                    code_body: false,
                     copy: None,
                 });
             }
@@ -198,6 +208,7 @@ pub(super) fn render_diff_block(
                 raw_line: None,
                 atomic: true,
                 fill: false,
+                code_body: false,
                 copy: None,
             }),
     );
@@ -231,7 +242,7 @@ pub(super) fn render_code_block(
         &theme.code,
     );
     for (i, line) in highlighted.into_iter().enumerate() {
-        let mut spans = vec![Span::styled("  ", dim)];
+        let mut spans = vec![Span::styled(CODE_INSET, dim)];
         spans.extend(line.spans);
         out.push(RenderLine {
             line: Line::from(spans),
@@ -239,10 +250,45 @@ pub(super) fn render_code_block(
             raw_line: Some(i + fence_offset),
             atomic: true,
             fill: true,
+            code_body: true,
             copy: None,
         });
     }
     block_bottom_pad(unit, theme, out);
+}
+
+pub(super) fn layout_body(mut line: Line<'static>, width: usize) -> Vec<LayoutLine> {
+    // Reveal can split or merge the original inset with neighboring spans.
+    let mut remaining = CODE_INSET.len();
+    line.spans.retain_mut(|span| {
+        let count = remaining.min(span.content.len());
+        remaining -= count;
+        if count == 0 {
+            true
+        } else if count < span.content.len() {
+            span.content = span.content[count..].to_owned().into();
+            true
+        } else {
+            false
+        }
+    });
+    let inset = CODE_INSET.len().min(width.saturating_sub(2) / 2);
+    let body_width = width.saturating_sub(2 * inset);
+    let mut rows = LayoutLine::from(line).wrap(body_width);
+    for row in &mut rows {
+        let inset = inset.min(width.saturating_sub(row.line.width()) / 2);
+        if inset != 0 {
+            row.line.spans.insert(
+                0,
+                Span::styled(
+                    &CODE_INSET[..inset],
+                    Style::default().add_modifier(NON_COPYABLE_MODIFIER),
+                ),
+            );
+            row.indent(inset);
+        }
+    }
+    rows
 }
 
 fn block_header(
@@ -283,6 +329,7 @@ fn block_header(
         raw_line: Some(0),
         atomic: true,
         fill: true,
+        code_body: false,
         copy: None,
     });
 }
@@ -298,6 +345,7 @@ fn block_bottom_pad(unit: u64, theme: &Theme, out: &mut Vec<RenderLine>) {
         raw_line: None,
         atomic: true,
         fill: true,
+        code_body: false,
         copy: None,
     });
 }

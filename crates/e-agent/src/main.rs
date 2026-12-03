@@ -8,6 +8,7 @@ mod dsh;
 mod local_conversation;
 mod pi;
 mod transcript;
+mod worktrees;
 
 use anyhow::{bail, Context};
 use e_agent::storage::{ArtifactId, ConversationId, Store, TaskId};
@@ -69,7 +70,7 @@ async fn run() -> anyhow::Result<()> {
             bail!("resume accepts only an e conversation ID");
         }
         return pi::entry(
-            BackendId::Pi,
+            None,
             Vec::new(),
             state_dir,
             Some(ConversationId::parse(&id)?),
@@ -130,9 +131,13 @@ async fn run() -> anyhow::Result<()> {
             native.push(arg);
         }
     }
-    let agent = agent.as_deref().unwrap_or(BackendId::Pi.name());
-    let backend = BackendId::from_name(agent)
-        .with_context(|| format!("unknown backend `{agent}`\n\n{HELP}"))?;
+    let backend = agent
+        .as_deref()
+        .map(|agent| {
+            BackendId::from_name(agent)
+                .with_context(|| format!("unknown backend `{agent}`\n\n{HELP}"))
+        })
+        .transpose()?;
     match native.as_slice() {
         [flag] if flag == "--help" || flag == "-h" => {
             println!("{HELP}");

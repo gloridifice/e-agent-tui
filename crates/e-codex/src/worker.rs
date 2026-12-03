@@ -86,24 +86,51 @@ struct Actor {
     next_interaction: u64,
     command_approvals: bool,
     retired_turns: VecDeque<String>,
+    next_turn: u32,
 }
 
 struct Active {
     operation: OperationId,
+    turn: u64,
     rpc: Option<(Id, Instant)>,
     id: Option<String>,
     started: bool,
     deferred_interrupt: Option<OperationId>,
     completed: Option<TurnStatus>,
-    items: HashMap<String, ItemState>,
+    items: HashMap<String, Item>,
     output: HashMap<String, (String, bool)>,
     file_reviews: HashMap<String, Vec<ApprovalField>>,
 }
 
-#[derive(PartialEq, Eq)]
+struct Item {
+    step: u64,
+    state: ItemState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ItemState {
+    Observed,
     Started,
     Completed,
+}
+
+impl Active {
+    fn item(&mut self, id: &str) -> Result<&mut Item, RuntimeError> {
+        if !protocol::valid_id(id) {
+            return Err(fault("Invalid Codex item identity"));
+        }
+        let step = self.items.len() as u64 + 1;
+        match self.items.entry(id.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+            std::collections::hash_map::Entry::Vacant(entry) if step <= MAX_ITEMS as u64 => {
+                Ok(entry.insert(Item {
+                    step,
+                    state: ItemState::Observed,
+                }))
+            }
+            _ => Err(fault("Codex turn exceeded its item ledger bound")),
+        }
+    }
 }
 
 struct InterruptRpc {
@@ -141,6 +168,7 @@ impl Actor {
             next_interaction: 0,
             command_approvals,
             retired_turns: VecDeque::new(),
+            next_turn: 0,
         }
     }
 
@@ -198,6 +226,8 @@ impl Actor {
         } else {
             self.system_guidance.clone_from(&launch.system_guidance);
             if let Some(mcp) = &launch.host_mcp {
+                params["config"]["agents.enabled"] = json!(false);
+                params["config"]["features.multi_agent_v2"] = json!(false);
                 params["config"]["mcp_servers.e-agent"] = json!({
                     "url": mcp.url,
                     "tool_timeout_sec": 30,
@@ -513,8 +543,13 @@ impl Actor {
             }
             parts.push(json!({"type":"text","text":text,"textElements":[]}));
         }
+        self.next_turn = self
+            .next_turn
+            .checked_add(1)
+            .ok_or_else(|| fault("Codex turn identity limit"))?;
         self.active = Some(Active {
             operation,
+            turn: u64::from(self.next_turn),
             rpc: None,
             id: None,
             started: false,
@@ -766,25 +801,26 @@ impl Actor {
                     && self.active.as_ref().is_some_and(|a| a.completed.is_none())
                 {
                     match method {
-                        "item/agentMessage/delta" => {
-                            self.timeline(TimelineFact::AssistantChunk {
-                                text: delta.delta,
-                                reasoning: String::new(),
-                                turn: None,
-                                step: None,
-                                usage: None,
-                            })
-                            .await?
-                        }
-                        "item/reasoning/summaryTextDelta" => {
-                            self.timeline(TimelineFact::AssistantChunk {
-                                text: String::new(),
-                                reasoning: delta.delta,
-                                turn: None,
-                                step: None,
-                                usage: None,
-                            })
-                            .await?
+                        "item/agentMessage/delta" | "item/reasoning/summaryTextDelta" => {
+                            let active = self.active.as_mut().expect("owned turn");
+                            let turn = active.turn;
+                            let item = active.item(&delta.item_id)?;
+                            if item.state != ItemState::Completed {
+                                let step = item.step;
+                                let (text, reasoning) = if method == "item/agentMessage/delta" {
+                                    (delta.delta, String::new())
+                                } else {
+                                    (String::new(), delta.delta)
+                                };
+                                self.timeline(TimelineFact::AssistantChunk {
+                                    text,
+                                    reasoning,
+                                    turn: Some(turn),
+                                    step: Some(step),
+                                    usage: None,
+                                })
+                                .await?;
+                            }
                         }
                         _ => self.collect_output(delta),
                     }
@@ -827,7 +863,11 @@ impl Actor {
         if let Some(item_id) = item_id.filter(|id| {
             in_scope
                 && self.active.as_ref().is_some_and(|a| {
-                    a.completed.is_none() && a.items.get(*id) != Some(&ItemState::Completed)
+                    a.completed.is_none()
+                        && !a
+                            .items
+                            .get(*id)
+                            .is_some_and(|item| item.state == ItemState::Completed)
                 })
                 && self.pending.is_none()
                 && self.interrupt.is_none()
@@ -1012,7 +1052,10 @@ impl Actor {
         let Some(active) = self.active.as_mut() else {
             return;
         };
-        if active.items.get(&delta.item_id) != Some(&ItemState::Started)
+        if !active
+            .items
+            .get(&delta.item_id)
+            .is_some_and(|item| item.state == ItemState::Started)
             || (active.output.len() >= MAX_BUFFERED_TOOLS
                 && !active.output.contains_key(&delta.item_id))
         {
@@ -1034,16 +1077,20 @@ impl Actor {
         let id = item
             .get("id")
             .and_then(Value::as_str)
-            .filter(|id| !id.is_empty() && id.len() <= 256)
             .ok_or_else(|| fault("Invalid Codex item identity"))?;
-        if active.items.len() >= MAX_ITEMS && !active.items.contains_key(id) {
-            return Err(fault("Codex turn exceeded its item ledger bound"));
-        }
         let key = format!("{}:{id}", active.id.as_deref().unwrap_or_default());
-        let previous = active.items.get(id);
-        if previous == Some(&ItemState::Completed) || (!completed && previous.is_some()) {
+        let turn = active.turn;
+        let entry = active.item(id)?;
+        let previous = entry.state;
+        if previous == ItemState::Completed || (!completed && previous == ItemState::Started) {
             return Ok(());
         }
+        let step = entry.step;
+        entry.state = if completed {
+            ItemState::Completed
+        } else {
+            ItemState::Started
+        };
         if completed {
             active.file_reviews.remove(id);
         } else if active.file_reviews.len() < 8 {
@@ -1051,23 +1098,14 @@ impl Actor {
                 active.file_reviews.insert(id.into(), fields);
             }
         }
-        let call = previous
-            .is_none()
+        let call = (previous == ItemState::Observed)
             .then(|| protocol::tool_call(&item, key.clone()))
             .flatten();
-        active.items.insert(
-            id.to_owned(),
-            if completed {
-                ItemState::Completed
-            } else {
-                ItemState::Started
-            },
-        );
         let facts = if completed {
             let (tail, truncated) = active.output.remove(id).unwrap_or_default();
             [
                 call,
-                protocol::item_fact(&item)
+                protocol::item_fact(&item, Some(turn), step)
                     .or_else(|| protocol::tool_result(&item, key, &tail, truncated)),
             ]
         } else {

@@ -37,10 +37,21 @@ const MAX_OPEN_TOOLS: usize = 256;
 const MAX_PERMISSIONS: usize = 8;
 const NO_SETTLEMENT: &str = "Antigravity ACP did not verify that detached work has settled";
 
+fn bounded_chunk(text: &str, remaining: usize) -> String {
+    if text.len() <= remaining {
+        text.to_owned()
+    } else if let Some(limit) = remaining.checked_sub('…'.len_utf8()) {
+        bounded(text, limit)
+    } else {
+        text[..text.floor_char_boundary(remaining)].to_owned()
+    }
+}
+
 #[derive(Default)]
 struct Replay {
     messages: Vec<(bool, String)>,
     used: usize,
+    split: bool,
 }
 
 impl Replay {
@@ -48,6 +59,10 @@ impl Replay {
         let user = match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("user_message_chunk") => true,
             Some("agent_message_chunk") => false,
+            Some("tool_call") => {
+                self.split = true;
+                return;
+            }
             _ => return,
         };
         let Some(text) = update.get("content").and_then(wire::text) else {
@@ -56,9 +71,14 @@ impl Replay {
         if self.used >= MAX_TEXT || self.messages.len() >= 512 {
             return;
         }
-        let retained = bounded(text, MAX_TEXT - self.used);
-        self.used = self.used.saturating_add(retained.len());
-        if let Some((_, previous)) = self.messages.last_mut().filter(|(role, _)| *role == user) {
+        let retained = bounded_chunk(text, MAX_TEXT - self.used);
+        self.used += retained.len();
+        let split = std::mem::take(&mut self.split);
+        if let Some((_, previous)) = self
+            .messages
+            .last_mut()
+            .filter(|(role, _)| !split && *role == user)
+        {
             previous.push_str(&retained);
         } else {
             self.messages.push((user, retained));
@@ -77,6 +97,7 @@ struct Session {
     // ACP has no whole-session idle fence for observed detached work or loaded sessions.
     uncertain: bool,
     prompt: Option<Prompt>,
+    next_turn: u32,
     tools: HashMap<String, (String, ToolCapability)>,
     permissions: VecDeque<PendingPermission>,
     retired_permissions: VecDeque<Value>,
@@ -85,13 +106,39 @@ struct Session {
 
 struct Prompt {
     id: u64,
+    turn: u64,
+    step: u64,
     operation: OperationId,
     deadline: Instant,
     cancel: Option<OperationId>,
     user_text: Option<String>,
     carries_guidance: bool,
     text: String,
+    text_used: usize,
     thought: String,
+}
+
+impl Prompt {
+    fn finish_segment(&mut self, final_segment: bool) -> Option<TimelineFact> {
+        let reasoning = if final_segment {
+            std::mem::take(&mut self.thought)
+        } else {
+            String::new()
+        };
+        if self.text.is_empty() && reasoning.is_empty() {
+            return None;
+        }
+        let step = self.step;
+        self.step += 1;
+        Some(TimelineFact::AssistantMessage {
+            text: std::mem::take(&mut self.text),
+            reasoning,
+            content: Vec::new(),
+            turn: Some(self.turn),
+            step: Some(step),
+            usage: None,
+        })
+    }
 }
 
 struct PendingPermission {
@@ -294,6 +341,7 @@ async fn setup(
         guidance_delivered: append_guidance,
         uncertain: method != "session/new",
         prompt: None,
+        next_turn: 0,
         tools: HashMap::new(),
         permissions: VecDeque::new(),
         retired_permissions: VecDeque::new(),
@@ -333,7 +381,8 @@ async fn setup(
         let records = replay
             .messages
             .into_iter()
-            .map(|(user, text)| {
+            .enumerate()
+            .map(|(step, (user, text))| {
                 record(if user {
                     user_fact(text)
                 } else {
@@ -342,7 +391,7 @@ async fn setup(
                         reasoning: String::new(),
                         content: vec![],
                         turn: None,
-                        step: None,
+                        step: Some(step as u64),
                         usage: None,
                     }
                 })
@@ -890,6 +939,12 @@ impl Session {
                 carries_guidance = true;
             }
         }
+        self.next_turn = self.next_turn.checked_add(1).ok_or_else(|| {
+            error(
+                RuntimeErrorKind::Transport,
+                "Antigravity turn identity limit",
+            )
+        })?;
         let id = transport
             .request(
                 "session/prompt",
@@ -908,12 +963,15 @@ impl Session {
             })?;
         self.prompt = Some(Prompt {
             id,
+            turn: u64::from(self.next_turn),
+            step: 0,
             operation,
             deadline: Instant::now() + PROMPT_LIMIT,
             cancel: None,
             user_text: Some(display),
             carries_guidance,
             text: String::new(),
+            text_used: 0,
             thought: String::new(),
         });
         interaction(
@@ -1028,22 +1086,10 @@ impl Session {
             }
         };
         self.withdraw(transport, endpoint).await?;
-        let prompt = self.prompt.take().expect("matched prompt");
+        let mut prompt = self.prompt.take().expect("matched prompt");
         let operation = Some(prompt.operation);
-        if !prompt.text.is_empty() || !prompt.thought.is_empty() {
-            timeline(
-                endpoint,
-                operation,
-                TimelineFact::AssistantMessage {
-                    text: prompt.text,
-                    reasoning: prompt.thought,
-                    content: Vec::new(),
-                    turn: None,
-                    step: None,
-                    usage: None,
-                },
-            )
-            .await?;
+        if let Some(fact) = prompt.finish_segment(true) {
+            timeline(endpoint, operation, fact).await?;
         }
         self.uncertain |= !self.tools.is_empty();
         match outcome {
@@ -1194,26 +1240,29 @@ impl Session {
                 if operation.is_some() {
                     self.admit(endpoint).await?;
                 }
-                let text = if let Some(prompt) = self.prompt.as_mut() {
-                    let into = if kind == "agent_thought_chunk" {
-                        &mut prompt.thought
+                let (text, turn, step) = if let Some(prompt) = self.prompt.as_mut() {
+                    let text = if kind == "agent_thought_chunk" {
+                        let text = bounded_chunk(text, MAX_TEXT - prompt.thought.len());
+                        prompt.thought.push_str(&text);
+                        text
                     } else {
-                        &mut prompt.text
+                        let text = bounded_chunk(text, MAX_TEXT - prompt.text_used);
+                        prompt.text_used += text.len();
+                        prompt.text.push_str(&text);
+                        text
                     };
-                    if into.len() >= MAX_TEXT {
-                        return Ok(());
-                    }
-                    let text = bounded(text, MAX_TEXT - into.len());
-                    into.push_str(&text);
-                    text
+                    (text, prompt.turn, prompt.step)
                 } else {
                     if !self.uncertain {
                         self.uncertain = true;
                         self.publish_uncertainty(endpoint, None).await?;
                         self.publish_status(endpoint, None).await?;
                     }
-                    bounded(text, MAX_TEXT)
+                    (bounded_chunk(text, MAX_TEXT), 0, 0)
                 };
+                if text.is_empty() {
+                    return Ok(());
+                }
                 let (text, reasoning) = if kind == "agent_thought_chunk" {
                     (String::new(), text)
                 } else {
@@ -1225,8 +1274,8 @@ impl Session {
                     TimelineFact::AssistantChunk {
                         text,
                         reasoning,
-                        turn: None,
-                        step: None,
+                        turn: Some(turn),
+                        step: Some(step),
                         usage: None,
                     },
                 )
@@ -1356,6 +1405,15 @@ impl Session {
             Some("failed") => Some(ActivityState::Failure),
             _ => None,
         };
+        if !self.tools.contains_key(id) {
+            if let Some(fact) = self
+                .prompt
+                .as_mut()
+                .and_then(|prompt| prompt.finish_segment(false))
+            {
+                timeline(endpoint, operation, fact).await?;
+            }
+        }
         if let Some(state) = terminal {
             if self.tools.remove(id).is_none() {
                 timeline(

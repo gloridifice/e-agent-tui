@@ -149,6 +149,7 @@ impl<T> SessionWorkspace<T> {
     pub fn begin_side(
         &mut self,
         kind: SideSessionKind,
+        value: T,
     ) -> Result<SideCreation, SessionWorkspaceError> {
         if self.side.is_some() {
             return Err(SessionWorkspaceError::SideAlreadyOpen);
@@ -166,28 +167,16 @@ impl<T> SessionWorkspace<T> {
             kind,
         };
         self.pending = Some(creation);
-        Ok(creation)
-    }
-
-    /// A rejected candidate is returned so its owner can shut down external resources.
-    pub fn finish_side(&mut self, creation: SideCreation, value: T) -> Result<SessionId, T> {
-        if self.pending != Some(creation)
-            || self.side.is_some()
-            || self.get(creation.source).is_none()
-        {
-            return Err(value);
-        }
-        self.pending = None;
         self.side = Some(SessionSlot {
             id: creation.session,
             value,
         });
         self.focused = creation.session;
         self.split = Default::default();
-        Ok(creation.session)
+        Ok(creation)
     }
 
-    pub fn cancel_side(&mut self, creation: SideCreation) -> bool {
+    pub fn settle_side(&mut self, creation: SideCreation) -> bool {
         if self.pending != Some(creation) {
             return false;
         }

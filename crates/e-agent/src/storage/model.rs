@@ -78,10 +78,24 @@ pub struct ResumeSummary {
     pub activity_unix_ms: Option<i64>,
 }
 
+#[derive(Clone, Debug)]
+pub struct GitProject {
+    pub main: PathBuf,
+    pub common_dir: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct GitCheckout {
+    pub project: GitProject,
+    pub root: PathBuf,
+}
+
 #[derive(Debug)]
 pub struct ConversationInfo {
     pub id: ConversationId,
     pub workspace: PathBuf,
+    pub checkout: Option<GitCheckout>,
+    pub previous_workspace: Option<PathBuf>,
     pub title: String,
     pub active_binding: Option<BindingId>,
 }
@@ -216,6 +230,24 @@ pub struct Delivery {
     pub binding: BindingId,
     pub kind: DeliveryKind,
     pub state: DeliveryState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsedModel {
+    pub backend: e_runtime::BackendId,
+    pub provider: String,
+    pub model: String,
+}
+
+impl UsedModel {
+    pub(super) fn validate(&self) -> Result<()> {
+        label(&self.provider, 256)?;
+        label(&self.model, 512)?;
+        if self.provider.trim().is_empty() || self.model.trim().is_empty() {
+            return Err(Error::Invalid("provider and model must not be blank"));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn label(s: &str, max: usize) -> Result<()> {

@@ -64,14 +64,15 @@ impl LaunchPlan {
         seeded: bool,
     ) -> anyhow::Result<Self> {
         use sha2::{Digest, Sha256};
-        let lease = &slot.local.lease;
+        slot.local().ensure_workspace().await?;
+        let lease = &slot.local().lease;
         anyhow::ensure!(lease.unsettled(None).await?.is_empty(), "Unsettled native delivery. Inspect `eagent history pending <e-id>` after closing; do not replay uncertain input");
         let watermark = lease.watermark().await?;
         anyhow::ensure!(
             backend != BackendId::Dsh || watermark == Watermark::default(),
             "DSH does not support an application history handoff; open a separate conversation"
         );
-        let cwd = slot.local.cwd.canonicalize()?;
+        let cwd = slot.local().cwd.canonicalize()?;
         let executable = options.native_launch(backend, &cwd);
         let profile = match backend {
             BackendId::Pi => serde_json::json!([
@@ -249,14 +250,14 @@ impl Conversation {
             self.frontend == e_tui::FrontendKind::Pi && self.command_port.pi_branch_pending(),
             "Unexpected native session replacement; reopen the e conversation to recover"
         );
-        self.local.confirm_attachment(attached)?;
+        self.local().confirm_attachment(attached)?;
         let epoch = self.allocate_epoch()?;
         let plan = self
             .active_plan
             .as_ref()
             .context("Missing launch reservation")?;
         let log = crate::transcript::LiveTranscript::attach(
-            self.local.lease.clone(),
+            self.local().lease.clone(),
             self.frontend,
             attached,
             None,
@@ -265,7 +266,7 @@ impl Conversation {
             None,
         )
         .await?;
-        if let Some(native) = plan.pi_native(&self.local.cwd, &attached.id) {
+        if let Some(native) = plan.pi_native(&self.local().cwd, &attached.id) {
             log.save_native(native).await?;
         }
         *self.command_port.transcript() = Some(log);
@@ -295,7 +296,7 @@ impl Conversation {
         &self,
         plan: &LaunchPlan,
     ) -> anyhow::Result<Option<crate::transcript::ContextReference>> {
-        let lease = &self.local.lease;
+        let lease = &self.local().lease;
         let after = match &plan.reuse {
             Some((id, _)) => lease.covered(id.clone()).await?,
             None => Watermark::default(),
@@ -318,7 +319,7 @@ impl Conversation {
         continuation: Option<NativeContinuation>,
         context: Option<crate::transcript::ContextReference>,
     ) -> anyhow::Result<crate::transcript::LiveTranscript> {
-        let lease = &self.local.lease;
+        let lease = &self.local().lease;
         anyhow::ensure!(
             lease.watermark().await? == plan.watermark && lease.unsettled(None).await?.is_empty(),
             "Source history or delivery changed while preparing the agent; retry when idle"
@@ -337,7 +338,7 @@ impl Conversation {
 
     async fn task_switch_barrier(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.local.lease.has_unsettled_tasks().await?,
+            !self.local().lease.has_unsettled_tasks().await?,
             "Unsettled application tasks or results block switching; inspect /tasks"
         );
         Ok(())
@@ -376,6 +377,122 @@ impl Conversation {
             "Wait for current work, queues, approvals, shell and child tasks to settle before switching");
         anyhow::ensure!(self.command_port.transcript().as_ref().is_some_and(|log| log.switch_ready()), "Native delivery is unsettled; close and inspect `eagent history pending <e-id>` if acceptance is uncertain");
         Ok(())
+    }
+
+    pub(super) async fn worktree_command(
+        &mut self,
+        selector: &str,
+        side_preparing: bool,
+        cleanup: &mut tokio::task::JoinSet<WorkerCleanup>,
+    ) -> anyhow::Result<String> {
+        use crate::worktrees;
+        let local = self.local();
+        let checkout = local
+            .checkout
+            .as_ref()
+            .context("This conversation has no saved Git project")?;
+        if selector.is_empty() {
+            return worktrees::describe(&checkout.project, &checkout.root, &local.cwd).await;
+        }
+        let selector = selector
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .unwrap_or(selector);
+        let target = worktrees::resolve(&checkout.project, selector).await?;
+        if worktrees::same_path(&target, &local.cwd) {
+            self.state.lock().unwrap().workspace_unavailable = false;
+            return Ok(format!("Already in {}", target.display()));
+        }
+        let (backend, route) = {
+            let state = self.state.lock().unwrap();
+            anyhow::ensure!(
+                !side_preparing
+                    && !state.starting_backend
+                    && !state.awaiting_first_admission
+                    && state.first_send.is_none()
+                    && !state.session.working
+                    && state.shell.active.is_none()
+                    && !state.has_active_command()
+                    && !state.is_compacting()
+                    && !state.session.interrupt_pending
+                    && state.pending_submissions.is_empty()
+                    && state.interaction.queue.is_empty()
+                    && state.session.macro_execution.is_none()
+                    && state.interaction.approval.is_none()
+                    && state.interaction.question.is_none()
+                    && self.candidate.is_none(),
+                "Wait for current work to settle before switching worktrees"
+            );
+            let backend = state.pending_backend.unwrap_or_else(|| {
+                BackendId::from_name(self.frontend.label()).expect("registered frontend")
+            });
+            let route = if state.pending_backend.is_some() {
+                local.pending_route.clone()
+            } else {
+                state.catalogs.current_model.clone()
+            };
+            (backend, route)
+        };
+        anyhow::ensure!(
+            self.first_admission.is_none()
+                && self.first_send.is_none()
+                && self.first_files.is_none(),
+            "Wait for the initial submission to settle before switching worktrees"
+        );
+        if self.worker.is_some() && !self.failed {
+            anyhow::ensure!(backend != BackendId::Dsh,
+                "An attached DSH session cannot move its remote workspace; open a separate e conversation");
+            self.idle_source_barrier(side_preparing)?;
+        }
+        self.task_switch_barrier().await?;
+        anyhow::ensure!(self.local().lease.unsettled(None).await?.is_empty(),
+            "Unsettled native delivery blocks switching worktrees; inspect `eagent history pending <e-id>` after closing");
+
+        let old = self.local().cwd.clone();
+        self.local_mut().switch_workspace(target.clone()).await?;
+        let local = self.local_mut();
+        local.agent = backend;
+        local.pending_route = route.clone();
+        self.bridge = None;
+        self.delegation.drop_receiver();
+        if let Some(worker) = self.worker.take() {
+            retire(worker, cleanup);
+        }
+        self.command_port = crate::command_port::CommandPort::detached();
+        self.ready = false;
+        self.failed = false;
+        self.failure = None;
+        self.active_plan = None;
+        self.continuation = None;
+        self.availability = None;
+        self.model_aliases = None;
+        self.startup.clear();
+        let mut state = self.state.lock().unwrap();
+        state.catalogs = Default::default();
+        state.pending_backend = Some(backend);
+        state.set_pending_model_route(route.map(|route| e_tui::model_picker::ModelRouteIntent {
+            backend,
+            target: e_tui::model_picker::ModelRouteTarget::Exact(route),
+        }));
+        state.workspace_unavailable = false;
+        state.session.session_id = None;
+        state.session.delegation = None;
+        state.session.cost_usd = None;
+        state.side_session_failed = false;
+        state.side_sessions_available = false;
+        state.mcp_available = false;
+        state.mcp_reload_required = false;
+        let cwd = target.to_string_lossy().into_owned();
+        state.interaction.input.sync_path_workspace(&cwd);
+        state.session.session_cwd = Some(cwd);
+        state.preview.select(None);
+        state.preview.cache = Default::default();
+        drop(state);
+        Ok(format!(
+            "Workspace: {} → {}",
+            old.display(),
+            target.display()
+        ))
     }
 
     pub(super) async fn select_route(
@@ -418,7 +535,7 @@ impl Conversation {
         }
         if pending {
             self.task_switch_barrier().await?;
-            anyhow::ensure!(self.local.lease.unsettled(None).await?.is_empty(),
+            anyhow::ensure!(self.local().lease.unsettled(None).await?.is_empty(),
                 "Unsettled native delivery. Inspect `eagent history pending <e-id>` after closing; do not replay uncertain input");
             if self.failed {
                 anyhow::ensure!(
@@ -435,12 +552,14 @@ impl Conversation {
                 self.failed = false;
             }
             self.frontend = target.into();
+            let local = self.local_mut();
+            local.pending_route = route;
+            local.resolve_startup_effort = false;
             let mut state = self.state.lock().unwrap();
             state.frontend = target.into();
             state.config = config.for_backend(target.name());
             state.pending_backend = Some(target);
             state.set_pending_model_route(Some(intent));
-            self.local.pending_route = route;
             self.ports.set_frontend(self.frontend, &mut state)?;
             return Ok(());
         }

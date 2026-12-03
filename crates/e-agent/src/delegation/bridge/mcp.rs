@@ -76,6 +76,10 @@ struct EmptyArgs {}
 struct DelegateArgs {
     agent: String,
     prompt: String,
+    cwd: Option<String>,
+    worktree: Option<String>,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -100,8 +104,8 @@ fn tool_call(params: &Value, id: &Value) -> Result<Action, &'static str> {
             Ok(Action::Capabilities)
         }
         "e_delegate" => {
-            let DelegateArgs { agent, prompt } = serde_json::from_value(args)
-                .map_err(|_| "e_delegate requires agent and prompt strings")?;
+            let DelegateArgs { agent, prompt, cwd, worktree, model, reasoning_effort } = serde_json::from_value(args)
+                .map_err(|_| "e_delegate requires agent and prompt strings; worktree, cwd, model and reasoning_effort are optional strings")?;
             // The coordinator owns target qualification and its actionable rejection reasons.
             let call_id = id.to_string();
             if call_id.len() > 512 {
@@ -110,6 +114,10 @@ fn tool_call(params: &Value, id: &Value) -> Result<Action, &'static str> {
             Ok(Action::Delegate {
                 agent,
                 prompt,
+                cwd,
+                worktree,
+                model,
+                reasoning_effort,
                 call_id,
             })
         }
@@ -136,7 +144,14 @@ fn tools() -> [Value; 4] {
     let task = json!({"task_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}});
     [
         tool("e_capabilities", "Report available application delegation targets, their limits, and active task capacity.", json!({}), &[]),
-        tool("e_delegate", "Start an ephemeral read-only Codex or Pi task with a self-contained brief. Returns immediately; completion arrives as a follow-up.", json!({"agent": {"type": "string", "enum": ["codex", "pi"]}, "prompt": {"type": "string", "minLength": 1, "maxLength": MAX_SUMMARY_BYTES}}), &["agent", "prompt"]),
+        tool("e_delegate", "Start a fresh native agent session with a self-contained brief. Returns immediately; completion arrives as a follow-up.", json!({
+            "agent": {"type": "string", "enum": ["codex", "pi", "antigravity"]},
+            "prompt": {"type": "string", "minLength": 1, "maxLength": MAX_SUMMARY_BYTES},
+            "worktree": {"type": "string", "description": "Existing worktree of the parent's Git project, by exact directory name or absolute path. Omit to inherit the parent's execution directory. Does not create a worktree."},
+            "cwd": {"type": "string", "description": "Compatibility option: path to an existing worktree root of the parent's Git project, absolute or relative to the parent cwd. Do not combine with worktree."},
+            "model": {"type": "string", "description": "Exact provider/model-id for the target agent. Defaults to the target's native selection."},
+            "reasoning_effort": {"type": "string", "description": "Native reasoning effort for the specified model, where supported."}
+        }), &["agent", "prompt"]),
         tool("e_task_status", "Inspect an application task by ID without consuming its result. Do not poll.", task.clone(), &["task_id"]),
         tool("e_task_cancel", "Request interruption of an application task by ID. The settled outcome arrives as a follow-up.", task, &["task_id"]),
     ]

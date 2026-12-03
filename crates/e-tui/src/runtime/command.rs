@@ -25,6 +25,7 @@ use crate::{
     },
     i18n::{tr, tr_args, Language},
     input_page::InputPageSession,
+    model_picker::{ModelRouteIntent, ModelRouteTarget},
     settings, ThemeFile,
 };
 
@@ -272,6 +273,46 @@ fn resolve_effort_reference(
     ))
 }
 
+fn application_effort(
+    app: &mut RuntimeState,
+    reference: &str,
+    language: Language,
+    input_page: &mut Option<InputPageSession>,
+) {
+    if reference.is_empty() {
+        *input_page = app.open_effort_picker();
+        return;
+    }
+    if reference.split_whitespace().count() != 1 {
+        app.push_error_message(tr(language, "command.effort.usage"));
+        return;
+    }
+    let (backend, route, reasoning) = match app.effort_route() {
+        Ok(value) => value,
+        Err(key) => {
+            app.push_error_message(tr(language, key));
+            return;
+        }
+    };
+    if let Some(level) = reasoning
+        .efforts
+        .iter()
+        .find(|level| level.id.eq_ignore_ascii_case(reference))
+    {
+        let route = ModelSelection {
+            reasoning_effort: Some(level.id.clone()),
+            ..route.clone()
+        };
+        app.request_effort_route(backend, route);
+    } else {
+        app.push_error_message(tr_args(
+            language,
+            "command.effort.not_found",
+            &[("reference", reference.to_owned())],
+        ));
+    }
+}
+
 fn new_command_line(raw_input: &str, default_mode: &str) -> Option<String> {
     let mode = raw_input.trim();
     if mode.is_empty() {
@@ -314,6 +355,15 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
             *context.input_page = Some(app.open_model_picker());
             return outcome;
         }
+        if app.application_conversation && name == "effort" {
+            application_effort(
+                &mut app,
+                raw_input.trim(),
+                context.language,
+                context.input_page,
+            );
+            return outcome;
+        }
         if app.pending_backend.is_some() {
             if name == "reload" {
                 outcome.reload_config = true;
@@ -326,6 +376,7 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
                     | "history"
                     | "tasks"
                     | "delegate"
+                    | "worktree"
                     | "settings"
                     | "theme"
                     | "econfig"
@@ -583,30 +634,47 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
                         );
                     }
                 } else {
-                    let selection = ModelSelection {
-                        provider: provider.id.clone(),
-                        model: model.id.clone(),
-                        reasoning_effort: crate::catalog::configured_model_effort(
-                            &context.config.model_default_efforts,
-                            &provider.id,
-                            model,
-                        ),
-                    };
                     if application {
-                        use crate::model_picker::{ModelRouteIntent, ModelRouteTarget};
-                        context
-                            .state
-                            .lock()
-                            .unwrap()
-                            .request_model_route(ModelRouteIntent {
-                                backend: frontend.backend(),
-                                target: ModelRouteTarget::Exact(selection),
+                        let mut app = context.state.lock().unwrap();
+                        if app.catalogs.current_model.as_ref().is_some_and(|current| {
+                            current.provider == provider.id && current.model == model.id
+                        }) {
+                            return outcome;
+                        }
+                        let backend = frontend.backend();
+                        let effort = context
+                            .config
+                            .model_selection_effort(backend, &provider.id, model)
+                            .or_else(|| {
+                                let discovered =
+                                    app.discovered_model(backend, &provider.id, &model.id)?;
+                                let default =
+                                    discovered.reasoning.as_ref()?.default_effort.as_ref()?;
+                                model
+                                    .reasoning
+                                    .as_ref()?
+                                    .efforts
+                                    .iter()
+                                    .any(|level| &level.id == default)
+                                    .then(|| default.clone())
                             });
+                        app.request_model_route(ModelRouteIntent {
+                            backend,
+                            target: ModelRouteTarget::Exact(ModelSelection {
+                                provider: provider.id.clone(),
+                                model: model.id.clone(),
+                                reasoning_effort: effort,
+                            }),
+                        });
                     } else {
                         outcome.outbound.push(AgentRequest::ModelSet {
-                            provider: selection.provider,
-                            model: selection.model,
-                            reasoning_effort: selection.reasoning_effort,
+                            provider: provider.id.clone(),
+                            model: model.id.clone(),
+                            reasoning_effort: crate::catalog::configured_model_effort(
+                                &context.config.model_default_efforts,
+                                &provider.id,
+                                model,
+                            ),
                         });
                     }
                 }
@@ -786,6 +854,15 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
                         .push_back(command),
                     Err(message) => push_error(context.state, message),
                 }
+            }
+        }
+        CommandAction::Worktree => {
+            let mut app = context.state.lock().unwrap();
+            if app.application_conversation {
+                app.worktree_command = Some(raw_input.trim().into());
+            } else {
+                app.push_error_message(tr(context.language, "command.worktree.unavailable"));
+                outcome.restore_input = true;
             }
         }
         CommandAction::Tasks => {

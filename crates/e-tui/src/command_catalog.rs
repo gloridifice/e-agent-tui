@@ -49,6 +49,7 @@ pub enum CommandAction {
     Side,
     Tasks,
     Delegate,
+    Worktree,
     Quit,
 }
 
@@ -211,6 +212,13 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         default_subcommand: Some(FixedSubcommandAction::HistoryShow),
     },
     command!("tasks", "command.tasks.description", None, None, Tasks),
+    command!(
+        "worktree",
+        "command.worktree.description",
+        None,
+        None,
+        Worktree
+    ),
     command!(
         "delegate",
         "command.delegate.description",

@@ -119,14 +119,16 @@ pub(super) fn render_help_modal(
         &mut units,
     )
     .into_iter()
-    .map(|line| {
-        if line.fill {
-            line.line.patch_style(theme.markdown.code_block_bg.style())
-        } else {
-            line.line
+    .flat_map(|render_line| {
+        let width = usize::from(content.width);
+        let mut line = render_line.line.clone();
+        if render_line.fill {
+            line = line.patch_style(theme.markdown.code_block_bg.style());
         }
+        crate::render::RenderLine::layout_rows(Some(&render_line), line, width)
+            .flat_map(move |row| row.wrap(width))
+            .map(|row| row.line)
     })
-    .flat_map(|line| crate::transcript_layout::wrap_line(line, usize::from(content.width)))
     .collect::<Vec<_>>();
 
     let offset = if let Some(scroll) = scroll {

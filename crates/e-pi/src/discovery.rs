@@ -57,7 +57,7 @@ async fn probe(options: &PiLaunchOptions) -> Result<Vec<ModelProvider>, RuntimeE
         _ => return Err(unsupported()),
     };
     let mut child = Command::new(node)
-        .args(["--max-old-space-size=128", "--input-type=module", "-e", HELPER, "--", kind])
+        .args(["--max-old-space-size=128", "--experimental-import-meta-resolve", "--input-type=module", "-e", HELPER, "--", kind])
         .arg(entry)
         .current_dir(&options.cwd)
         .env("PI_OFFLINE", "1")
@@ -91,7 +91,7 @@ async fn probe(options: &PiLaunchOptions) -> Result<Vec<ModelProvider>, RuntimeE
         return Err(failure("Pi model discovery helper failed"));
     }
     match serde_json::from_slice(&bytes).map_err(|_| failure("Pi model discovery returned invalid metadata"))? {
-        Reply::Models { models } => Ok(normalize_model_providers(&models, None)),
+        Reply::Models { models } => Ok(normalize_model_providers(&models)),
         Reply::Unsupported => Err(unsupported()),
         Reply::InvalidConfig => Err(rejected("Pi could not read its local model or authentication configuration")),
         Reply::NoModels => Err(rejected("No models with configured authentication in Pi's local catalog; remote or extension-only models cannot be discovered before attachment")),

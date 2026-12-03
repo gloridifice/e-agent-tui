@@ -27,6 +27,22 @@ fn submit_prompt(
 ) {
     let (target, delivery) = {
         let mut app = state.lock().unwrap();
+        if app.side_session_opening {
+            if matches!(prompt.parts.first(), Some(crate::PromptPart::Text(text)) if text.starts_with("//"))
+            {
+                let language = app.config.language;
+                app.push_error_message(tr(language, "model_prefix.loading"));
+                outcome.restore_prompt = Some(prompt);
+            } else {
+                queue.push(prompt, PromptDelivery::AfterTurn);
+            }
+            return;
+        }
+        if app.side_session_failed {
+            app.push_error_message("Side session did not start; the draft was not sent");
+            outcome.restore_prompt = Some(prompt);
+            return;
+        }
         if app.frontend.has_legacy_controls() {
             (super::model::prefixed_prompt(&app, &prompt), delivery)
         } else {
@@ -197,12 +213,20 @@ pub(super) fn apply_input_action(
             original,
             after_turn,
         } => {
-            if !state.lock().unwrap().frontend.has_legacy_controls() {
-                state.lock().unwrap().push_error_message(
-                    "Prompt macro Records are not available on the active backend",
-                );
-                outcome.restore_prompt = Some(original);
-                return outcome;
+            {
+                let mut app = state.lock().unwrap();
+                let unavailable = if app.side_session_opening || app.side_session_failed {
+                    Some("Prompt macros require a ready side session")
+                } else if !app.frontend.has_legacy_controls() {
+                    Some("Prompt macro Records are not available on the active backend")
+                } else {
+                    None
+                };
+                if let Some(reason) = unavailable {
+                    app.push_error_message(reason);
+                    outcome.restore_prompt = Some(original);
+                    return outcome;
+                }
             }
             let compatible = crate::runtime::command::temporary_route_compatible(&entry.prompt);
             let overrides = entry.model.is_some() || entry.effort.is_some();
@@ -332,7 +356,9 @@ pub(super) fn apply_input_action(
         }
         InputAction::Shell { command, original } => {
             let mut app = state.lock().unwrap();
-            let error = if original.has_images() {
+            let error = if app.workspace_unavailable {
+                Some("command.worktree.workspace_unavailable")
+            } else if original.has_images() {
                 Some("terminal.command_no_images")
             } else if command.trim().is_empty() {
                 Some("shell.empty")
@@ -479,6 +505,9 @@ pub(super) fn apply_input_page_key(
             }
             PageEffect::SelectModelRoute(route) => {
                 state.lock().unwrap().request_model_route(route);
+            }
+            PageEffect::SelectEffort(backend, route) => {
+                state.lock().unwrap().request_effort_route(backend, route);
             }
             PageEffect::WriteClipboard(value) => effects.push(UiAction::WriteClipboard(value)),
             PageEffect::ConfigChanged => {

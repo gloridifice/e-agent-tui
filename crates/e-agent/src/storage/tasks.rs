@@ -8,8 +8,8 @@ use rusqlite::{
 use serde::Serialize;
 
 use super::{
-    label, BindingId, Conversation, ConversationId, Error, Result, RunId, Store, TaskId,
-    MAX_SUMMARY_BYTES, PAGE_SIZE,
+    label, workspace_path, BindingId, Conversation, ConversationId, Error, Result, RunId, Store,
+    TaskId, MAX_SUMMARY_BYTES, PAGE_SIZE,
 };
 
 pub const ACTIVE_TASK_LIMIT: i64 = 3;
@@ -78,6 +78,7 @@ pub struct AppTask {
     pub created_unix_ms: i64,
     pub updated_unix_ms: i64,
     pub dismissed_unix_ms: Option<i64>,
+    pub workspace: Option<String>,
 }
 
 pub struct TaskAdmission {
@@ -87,6 +88,7 @@ pub struct TaskAdmission {
     pub parent_run: Option<RunId>,
     pub target_agent: String,
     pub prompt_summary: String,
+    pub workspace: PathBuf,
 }
 
 impl Store {
@@ -98,12 +100,14 @@ impl Store {
     ) -> Result<Vec<AppTask>> {
         tokio::task::spawn_blocking(move || {
             let (db, version) = super::Database::open_read_only(root)?;
-            db.active(&id)?;
+            db.sql.query_row("SELECT 1 FROM conversations WHERE id = ? AND deleted = 0", [&id], |_| Ok(()))
+                .optional()?.ok_or(Error::Missing("conversation not found or pending deletion"))?;
             if version < 5 {
                 return Ok(Vec::new());
             }
+            let workspace = if version >= 7 { "workspace" } else { "NULL" };
             let mut query = db.sql.prepare(&format!(
-                "SELECT {COLUMNS} FROM app_tasks WHERE conversation = ? AND id > ? ORDER BY id LIMIT ?"
+                "SELECT {COLUMNS}, {workspace} FROM app_tasks WHERE conversation = ? AND id > ? ORDER BY id LIMIT ?"
             ))?;
             let rows = query.query_map(params![id, after.as_ref().map_or("", TaskId::as_str), PAGE_SIZE as i64], task_row)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -130,7 +134,7 @@ impl Conversation {
     pub async fn tasks(&self) -> Result<Vec<AppTask>> {
         self.request(|db, id| {
             let mut query = db.sql.prepare(&format!(
-                "SELECT {COLUMNS} FROM app_tasks WHERE conversation = ?
+                "SELECT {COLUMNS}, workspace FROM app_tasks WHERE conversation = ?
                  ORDER BY ({BLOCKING}) DESC, created_unix_ms DESC, id LIMIT ?"
             ))?;
             let rows = query.query_map(params![id, PAGE_SIZE as i64], task_row)?;
@@ -144,7 +148,7 @@ impl Conversation {
             Ok(db
                 .sql
                 .query_row(
-                    &format!("SELECT {COLUMNS} FROM app_tasks WHERE conversation = ? AND id = ?"),
+                    &format!("SELECT {COLUMNS}, workspace FROM app_tasks WHERE conversation = ? AND id = ?"),
                     params![id, task],
                     task_row,
                 )
@@ -160,7 +164,7 @@ impl Conversation {
     ) -> Result<Option<AppTask>> {
         self.request(move |db, id| {
             Ok(db.sql.query_row(
-                &format!("SELECT {COLUMNS} FROM app_tasks WHERE conversation = ? AND parent_binding = ?
+                &format!("SELECT {COLUMNS}, workspace FROM app_tasks WHERE conversation = ? AND parent_binding = ?
                     AND parent_epoch = ? AND child_state IN ('Completed', 'Failed', 'Cancelled')
                     AND delivery_state = 'Pending' AND dismissed_unix_ms IS NULL
                     ORDER BY updated_unix_ms, id LIMIT 1"),
@@ -191,6 +195,7 @@ impl Conversation {
     /// qualification, authorization and worker lifespan.
     pub async fn queue_task(&self, entry: TaskAdmission) -> Result<()> {
         label(&entry.target_agent, 256)?;
+        let workspace = workspace_path(&entry.workspace)?;
         if entry.parent_epoch <= 0
             || entry.prompt_summary.trim().is_empty()
             || entry.prompt_summary.len() > MAX_SUMMARY_BYTES
@@ -214,11 +219,11 @@ impl Conversation {
             }
             tx.execute(
                 "INSERT INTO app_tasks (id, conversation, parent_binding, parent_epoch, parent_run,
-                    target_agent, depth, child_state, delivery_state, prompt_summary, created_unix_ms, updated_unix_ms)
-                 VALUES (?, ?, ?, ?, ?, ?, 1, 'Queued', 'Pending', ?,
+                    target_agent, depth, child_state, delivery_state, prompt_summary, workspace, created_unix_ms, updated_unix_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, 1, 'Queued', 'Pending', ?, ?,
                     CAST(unixepoch('subsec') * 1000 AS INTEGER), CAST(unixepoch('subsec') * 1000 AS INTEGER))",
                 params![entry.id, id, entry.parent_binding, entry.parent_epoch, entry.parent_run,
-                    entry.target_agent, entry.prompt_summary],
+                    entry.target_agent, entry.prompt_summary, workspace],
             )?;
             tx.commit()?;
             Ok(())
@@ -324,5 +329,6 @@ fn task_row(row: &Row<'_>) -> rusqlite::Result<AppTask> {
         created_unix_ms: row.get(12)?,
         updated_unix_ms: row.get(13)?,
         dismissed_unix_ms: row.get(14)?,
+        workspace: row.get(15)?,
     })
 }

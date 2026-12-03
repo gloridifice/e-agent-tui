@@ -7,6 +7,7 @@ pub mod shell;
 pub mod tips;
 
 mod platform_input;
+mod startup_model;
 mod workspace_runner;
 use workspace_runner::run_frontend;
 
@@ -243,12 +244,18 @@ struct LaunchOptions {
 }
 
 pub(crate) async fn entry(
-    backend: e_runtime::BackendId,
+    backend_override: Option<e_runtime::BackendId>,
     args: Vec<String>,
     state_dir: Option<PathBuf>,
     resume: Option<e_agent::storage::ConversationId>,
 ) -> anyhow::Result<()> {
     use e_runtime::BackendId;
+    let backend = backend_override.unwrap_or(BackendId::Pi);
+    let required_backend = backend_override.or_else(|| match args.as_slice() {
+        [] => None,
+        [flag, _] if flag == "--cwd" => None,
+        _ => Some(backend),
+    });
     let mut options = LaunchOptions {
         pi: PiLaunchOptions::for_cwd(if resume.is_some() {
             PathBuf::new()
@@ -270,15 +277,24 @@ pub(crate) async fn entry(
         }
     }
     let store = e_agent::storage::Store::open(state_dir).await?;
-    let local = crate::local_conversation::LocalConversation::open(
+    let config = config::load();
+    let preferred = if resume.is_none() {
+        startup_model::choose(&store, &config, required_backend).await?
+    } else {
+        None
+    };
+    let mut local = crate::local_conversation::LocalConversation::open(
         &store,
         resume,
         options.pi.cwd.clone(),
         backend,
     )
     .await?;
+    if let Some(preferred) = preferred {
+        local.set_startup_model(preferred);
+    }
     options.pi.cwd = local.cwd.clone();
-    run_frontend(options, local, store).await
+    run_frontend(options, local, store, config).await
 }
 
 #[cfg(test)]

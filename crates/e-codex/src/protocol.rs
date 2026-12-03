@@ -196,7 +196,7 @@ pub(crate) struct Delta {
     pub delta: String,
 }
 
-pub(crate) fn item_fact(item: &Value) -> Option<TimelineFact> {
+pub(crate) fn item_fact(item: &Value, turn: Option<u64>, step: u64) -> Option<TimelineFact> {
     match item.get("type")?.as_str()? {
         "userMessage" => {
             let content: Vec<_> = item
@@ -234,8 +234,8 @@ pub(crate) fn item_fact(item: &Value) -> Option<TimelineFact> {
                 content: vec![ContentBlock::Text(text.clone())],
                 text,
                 reasoning: String::new(),
-                turn: None,
-                step: None,
+                turn,
+                step: Some(step),
                 usage: None,
             })
         }

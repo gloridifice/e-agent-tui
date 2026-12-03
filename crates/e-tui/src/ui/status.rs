@@ -75,10 +75,12 @@ pub(super) fn render_input_header(
         });
     let mut left_spans = indicator;
     let pending = state.pending_model_target();
-    let connection = state.session.session_id.is_none().then(|| {
+    let connection = (state.session.session_id.is_none() || state.side_session_failed).then(|| {
         crate::i18n::tr(
             state.config.language,
-            if state.pending_backend.is_some() && !state.starting_backend {
+            if state.side_session_failed {
+                "status.side_failed"
+            } else if state.pending_backend.is_some() && !state.starting_backend {
                 "status.detached"
             } else {
                 "common.loading"

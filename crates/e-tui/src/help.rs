@@ -150,6 +150,7 @@ pub(crate) fn markdown(config: &crate::Config) -> String {
         "help.section.pages",
         &[
             (Scope::Page, Some("help.context.page")),
+            (Scope::PageModel, Some("help.context.model_picker")),
             (Scope::PageEdit, Some("help.context.page_edit")),
             (Scope::PageChoice, Some("help.context.page_choice")),
             (Scope::PageQuestion, Some("help.context.question")),

@@ -2,6 +2,7 @@ use super::*;
 use crate::wrap::LayoutLine;
 use crate::{
     display::ActivityState,
+    render::RenderLine,
     reveal::{apply_reveal, RevealSignature},
     ui::component::{card, text, working},
     wrap::stable_wrap_prefix_graphemes,
@@ -219,10 +220,8 @@ fn user_markdown_lines(card: &ContentCard, state: &TuiApp, width: usize) -> Vec<
         layout
             .iter()
             .flat_map(|render_line| {
-                render_line
-                    .layout_line()
-                    .wrap(width)
-                    .into_iter()
+                RenderLine::layout_rows(Some(render_line), render_line.line.clone(), width)
+                    .flat_map(|row| row.wrap(width))
                     .map(|mut row| {
                         if render_line.fill {
                             let style = theme.markdown.code_block_bg.style();
@@ -616,7 +615,7 @@ fn pad_visible_markdown_fill_lines(
     };
     let fill_style = state.theme().markdown.code_block_bg.style();
     for (line, render_line) in lines.iter_mut().zip(layout) {
-        if render_line.fill {
+        if render_line.fill && !render_line.code_body {
             let width = line.width();
             if width < area_width {
                 line.push_span(Span::styled(" ".repeat(area_width - width), fill_style));
@@ -625,11 +624,11 @@ fn pad_visible_markdown_fill_lines(
     }
 }
 
-fn markdown_block_lines(
+fn markdown_block_lines<'a>(
     block: &TranscriptBlock,
-    state: &TuiApp,
+    state: &'a TuiApp,
     area_width: usize,
-) -> Vec<LayoutLine> {
+) -> impl Iterator<Item = (LayoutLine, Option<&'a RenderLine>)> {
     let theme = state.theme();
     let full = markdown_block_semantic_lines(block, state);
     let mut rendered = if let Some(track) = state.render.transcript_reveals.get(&block.id) {
@@ -660,17 +659,10 @@ fn markdown_block_lines(
     rendered
         .into_iter()
         .enumerate()
-        .map(|(index, line)| {
-            let copy = layout
-                .and_then(|layout| layout.get(index))
-                .map(crate::render::RenderLine::copy_row);
-            let mut row = LayoutLine::from(line);
-            if let Some(copy) = copy {
-                row.copy = copy;
-            }
-            row
+        .flat_map(move |(index, line)| {
+            let source = layout.and_then(|layout| layout.get(index));
+            RenderLine::layout_rows(source, line, area_width).map(move |row| (row, source))
         })
-        .collect()
 }
 
 fn display_item_lines(item: &DisplayItem, state: &TuiApp, area_width: usize) -> Vec<LayoutLine> {
@@ -683,6 +675,8 @@ fn display_item_lines(item: &DisplayItem, state: &TuiApp, area_width: usize) -> 
         }
         DisplayItem::Block(block) if block.format == TranscriptFormat::Markdown => {
             markdown_block_lines(block, state, area_width)
+                .map(|(row, _)| row)
+                .collect()
         }
         DisplayItem::Block(block) => transcript_block_lines(block, state)
             .into_iter()
@@ -853,54 +847,51 @@ pub fn provenance_layout_rows(state: &TuiApp) -> Vec<ProvenanceLayoutRow> {
         if presentation == NodePresentation::Hidden {
             continue;
         }
-        let layout_lines = presentation_lines(item, presentation, state, width)
-            .into_iter()
-            .map(|row| row.line)
-            .collect::<Vec<_>>();
-        if matches!(presentation, NodePresentation::ActivityFold { .. }) {
-            global_row += layout_lines
-                .iter()
-                .map(|line| wrapped_rows(line, width))
-                .sum::<usize>();
-        } else {
-            match item {
-                DisplayItem::Block(block) if block.format == TranscriptFormat::Markdown => {
-                    if let Some(render_lines) = state.render.markdown_layout.lines(&block.id) {
-                        for (render_line, layout_line) in
-                            render_lines.iter().zip(layout_lines.iter())
-                        {
-                            for wrapped in wrap_line(layout_line.clone(), width) {
-                                rows.push(ProvenanceLayoutRow {
-                                    unit: render_line.unit,
-                                    raw_line: render_line.raw_line,
-                                    atomic: render_line.atomic,
-                                    text: wrapped
-                                        .spans
-                                        .iter()
-                                        .map(|span| span.content.as_ref())
-                                        .collect(),
-                                    global_row,
-                                });
-                                global_row += 1;
-                            }
-                        }
-                    } else {
-                        global_row += layout_lines
-                            .iter()
-                            .map(|line| wrapped_rows(line, width))
-                            .sum::<usize>();
+        let markdown = match (presentation, item) {
+            (NodePresentation::Visible, DisplayItem::Block(block))
+                if block.format == TranscriptFormat::Markdown =>
+            {
+                Some(block)
+            }
+            _ => None,
+        };
+        if let Some(block) = markdown {
+            for (row, source) in markdown_block_lines(block, state, width) {
+                for wrapped in row.wrap(width) {
+                    if let Some(source) = source {
+                        rows.push(ProvenanceLayoutRow {
+                            unit: source.unit,
+                            raw_line: source.raw_line,
+                            atomic: source.atomic,
+                            text: wrapped.line.to_string(),
+                            global_row,
+                        });
                     }
+                    global_row += 1;
                 }
-                DisplayItem::Block(block) => {
+            }
+        } else {
+            let layout_lines = presentation_lines(item, presentation, state, width)
+                .into_iter()
+                .map(|row| row.line)
+                .collect::<Vec<_>>();
+            match (presentation, item) {
+                (NodePresentation::ActivityFold { .. }, _) => {
+                    global_row += layout_lines
+                        .iter()
+                        .map(|line| wrapped_rows(line, width))
+                        .sum::<usize>();
+                }
+                (_, DisplayItem::Block(block)) => {
                     append_unit_rows(&mut rows, &mut global_row, block.unit, &layout_lines, width);
                 }
-                DisplayItem::Card(card) => {
+                (_, DisplayItem::Card(card)) => {
                     append_unit_rows(&mut rows, &mut global_row, card.unit, &layout_lines, width);
                 }
-                DisplayItem::Thinking(node) => {
+                (_, DisplayItem::Thinking(node)) => {
                     append_unit_rows(&mut rows, &mut global_row, node.unit, &layout_lines, width);
                 }
-                DisplayItem::Composite { detail, .. } => {
+                (_, DisplayItem::Composite { detail, .. }) => {
                     if let Some((activity, detail_lines)) = layout_lines.split_first() {
                         global_row += wrapped_rows(activity, width);
                         let start = rows.len();
@@ -919,7 +910,7 @@ pub fn provenance_layout_rows(state: &TuiApp) -> Vec<ProvenanceLayoutRow> {
                         }
                     }
                 }
-                DisplayItem::Activity(_) => {
+                (_, DisplayItem::Activity(_)) => {
                     global_row += layout_lines
                         .iter()
                         .map(|line| wrapped_rows(line, width))

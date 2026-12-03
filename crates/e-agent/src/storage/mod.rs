@@ -78,6 +78,10 @@ impl Store {
         rx.await.map_err(|_| Error::Closed)?
     }
 
+    pub async fn last_used_model(&self) -> Result<Option<UsedModel>> {
+        self.request(|db| db.last_used_model()).await
+    }
+
     pub async fn recent(&self) -> Result<Vec<ResumeSummary>> {
         self.request(|db| db.recent()).await
     }
@@ -92,21 +96,32 @@ impl Store {
         workspace: PathBuf,
         title: String,
     ) -> Result<Conversation> {
+        self.create_in_project(id, workspace, title, None).await
+    }
+
+    pub async fn create_in_project(
+        &self,
+        id: ConversationId,
+        workspace: PathBuf,
+        title: String,
+        checkout: Option<GitCheckout>,
+    ) -> Result<Conversation> {
         label(&title, 512)?;
-        let workspace = workspace
-            .to_str()
-            .filter(|p| !p.contains('\0') && p.len() <= 8192 && Path::new(p).is_absolute())
-            .ok_or(Error::Invalid(
-                "workspace must be an absolute UTF-8 path (up to 8192 bytes)",
-            ))?
-            .to_owned();
+        let workspace = workspace_path(&workspace)?;
+        let (main, common, root) = checkout
+            .as_ref()
+            .map(checkout_paths)
+            .transpose()?
+            .map_or((None, None, None), |(main, common, root)| {
+                (Some(main), Some(common), Some(root))
+            });
         let key = id.clone();
         let file = self
             .request(move |db| {
                 let file = db.acquire(&key)?;
                 db.sql.execute(
-                    "INSERT INTO conversations (id, workspace, title) VALUES (?, ?, ?)",
-                    params![key, workspace, title],
+                    "INSERT INTO conversations (id, workspace, title, project_root, git_common_dir, worktree_root) VALUES (?, ?, ?, ?, ?, ?)",
+                    params![key, workspace, title, main, common, root],
                 )?;
                 Ok(file)
             })
@@ -136,6 +151,23 @@ impl Store {
         })
         .await
     }
+}
+
+fn workspace_path(path: &Path) -> Result<String> {
+    path.to_str()
+        .filter(|p| !p.contains('\0') && p.len() <= 8192 && path.is_absolute())
+        .map(str::to_owned)
+        .ok_or(Error::Invalid(
+            "workspace must be an absolute UTF-8 path (up to 8192 bytes)",
+        ))
+}
+
+fn checkout_paths(checkout: &GitCheckout) -> Result<(String, String, String)> {
+    Ok((
+        workspace_path(&checkout.project.main)?,
+        workspace_path(&checkout.project.common_dir)?,
+        workspace_path(&checkout.root)?,
+    ))
 }
 
 /// A lease owns native-control exclusivity for this one application conversation.
@@ -175,6 +207,39 @@ impl Conversation {
 
     pub async fn info(&self) -> Result<ConversationInfo> {
         self.request(|db, id| db.active(id)).await
+    }
+
+    pub async fn remember_project(&self, checkout: &GitCheckout) -> Result<()> {
+        let (main, common, root) = checkout_paths(checkout)?;
+        self.request(move |db, id| {
+            let changed = db.sql.execute(
+                "UPDATE conversations SET project_root = ?, git_common_dir = ?, worktree_root = ?
+                 WHERE id = ? AND deleted = 0 AND project_root IS NULL AND git_common_dir IS NULL",
+                params![main, common, root, id],
+            )?;
+            if changed != 1 {
+                return Err(Error::Conflict(
+                    "conversation project already set or unavailable",
+                ));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn switch_workspace(&self, previous: &Path, target: &Path) -> Result<()> {
+        let previous = workspace_path(previous)?;
+        let target = workspace_path(target)?;
+        self.request(move |db, id| {
+            let changed = db.sql.execute(
+                "UPDATE conversations SET previous_workspace = workspace, workspace = ?1, worktree_root = ?1,
+                    activity_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+                 WHERE id = ? AND deleted = 0 AND project_root IS NOT NULL AND workspace = ?",
+                params![target, id, previous],
+            )?;
+            if changed != 1 { return Err(Error::Conflict("conversation workspace changed or is unavailable")); }
+            Ok(())
+        }).await
     }
 
     pub async fn add_binding(&self, binding: Binding) -> Result<()> {
@@ -386,11 +451,24 @@ impl Conversation {
 
     /// Commit authoritative input acceptance and its finalized user record together.
     pub async fn accept_input(&self, operation: OperationId, record: Record) -> Result<Watermark> {
+        self.accept_input_with_model(operation, record, None).await
+    }
+
+    /// Also record the exact model for this admission, if known.
+    pub async fn accept_input_with_model(
+        &self,
+        operation: OperationId,
+        record: Record,
+        model: Option<UsedModel>,
+    ) -> Result<Watermark> {
         check_record(&record)?;
         if !matches!(record.content, RecordContent::User { .. }) {
             return Err(Error::Invalid("input admission requires a user record"));
         }
-        self.request(move |db, id| db.accept_input(id, &operation, record))
+        if let Some(model) = &model {
+            model.validate()?;
+        }
+        self.request(move |db, id| db.accept_input(id, &operation, record, model))
             .await
     }
 

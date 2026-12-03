@@ -7,7 +7,7 @@ import {
 import registerBtw from "./pie-btw-companion.mjs";
 import registerMcpControls from "./pie-mcp-companion.mjs";
 import registerSideControls from "./pie-side-companion.mjs";
-import { createDelegation } from "./pie-subagents.mjs";
+import { createDelegation, registerManagedDelegation } from "./pie-subagents.mjs";
 
 const STATUS_KEY = "pie-native-auth-v1";
 const CONTEXT_COMMAND = "__pie_native_auth_context_v1";
@@ -64,7 +64,7 @@ export default function registerPieNativeAuth(pi) {
   registerBtw(pi);
   registerMcpControls(pi);
   registerSideControls(pi);
-  const delegation = registerDelegationSwitch(pi);
+  const delegation = registerManagedDelegation(pi) ? null : registerDelegationSwitch(pi);
   pi.registerCommand("__pie_reload_v1", {
     description: "Internal pie resource reload",
     handler: async (_args, ctx) => {
@@ -76,7 +76,7 @@ export default function registerPieNativeAuth(pi) {
   pi.registerCommand(CONTEXT_COMMAND, {
     description: "Internal pie authentication context",
     handler: async (_args, ctx) => {
-      delegation.publish(ctx);
+      delegation?.publish(ctx);
       publish(ctx, {
         kind: "context",
         packageRoot: getPackageDir(),

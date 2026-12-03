@@ -15,6 +15,7 @@ language = "en"
 error_auto_retry = true
 model_marks = []
 model_default_efforts = []
+startup_model = { agent = "", provider = "", model = "" }
 prompt_macros = []
 runtime_models = []
 default_mode = "standard"

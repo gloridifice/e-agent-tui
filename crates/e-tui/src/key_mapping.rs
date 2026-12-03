@@ -16,6 +16,7 @@ pub enum Action {
     PrintHelp,
     EnterReadMode,
     ChooseModel,
+    ToggleStartupModel,
     ChooseEffort,
     OpenSettings,
     OpenMcp,
@@ -104,6 +105,7 @@ pub enum Scope {
     FullScreen,
     History,
     Page,
+    PageModel,
     PageEdit,
     PageChoice,
     PageResume,
@@ -115,7 +117,7 @@ pub enum Scope {
 }
 
 impl Scope {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Global,
         Self::Message,
         Self::MessageIdle,
@@ -128,6 +130,7 @@ impl Scope {
         Self::FullScreen,
         Self::History,
         Self::Page,
+        Self::PageModel,
         Self::PageEdit,
         Self::PageChoice,
         Self::PageResume,
@@ -152,6 +155,7 @@ impl Scope {
             Self::FullScreen => "full_screen",
             Self::History => "history",
             Self::Page => "page",
+            Self::PageModel => "page.model",
             Self::PageEdit => "page.edit",
             Self::PageChoice => "page.choice",
             Self::PageResume => "page.resume",
@@ -388,6 +392,9 @@ impl KeyMapping {
         help.remove(&Action::Exit);
         help.extend(source[&Scope::Help].clone());
         effective.insert(Scope::Help, help);
+        let mut model = source[&Scope::Page].clone();
+        model.extend(source[&Scope::PageModel].clone());
+        effective.insert(Scope::PageModel, model);
         let result = Self {
             source: Arc::new(source),
             effective: Arc::new(effective),
@@ -467,15 +474,18 @@ impl KeyMapping {
     }
 
     fn binding_path(&self, scope: Scope, action: Action) -> String {
-        let inherited = if matches!(scope, Scope::History | Scope::Help)
-            && self.source[&Scope::FullScreen].contains_key(&action)
-        {
-            Some(Scope::FullScreen)
-        } else {
-            [Scope::Message, Scope::MessageEdit, Scope::ReadMode]
-                .into_iter()
-                .find(|candidate| self.source[candidate].contains_key(&action))
-        };
+        let inherited =
+            if scope == Scope::PageModel && self.source[&Scope::Page].contains_key(&action) {
+                Some(Scope::Page)
+            } else if matches!(scope, Scope::History | Scope::Help)
+                && self.source[&Scope::FullScreen].contains_key(&action)
+            {
+                Some(Scope::FullScreen)
+            } else {
+                [Scope::Message, Scope::MessageEdit, Scope::ReadMode]
+                    .into_iter()
+                    .find(|candidate| self.source[candidate].contains_key(&action))
+            };
         let owner = self.source[&scope]
             .contains_key(&action)
             .then_some(scope)
@@ -552,21 +562,29 @@ impl KeyMapping {
     }
 
     pub fn model_letter_available(&self, letter: char) -> bool {
+        self.model_letter_available_in(Scope::Page, letter)
+    }
+
+    pub(crate) fn model_letter_available_in(&self, scope: Scope, letter: char) -> bool {
         letter.is_ascii_lowercase()
             && [KeyModifiers::NONE, KeyModifiers::SHIFT]
                 .into_iter()
                 .all(|modifiers| {
                     let key = KeyEvent::new(KeyCode::Char(letter), modifiers);
-                    self.resolve(Scope::Page, &key).is_none()
-                        && self.resolve_global(Scope::Page, &key).is_none()
+                    self.resolve(scope, &key).is_none()
+                        && self.resolve_global(scope, &key).is_none()
                 })
     }
 
     pub fn model_input(&self, key: &KeyEvent) -> MappedKey {
+        self.model_input_for(Scope::Page, key)
+    }
+
+    pub(crate) fn model_input_for(&self, scope: Scope, key: &KeyEvent) -> MappedKey {
         let chord = Chord::normalize(key.code, key.modifiers);
         if key.kind != KeyEventKind::Release {
             if let KeyCode::Char(letter) = chord.code {
-                if self.model_letter_available(letter) {
+                if self.model_letter_available_in(scope, letter) {
                     if chord.modifiers == KeyModifiers::SHIFT {
                         return MappedKey::MarkModel(letter);
                     }
@@ -576,7 +594,7 @@ impl KeyMapping {
                 }
             }
         }
-        self.input(Scope::Page, key)
+        self.input(scope, key)
     }
 
     pub fn label(&self, scope: Scope, action: Action) -> String {

@@ -49,18 +49,18 @@ function bridgeCall(action, sessionId, args, signal) {
 }
 
 function registerApplicationDelegation(pi) {
-  if (!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}\/tasks$/.test(bridgeUrl ?? "") || !/^[a-f0-9]{64}$/.test(bridgeToken ?? "")) return;
+  if (!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}\/tasks$/.test(bridgeUrl ?? "") || !/^[a-f0-9]{64}$/.test(bridgeToken ?? "")) return false;
   const stop = new AbortController();
   const customType = "pie-app-task-result";
   let inFlight, retry, receiptDeadline;
   const id = { type: "string", pattern: "^[a-f0-9]{32}$" };
-  const tool = (name, action, description, properties) => pi.registerTool({
+  const tool = (name, action, description, properties, required = Object.keys(properties)) => pi.registerTool({
     name, label: name, description, exposure: "direct",
-    parameters: { type: "object", additionalProperties: false, required: Object.keys(properties), properties },
+    parameters: { type: "object", additionalProperties: false, required, properties },
     async execute(callId, args, signal, _update, ctx) {
       const deadline = AbortSignal.timeout(8000);
       const combined = AbortSignal.any([stop.signal, deadline, ...(signal ? [signal] : [])]);
-      const parameters = action === "delegate" ? { agent: args.agent, prompt: args.prompt, call_id: callId }
+      const parameters = action === "delegate" ? { ...args, call_id: callId }
         : action === "capabilities" ? {} : { task_id: args.task_id };
       const owner = sessionKey(ctx);
       for (let attempt = 0;; attempt++) {
@@ -76,9 +76,14 @@ function registerApplicationDelegation(pi) {
     },
   });
   tool("e_capabilities", "capabilities", "Report available application delegation targets, their limits, and active task capacity.", {});
-  tool("e_delegate", "delegate", "Start an ephemeral read-only Codex or Pi task with a self-contained brief. Returns immediately; completion arrives as a follow-up.", {
-    agent: { type: "string", enum: ["codex", "pi"] }, prompt: { type: "string", minLength: 1, maxLength: 16384 },
-  });
+  tool("e_delegate", "delegate", "Start a fresh native agent session with a self-contained brief. Returns immediately; completion arrives as a follow-up.", {
+    agent: { type: "string", enum: ["codex", "pi", "antigravity"] },
+    prompt: { type: "string", minLength: 1, maxLength: 16384 },
+    worktree: { type: "string", description: "Existing worktree of the parent's Git project, by exact directory name or absolute path. Omit to inherit the parent's execution directory. Does not create a worktree." },
+    cwd: { type: "string", description: "Compatibility option: path to an existing worktree root of the parent's Git project, absolute or relative to the parent cwd. Do not combine with worktree." },
+    model: { type: "string", description: "Exact provider/model-id for the target agent. Defaults to the target's native selection." },
+    reasoning_effort: { type: "string", description: "Native reasoning effort for the specified model, where supported." },
+  }, ["agent", "prompt"]);
   tool("e_task_status", "status", "Inspect an application task by ID without consuming its result. Do not poll.", { task_id: id });
   tool("e_task_cancel", "cancel", "Request interruption of an application task by ID. The settled outcome arrives as a follow-up.", { task_id: id });
 
@@ -122,6 +127,13 @@ function registerApplicationDelegation(pi) {
       .finally(() => void receive(ctx, owner));
   });
   pi.on("session_shutdown", () => { stop.abort(); clearTimeout(retry); clearTimeout(receiptDeadline); });
+  return true;
+}
+
+export function registerManagedDelegation(pi) {
+  if (!registerApplicationDelegation(pi)) return false;
+  pi.registerTool({ ...modelAliasTool(), exposure: "direct" });
+  return true;
 }
 
 const TOOL = "spawn_agent";
@@ -200,6 +212,30 @@ function launch(root, pi, ctx, task, model, thinking) {
   return { stop, result };
 }
 
+function modelAliasTool(isEnabled = () => true) {
+  return {
+    name: ALIAS_TOOL, label: "Resolve model alias",
+    description: "Look up a frontend model letter and its saved default thinking level.",
+    parameters: {
+      type: "object", additionalProperties: false, required: ["letter"],
+      properties: { letter: { type: "string", pattern: "^[a-z]$" } },
+    },
+    async execute(_call, { letter }, signal, _update, ctx) {
+      if (!isEnabled() || signal?.aborted) throw new Error("Model alias lookup is disabled or interrupted.");
+      const path = process.env.PIE_MODEL_ALIASES_FILE;
+      if (!path) throw new Error("Model aliases are unavailable.");
+      const aliases = JSON.parse(await readFile(path, { encoding: "utf8", signal }));
+      const alias = aliases.find((entry) => entry.letter === letter);
+      if (!alias) throw new Error(`No model is marked '${letter}'.`);
+      const model = `${alias.provider}/${alias.model}`;
+      if (!ctx.modelRegistry.getAvailable().some((m) => m.provider === alias.provider && m.id === alias.model)) {
+        throw new Error(`The model marked '${letter}' (${model}) is unavailable.`);
+      }
+      return { content: [{ type: "text", text: JSON.stringify({ model, thinking: alias.thinking }) }] };
+    },
+  };
+}
+
 export function createDelegation(pi, publish, root) {
   registerApplicationDelegation(pi);
   let enabled = false, registered = false;
@@ -243,27 +279,6 @@ export function createDelegation(pi, publish, root) {
     if (options?.sections && options.forceSystemPrompt === undefined) options.sections.pie_native_subagents = GUIDANCE;
     else return { systemPrompt: `${event.systemPrompt}\n\n${GUIDANCE}` };
   });
-  const lookup = {
-    name: ALIAS_TOOL, label: "Resolve model alias",
-    description: "Look up a frontend model letter and its saved default thinking level.",
-    parameters: {
-      type: "object", additionalProperties: false, required: ["letter"],
-      properties: { letter: { type: "string", pattern: "^[a-z]$" } },
-    },
-    async execute(_call, { letter }, signal, _update, ctx) {
-      if (!enabled || signal?.aborted) throw new Error("Delegation is disabled or interrupted.");
-      const path = process.env.PIE_MODEL_ALIASES_FILE;
-      if (!path) throw new Error("Model aliases are unavailable.");
-      const aliases = JSON.parse(await readFile(path, { encoding: "utf8", signal }));
-      const alias = aliases.find((entry) => entry.letter === letter);
-      if (!alias) throw new Error(`No model is marked '${letter}'.`);
-      const model = `${alias.provider}/${alias.model}`;
-      if (!ctx.modelRegistry.getAvailable().some((m) => m.provider === alias.provider && m.id === alias.model)) {
-        throw new Error(`The model marked '${letter}' (${model}) is unavailable.`);
-      }
-      return { content: [{ type: "text", text: JSON.stringify({ model, thinking: alias.thinking }) }] };
-    },
-  };
   const definition = {
     name: TOOL, label: "Delegate", parameters,
     description: "Delegate an independent task to a background Pi agent in the same workspace. Returns an ID immediately. The result arrives automatically; do not poll or assign conflicting writes.",
@@ -296,7 +311,7 @@ export function createDelegation(pi, publish, root) {
       return { content: [{ type: "text", text: `Started ${label}: ${id}. Its result will arrive automatically.` }], details: { id } };
     },
   };
-  const definitions = [definition, lookup];
+  const definitions = [definition, modelAliasTool(() => enabled)];
   const names = definitions.map((tool) => tool.name);
   return {
     get enabled() { return enabled; },

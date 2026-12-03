@@ -22,6 +22,7 @@ pub(crate) enum Column {
 pub struct ModelPicker {
     discovery: HashMap<BackendId, ModelDiscovery>,
     live_providers: Vec<ModelProvider>,
+    list_rows: usize,
     pub(crate) current_backend: BackendId,
     pub(crate) current_target: Option<ModelRouteTarget>,
     pub(crate) detached: bool,
@@ -30,8 +31,6 @@ pub struct ModelPicker {
     pub(crate) providers: Vec<ModelProvider>,
     pub(crate) provider: Option<String>,
     pub(crate) model: Option<String>,
-    // None = browsing models; Some(None) = no explicit effort.
-    pub(crate) effort: Option<Option<String>>,
 }
 
 impl ModelPicker {
@@ -51,6 +50,7 @@ impl ModelPicker {
         let mut page = Self {
             discovery,
             live_providers,
+            list_rows: BACKENDS.len(),
             current_backend,
             current_target,
             detached,
@@ -59,10 +59,30 @@ impl ModelPicker {
             providers: Vec::new(),
             provider,
             model,
-            effort: None,
         };
         page.refresh();
+        for backend in BACKENDS {
+            let providers = if backend == current_backend {
+                page.providers.as_slice()
+            } else if let ModelDiscovery::Available { providers, .. } = page.status(backend) {
+                providers.as_slice()
+            } else {
+                continue;
+            };
+            let mut rows = providers
+                .iter()
+                .filter(|provider| !provider.models.is_empty())
+                .count();
+            for provider in providers {
+                rows = rows.max(provider.models.len());
+            }
+            page.list_rows = page.list_rows.max(rows);
+        }
         page
+    }
+
+    pub(crate) fn list_rows(&self) -> usize {
+        self.list_rows
     }
 
     pub(crate) fn status(&self, backend: BackendId) -> &ModelDiscovery {
@@ -98,7 +118,18 @@ impl ModelPicker {
                         if let Some(model) =
                             provider.models.iter_mut().find(|m| m.id == live_model.id)
                         {
+                            let default = model
+                                .reasoning
+                                .as_ref()
+                                .and_then(|reasoning| reasoning.default_effort.clone());
                             *model = live_model.clone();
+                            if let Some(reasoning) = &mut model.reasoning {
+                                if reasoning.default_effort.is_none() {
+                                    reasoning.default_effort = default.filter(|id| {
+                                        reasoning.efforts.iter().any(|level| level.id == *id)
+                                    });
+                                }
+                            }
                         } else {
                             provider.models.push(live_model.clone());
                         }
@@ -159,17 +190,6 @@ impl ModelPicker {
         if self.column == Column::Provider && !self.show_providers() {
             self.column = Column::Agent;
         }
-        if self.effort.as_ref().is_some_and(|id| {
-            self.efforts().is_empty()
-                || id
-                    .as_ref()
-                    .is_some_and(|id| self.efforts().iter().all(|e| e.id != *id))
-        }) {
-            self.column = Column::Agent;
-        }
-        if self.column != Column::Model {
-            self.effort = None;
-        }
     }
 
     pub(crate) fn show_providers(&self) -> bool {
@@ -188,13 +208,6 @@ impl ModelPicker {
         self.models()
             .iter()
             .find(|m| Some(&m.id) == self.model.as_ref())
-    }
-
-    pub(crate) fn efforts(&self) -> &[ReasoningEffort] {
-        self.selected_model()
-            .and_then(|model| model.reasoning.as_ref())
-            .map(|reasoning| reasoning.efforts.as_slice())
-            .unwrap_or_default()
     }
 
     pub(crate) fn backend_default(&self) -> bool {
@@ -217,16 +230,6 @@ impl ModelPicker {
     }
 
     fn move_row(&mut self, down: bool) {
-        if let Some(effort) = &self.effort {
-            let choices = self.efforts();
-            let index = effort
-                .as_ref()
-                .and_then(|id| choices.iter().position(|e| e.id == *id))
-                .map_or(0, |i| i + 1);
-            let next = step(index, choices.len() + 1, down);
-            self.effort = Some(next.checked_sub(1).map(|i| choices[i].id.clone()));
-            return;
-        }
         match self.column {
             Column::Agent => {
                 let index = BACKENDS
@@ -275,12 +278,29 @@ impl ModelPicker {
     pub(super) fn handle_input(&mut self, key: MappedKey, config: &mut Config) -> PageOutcome {
         match key {
             Command(Action::Close) => return PageOutcome::close(),
-            Command(Action::Back | Action::MoveLeft) if self.effort.is_some() => self.effort = None,
             Command(Action::Back) => return PageOutcome::close(),
             Command(Action::Confirm) => return self.confirm(config),
-            MappedKey::MarkModel(letter)
-                if self.column == Column::Model && self.effort.is_none() =>
+            Command(Action::ToggleStartupModel)
+                if self.column == Column::Model && self.backend != BackendId::Dsh =>
             {
+                if let (Some(provider), Some(model)) = (&self.provider, self.selected_model()) {
+                    let preference = crate::config::StartupModelPreference {
+                        agent: self.backend.name().into(),
+                        provider: provider.clone(),
+                        model: model.id.clone(),
+                    };
+                    config.startup_model = if config.startup_model == preference {
+                        Default::default()
+                    } else {
+                        preference
+                    };
+                    return PageOutcome {
+                        close: false,
+                        effects: vec![PageEffect::ConfigChanged],
+                    };
+                }
+            }
+            MappedKey::MarkModel(letter) if self.column == Column::Model => {
                 if let (Some(provider), Some(model)) = (&self.provider, self.selected_model()) {
                     config.toggle_route_mark(letter, self.backend, provider, &model.id);
                     return PageOutcome {
@@ -289,14 +309,12 @@ impl ModelPicker {
                     };
                 }
             }
-            MappedKey::SelectModel(letter) if self.effort.is_none() => {
-                return self.select_mark(letter, config)
-            }
+            MappedKey::SelectModel(letter) => return self.select_mark(letter, config),
             _ => match direction_from_input(key) {
                 Some(Direction::Up) => self.move_row(false),
                 Some(Direction::Down) => self.move_row(true),
                 Some(Direction::Left) => self.move_column(false),
-                Some(Direction::Right) if self.effort.is_none() => self.move_column(true),
+                Some(Direction::Right) => self.move_column(true),
                 _ => {}
             },
         }
@@ -314,14 +332,7 @@ impl ModelPicker {
         let (Some(provider), Some(model)) = (&self.provider, self.selected_model()) else {
             return PageOutcome::default();
         };
-        if let Some(effort) = &self.effort {
-            return select_model(self.backend, provider, &model.id, effort.clone());
-        }
-        if self.efforts().is_empty() {
-            return select_model(self.backend, provider, &model.id, None);
-        }
-        self.effort = Some(configured_effort(config, self.backend, provider, model));
-        PageOutcome::default()
+        self.choose_model(config, self.backend, provider, model)
     }
 
     fn select_mark(&self, letter: char, config: &Config) -> PageOutcome {
@@ -332,26 +343,33 @@ impl ModelPicker {
                 .filter(|p| p.id == mark.provider)
             {
                 if let Some(model) = provider.models.iter().find(|m| m.id == mark.model) {
-                    return select_model(
-                        backend,
-                        &provider.id,
-                        &model.id,
-                        configured_effort(config, backend, &provider.id, model),
-                    );
+                    return self.choose_model(config, backend, &provider.id, model);
                 }
             }
         }
         PageOutcome::default()
     }
-}
 
-fn configured_effort(
-    config: &Config,
-    backend: BackendId,
-    provider: &str,
-    model: &crate::agent::ModelDescriptor,
-) -> Option<String> {
-    config.route_effort(backend, provider, model)
+    fn choose_model(
+        &self,
+        config: &Config,
+        backend: BackendId,
+        provider: &str,
+        model: &crate::agent::ModelDescriptor,
+    ) -> PageOutcome {
+        if backend == self.current_backend
+            && matches!(&self.current_target, Some(ModelRouteTarget::Exact(route))
+                if route.provider == provider && route.model == model.id)
+        {
+            return PageOutcome::close();
+        }
+        select_model(
+            backend,
+            provider,
+            &model.id,
+            config.model_selection_effort(backend, provider, model),
+        )
+    }
 }
 
 fn step(index: usize, len: usize, down: bool) -> usize {

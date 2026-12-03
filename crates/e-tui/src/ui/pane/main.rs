@@ -71,6 +71,9 @@ fn render_main_pane_with_cursor(
         .map(pages::preferred_rows)
         .or_else(|| (settings.is_some() || login.is_some()).then_some(usize::MAX));
     let input_page_open = input_page_rows.is_some();
+    let effort_page_open = input_page
+        .as_deref()
+        .is_some_and(|page| matches!(page.page, crate::input_page::InputPage::Effort(_)));
     let plan = layout::BottomLayoutPlan::new(
         area.height,
         page.width,
@@ -166,7 +169,9 @@ fn render_main_pane_with_cursor(
                 &mut state.render.selection_layout,
             )
         };
-        region::status::render_input_header(frame, chunks[6], state, theme);
+        if !effort_page_open {
+            region::status::render_input_header(frame, chunks[6], state, theme);
+        }
         region::status::render(frame, chunks[8], state, scroll, theme);
         region::status::render_title(frame, chunks[9], state, theme);
         if !input_page_open {

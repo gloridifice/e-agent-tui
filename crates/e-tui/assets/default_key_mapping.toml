@@ -94,6 +94,9 @@ confirm = "enter"
 back = "esc"
 close = "q"
 
+[page.model]
+toggle_startup_model = "tab"
+
 [page.edit]
 confirm = "enter"
 cancel = "esc"

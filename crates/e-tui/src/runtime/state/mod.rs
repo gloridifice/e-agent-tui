@@ -70,6 +70,8 @@ pub struct RuntimeState {
     pub awaiting_first_admission: bool,
     pub open_new_conversation: bool,
     pub app_task_action: Option<AppTaskAction>,
+    pub worktree_command: Option<String>,
+    pub workspace_unavailable: bool,
     model_discovery: std::collections::HashMap<BackendId, ModelDiscovery>,
     model_route_intent: Option<ModelRouteIntent>,
     pub side_sessions_available: bool,
@@ -101,6 +103,8 @@ impl Default for RuntimeState {
             awaiting_first_admission: false,
             open_new_conversation: false,
             app_task_action: None,
+            worktree_command: None,
+            workspace_unavailable: false,
             model_discovery: Default::default(),
             model_route_intent: None,
             side_sessions_available: false,
@@ -165,6 +169,106 @@ impl RuntimeState {
             detached,
             providers,
         ))
+    }
+
+    pub(crate) fn discovered_model(
+        &self,
+        backend: BackendId,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Option<&crate::agent::ModelDescriptor> {
+        let ModelDiscovery::Available { providers, .. } = self.model_discovery.get(&backend)?
+        else {
+            return None;
+        };
+        providers
+            .iter()
+            .find(|provider| provider.id == provider_id)?
+            .models
+            .iter()
+            .find(|model| model.id == model_id)
+    }
+
+    pub(crate) fn open_effort_picker(&mut self) -> Option<InputPageSession> {
+        match self.effort_route() {
+            Ok((backend, route, reasoning)) => {
+                Some(InputPageSession::effort_for(backend, route, reasoning))
+            }
+            Err(key) => {
+                self.push_error_message(crate::i18n::tr(self.config.language, key));
+                None
+            }
+        }
+    }
+
+    pub(crate) fn effort_route(
+        &self,
+    ) -> Result<
+        (
+            BackendId,
+            &crate::agent::ModelSelection,
+            &crate::agent::ModelReasoning,
+        ),
+        &'static str,
+    > {
+        let (backend, route, reasoning) = if let Some(backend) = self.pending_backend {
+            let Some(ModelRouteTarget::Exact(route)) = self.pending_model_target() else {
+                return Err("command.effort.choose_model_first");
+            };
+            let reasoning = match self.model_discovery.get(&backend) {
+                Some(ModelDiscovery::Available { .. }) => self
+                    .discovered_model(backend, &route.provider, &route.model)
+                    .and_then(|model| model.reasoning.as_ref()),
+                Some(ModelDiscovery::Unavailable { .. }) => None,
+                None | Some(ModelDiscovery::Checking) => return Err("input_page.effort.loading"),
+            };
+            (backend, route, reasoning)
+        } else {
+            (
+                self.frontend.backend(),
+                self.catalogs
+                    .current_model
+                    .as_ref()
+                    .ok_or("command.effort.choose_model_first")?,
+                self.catalogs.current_model_reasoning(),
+            )
+        };
+        reasoning
+            .filter(|reasoning| !reasoning.efforts.is_empty())
+            .map(|reasoning| (backend, route, reasoning))
+            .ok_or("input_page.effort.unavailable")
+    }
+
+    pub(crate) fn request_effort_route(
+        &mut self,
+        backend: BackendId,
+        route: crate::agent::ModelSelection,
+    ) {
+        let Ok((current_backend, current, reasoning)) = self.effort_route() else {
+            self.push_error_message(crate::i18n::tr(
+                self.config.language,
+                "command.effort.stale",
+            ));
+            return;
+        };
+        if backend != current_backend
+            || route.provider != current.provider
+            || route.model != current.model
+            || !reasoning
+                .efforts
+                .iter()
+                .any(|level| Some(&level.id) == route.reasoning_effort.as_ref())
+        {
+            self.push_error_message(crate::i18n::tr(
+                self.config.language,
+                "command.effort.stale",
+            ));
+        } else if route.reasoning_effort != current.reasoning_effort {
+            self.request_model_route(ModelRouteIntent {
+                backend,
+                target: ModelRouteTarget::Exact(route),
+            });
+        }
     }
 
     pub fn theme(&self) -> crate::config::Theme {

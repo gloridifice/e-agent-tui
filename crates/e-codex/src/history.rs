@@ -65,7 +65,7 @@ pub(crate) async fn snapshot(
     for turn in turns.into_iter().rev() {
         facts.push(TimelineFact::TurnStart);
         for item in turn.items {
-            if let Some(fact) = protocol::item_fact(&item) {
+            if let Some(fact) = protocol::item_fact(&item, None, facts.len() as u64) {
                 facts.push(fact);
             } else if let Some(id) = item.get("id").and_then(serde_json::Value::as_str) {
                 let scoped_id = format!("{}:{id}", turn.id);

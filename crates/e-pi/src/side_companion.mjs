@@ -109,7 +109,7 @@ export default function registerSideControls(pi) {
                 if (!choices.length) throw new Error("No user messages are available to fork");
                 const labels = choices.map((entry) => `${entry.id}  ${text(entry.message).replace(/\s+/g, " ").slice(0, 120)}`);
                 publish({ outcome: "selecting" });
-                const selected = await ctx.ui.select("Fork into side session", labels, { signal: operation.controller.signal });
+                const selected = await ctx.ui.select(`pie-side-choice:${id}`, labels, { signal: operation.controller.signal });
                 if (selected === undefined) { publish({ outcome: "cancelled" }); return; }
                 entry = choices[labels.indexOf(selected)];
                 if (!entry) throw new Error("Invalid fork selection");

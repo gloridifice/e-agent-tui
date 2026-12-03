@@ -348,6 +348,7 @@ struct ReadingLayoutAnchor {
 pub struct TuiApp {
     pub viewport: Option<crate::viewport::ConversationViewport>,
     pub side_session_opening: bool,
+    pub side_session_failed: bool,
     pub frontend: FrontendKind,
     pub pending_backend: Option<e_runtime::BackendId>,
     pub(crate) pending_model_route: Option<crate::model_picker::ModelRouteIntent>,

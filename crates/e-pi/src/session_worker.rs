@@ -214,6 +214,34 @@ pub struct PiFactory {
     pub compaction_path: Option<std::path::PathBuf>,
 }
 
+impl PiFactory {
+    pub fn open_session(
+        binding: Binding,
+        options: PiLaunchOptions,
+        compaction_path: Option<std::path::PathBuf>,
+        error_auto_retry: bool,
+    ) -> RuntimeHandle {
+        let (_preparations, preparations) = mpsc::channel(1);
+        let (_retry_config, retry_config) = watch::channel(error_auto_retry);
+        let (_cancellation, cancellation) = watch::channel(None);
+        let (events, _event_rx) = mpsc::channel(1);
+        start_runtime(
+            binding,
+            options,
+            compaction_path,
+            Box::new(|_| None),
+            None,
+            SidePorts {
+                preparations,
+                retry_config,
+                cancellation,
+                events,
+                switch_idle: watch::Sender::new(false),
+            },
+        )
+    }
+}
+
 impl e_runtime::RuntimeFactory for PiFactory {
     fn backend(&self) -> e_runtime::BackendId {
         e_runtime::BackendId::Pi
@@ -243,29 +271,18 @@ impl e_runtime::RuntimeFactory for PiFactory {
                 ))
             }
         };
-        if launch.initial_route.is_some()
-            || !launch.host_tools.is_empty()
-            || launch.host_mcp.is_some()
-        {
-            return Err(RuntimeError::new(RuntimeErrorKind::Unsupported, "Pi does not expose an initial launch route or application host tools through this factory"));
+        if !launch.host_tools.is_empty() || launch.host_mcp.is_some() {
+            return Err(RuntimeError::new(
+                RuntimeErrorKind::Unsupported,
+                "Pi does not expose application host tools through this factory",
+            ));
         }
-        let (_preparations, preparations) = mpsc::channel(1);
-        let (_retry_config, retry_config) = watch::channel(true);
-        let (_cancellation, cancellation) = watch::channel(None);
-        let (events, _event_rx) = mpsc::channel(1);
-        Ok(start_runtime(
+        options.initial_route = launch.initial_route;
+        Ok(Self::open_session(
             launch.binding,
             options,
             self.compaction_path.clone(),
-            Box::new(|_| None),
-            None,
-            SidePorts {
-                preparations,
-                retry_config,
-                cancellation,
-                events,
-                switch_idle: watch::Sender::new(false),
-            },
+            true,
         ))
     }
 }
@@ -541,7 +558,7 @@ async fn run(
         .min();
         tokio::select! {
             record = runtime.process.recv() => {
-                let record = match record {
+                let mut record = match record {
                     Some(PiProcessEvent::Record(record)) => record,
                     Some(PiProcessEvent::Fatal(error)) => return Err(error),
                     Some(PiProcessEvent::Eof) | None => {
@@ -550,6 +567,10 @@ async fn run(
                         return Err(if stderr.trim().is_empty() { format!("Pi RPC exited ({status})") } else { format!("Pi RPC exited ({status}): {}", stderr.trim()) });
                     }
                 };
+                if let Some(cancel) = runtime.side.route_chooser(&mut record) {
+                    rpc.send(cancel).await.map_err(|_| "Pi RPC stdin channel closed".to_owned())?;
+                    continue;
+                }
                 if !matches!(record.string("command"), Some("get_session_stats")) {
                     switch_idle.send_replace(false);
                 }
@@ -595,7 +616,7 @@ async fn run(
                     io.output(runtime.adapter.record(record), &rpc).await?;
                 }
                 if runtime.adapter.native_session_id() != source {
-                    if let Some(command) = runtime.side.cancel_command() { let _ = rpc.send(command).await; }
+                    io.output(runtime.cancel_side(), &rpc).await?;
                     if let Some(creation) = creation.take() { io.publish(SessionWorkerEvent::SidePrepared { creation, result: SidePreparationResult::Cancelled, artifact: None }).await?; }
                 }
             }
@@ -648,7 +669,7 @@ async fn run(
                 if changed.is_err() { continue; }
                 let cancelled = *cancellation.borrow_and_update();
                 if creation.is_some() && cancelled == creation {
-                    if let Some(command) = runtime.side.cancel_command() { let _ = rpc.send(command).await; }
+                    io.output(runtime.cancel_side(), &rpc).await?;
                     if let Some(creation) = creation.take() { io.publish(SessionWorkerEvent::SidePrepared { creation, result: SidePreparationResult::Cancelled, artifact: None }).await?; }
                 }
             }
@@ -660,7 +681,7 @@ async fn run(
                 io.output(runtime.adapter.tick_retry(Instant::now()), &rpc).await?;
                 io.output(runtime.adapter.tick_mcp(Instant::now()), &rpc).await?;
                 if runtime.side.deadline().is_some_and(|deadline| deadline <= Instant::now()) {
-                    if let Some(command) = runtime.side.cancel_command() { let _ = rpc.send(command).await; }
+                    io.output(runtime.cancel_side(), &rpc).await?;
                     if let Some(creation) = creation.take() { io.publish(SessionWorkerEvent::SidePrepared { creation, result: SidePreparationResult::Failed("Side preparation timed out".into()), artifact: None }).await?; }
                 }
             }

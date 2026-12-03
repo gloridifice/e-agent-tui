@@ -8,10 +8,11 @@ use e_runtime::{
 };
 use serde::Deserialize;
 
-use crate::protocol::{extension_ui_request, RpcCommand, RpcRecord};
+use crate::protocol::{extension_ui_request, ExtensionUiResponse, RpcCommand, RpcRecord};
 
 pub const COMMAND: &str = "__pie_side_v1";
 const STATUS_KEY: &str = "pie-side-v1";
+const CHOOSER_PREFIX: &str = "pie-side-choice:";
 const MAX_CONTROL_BYTES: usize = 512 * 1024;
 const PREPARATION_TIMEOUT: Duration = Duration::from_secs(75);
 
@@ -31,6 +32,7 @@ struct Pending {
     id: String,
     source: String,
     deadline: Option<Instant>,
+    chooser: Option<String>,
 }
 
 #[derive(Default)]
@@ -97,6 +99,7 @@ impl SideSessionControl {
             id: id.clone(),
             source: source.into(),
             deadline: Some(now + PREPARATION_TIMEOUT),
+            chooser: None,
         });
         Ok(RpcCommand::Prompt {
             id: Some(id),
@@ -119,16 +122,43 @@ impl SideSessionControl {
         ))
     }
 
-    pub fn cancel_command(&mut self) -> Option<RpcCommand> {
+    pub(crate) fn route_chooser(&mut self, record: &mut RpcRecord) -> Option<RpcCommand> {
+        if record.kind != "extension_ui_request" || record.string("method") != Some("select") {
+            return None;
+        }
+        let operation = record.string("title")?.strip_prefix(CHOOSER_PREFIX)?;
+        let id = record.string("id")?.to_owned();
+        if let Some(pending) = self
+            .pending
+            .as_mut()
+            .filter(|pending| pending.id == operation && pending.deadline.is_none())
+        {
+            pending.chooser = Some(id);
+            record
+                .fields
+                .insert("title".into(), "Fork into side session".into());
+            None
+        } else {
+            Some(RpcCommand::ExtensionUiResponse {
+                id,
+                response: ExtensionUiResponse::Cancelled { cancelled: true },
+            })
+        }
+    }
+
+    pub(crate) fn cancel(&mut self) -> Option<(RpcCommand, Option<String>)> {
         let pending = self.pending.take()?;
-        Some(RpcCommand::Prompt {
-            id: Some(format!("{}-cancel", pending.id)),
-            message: format!(
-                "/{COMMAND} {}",
-                serde_json::json!({"id": pending.id, "kind": "cancel", "target": pending.id})
-            ),
-            streaming_behavior: None,
-        })
+        Some((
+            RpcCommand::Prompt {
+                id: Some(format!("{}-cancel", pending.id)),
+                message: format!(
+                    "/{COMMAND} {}",
+                    serde_json::json!({"id": pending.id, "kind": "cancel", "target": pending.id})
+                ),
+                streaming_behavior: None,
+            },
+            pending.chooser,
+        ))
     }
 
     pub fn invalidate(&mut self) -> Option<SidePreparationResult> {
@@ -200,7 +230,9 @@ impl SideSessionControl {
                 None
             }
             "preparing" => {
-                self.pending.as_mut()?.deadline = Some(now + PREPARATION_TIMEOUT);
+                let pending = self.pending.as_mut()?;
+                pending.deadline = Some(now + PREPARATION_TIMEOUT);
+                pending.chooser = None;
                 None
             }
             _ => {

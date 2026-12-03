@@ -496,14 +496,12 @@ fn weak_markdown_layout(
     };
     render_markdown(source, theme, &mut next_unit, &options, &mut units)
         .into_iter()
-        .map(|render_line| {
-            let mut row = render_line.layout_line();
+        .flat_map(|render_line| {
+            let mut line = render_line.line.clone();
             if render_line.fill {
-                row.line = row
-                    .line
-                    .patch_style(theme.markdown_weak.code_block_bg.style());
+                line = line.patch_style(theme.markdown_weak.code_block_bg.style());
             }
-            row
+            crate::render::RenderLine::layout_rows(Some(&render_line), line, width)
         })
         .collect()
 }

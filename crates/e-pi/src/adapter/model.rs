@@ -59,10 +59,7 @@ pub(super) fn available_model_catalog(adapter: &PiAdapter) -> AdapterOutput {
     }
 }
 
-pub(crate) fn normalize_model_providers(
-    models: &[Value],
-    default_effort: Option<&str>,
-) -> Vec<ModelProvider> {
+pub(crate) fn normalize_model_providers(models: &[Value]) -> Vec<ModelProvider> {
     let mut providers: Vec<ModelProvider> = Vec::new();
     for model in models {
         let Some(provider_id) = model.get("provider").and_then(Value::as_str) else {
@@ -75,16 +72,24 @@ pub(crate) fn normalize_model_providers(
             .get("reasoning")
             .and_then(Value::as_bool)
             .unwrap_or(false)
-            .then(|| ModelReasoning {
-                efforts: supported_thinking_levels(model)
-                    .into_iter()
-                    .map(|level| ReasoningEffort {
-                        name: thinking_label(&level),
-                        id: level,
-                        description: None,
-                    })
-                    .collect(),
-                default_effort: default_effort.map(str::to_owned),
+            .then(|| {
+                let levels = supported_thinking_levels(model);
+                let default_effort = model
+                    .get("defaultEffort")
+                    .and_then(Value::as_str)
+                    .filter(|id| levels.iter().any(|level| level == id))
+                    .map(str::to_owned);
+                ModelReasoning {
+                    efforts: levels
+                        .into_iter()
+                        .map(|level| ReasoningEffort {
+                            name: thinking_label(&level),
+                            id: level,
+                            description: None,
+                        })
+                        .collect(),
+                    default_effort,
+                }
             });
         let descriptor = ModelDescriptor {
             id: model_id.to_owned(),
@@ -120,7 +125,7 @@ pub(crate) fn normalize_model_providers(
 }
 
 pub(super) fn model_catalog(adapter: &PiAdapter, models: &[Value]) -> AdapterOutput {
-    let providers = normalize_model_providers(models, adapter.thinking_level.as_deref());
+    let providers = normalize_model_providers(models);
     let current = adapter.current_model.as_ref().and_then(|model| {
         Some(ModelSelection {
             provider: model.get("provider")?.as_str()?.to_owned(),

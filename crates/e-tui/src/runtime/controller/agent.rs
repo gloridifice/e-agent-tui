@@ -295,9 +295,12 @@ pub(super) fn apply_session(
                 switched
             };
             if switched {
-                let preserve = {
+                let (preserve, preserve_queue) = {
                     let app = state.lock().unwrap();
-                    app.application_conversation || app.pending_backend.is_some()
+                    (
+                        app.application_conversation || app.pending_backend.is_some(),
+                        app.side_session_opening,
+                    )
                 };
                 if !preserve {
                     *ui.scroll = ScrollState::default();
@@ -311,7 +314,9 @@ pub(super) fn apply_session(
                 }
                 *ui.approval = None;
                 *ui.question = None;
-                ui.queue.clear();
+                if !preserve_queue {
+                    ui.queue.clear();
+                }
                 let catalogs = {
                     let mut app = state.lock().unwrap();
                     app.catalogs.integrated_commands.clear();

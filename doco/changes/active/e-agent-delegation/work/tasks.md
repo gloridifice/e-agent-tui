@@ -11,9 +11,9 @@
 - [x] 2.1 Verify the first route and synchronize current contracts.
   - Acceptance: the Windows ConPTY gate covers the supported pair with scripted workers and the materialized companion.
 
-## Policy decision
+## Original Wave 4c policy (superseded for application tasks)
 
-Wave 4c authorizes only the same-workspace, native-ambient-read, network-disabled sandbox with `ApprovalCeiling::Never`. The application supplies identical requested and parent ceilings. The Codex adapter does not map `AskOnce` to `on-request`: [Codex allows an approval to authorize actions outside the sandbox](https://developers.openai.com/codex/agent-approvals-security). An approval reviewer identifies who decides, not where the action runs. Write-capable or approval-escalating application routes remain disabled until independent confinement is available.
+Wave 4c authorized only the same-workspace, native-ambient-read, network-disabled sandbox with `ApprovalCeiling::Never`. The application supplies identical requested and parent ceilings. The Codex adapter does not map `AskOnce` to `on-request`: [Codex allows an approval to authorize actions outside the sandbox](https://developers.openai.com/codex/agent-approvals-security). An approval reviewer identifies who decides, not where the action runs. Write-capable or approval-escalating application routes remain disabled until independent confinement is available.
 
 Other parent/target pairs, model or effort overrides, scoped artifact references and separate result artifacts were not delivered by this wave. The initial route persists a bounded summary in SQLite. No live paid model turns or independent OS sandbox qualification were run.
 
@@ -23,3 +23,18 @@ Other parent/target pairs, model or effort overrides, scoped artifact references
 - <code>python tools/wave3-conpty.py</code> passed all switching and paste scenarios.
 - Offline locked build and tests passed: DSH architecture 11/11, Pi architecture 2/2, Codex and Antigravity native fixtures, TUI library 623/623, and eagent binary 61/61. Workspace Clippy passed with warnings; formatting and companion syntax checks passed.
 - `doco check e-agent-delegation` and `doco check e-agent-switching` passed mechanical checks (switching retains its existing unfinished-task warning). Both changes remain active.
+
+## Ordinary native sessions follow-up
+
+- [ ] 3.1 Launch ordinary Pi, Codex and Antigravity sessions from application tasks.
+  - Acceptance: an explicit directory and route reach native startup; native permissions, approval and question handling are not replaced by a delegated policy. Result delivery and cancellation stay binding-scoped.
+  - Implementation is in place. End-to-end child turns with the installed runtimes, including approval and result receipt, have not been exercised. The existing Wave 4c ConPTY fixture asserts the superseded sandbox and was not rerun.
+- [x] 3.2 Synchronize current contracts and check the changed build and adapter paths.
+  - Acceptance: architecture, contracts and Help describe native sessions and directory/model overrides; scoped checks pass.
+  - Verification: offline `cargo build -p e-agent`, existing `native` fixtures for `e-codex` and `e-antigravity`, `e-runtime` delegation guidance tests, <code>node --check crates/e-pi/src/subagents.mjs</code>, workspace formatting and Clippy, and `doco check e-agent-delegation`.
+
+## Unified delegation entry point
+
+- [x] 4.1 Route guided parents through `e_delegate` for same-agent and cross-agent work.
+  - Acceptance: shared guidance defaults to doing the work directly, managed Pi registers only the application launcher and alias lookup, managed Codex requests native subagent feature overrides on start and resume, and the terminal command still uses the same coordinator. ACP guidance does not claim control of Antigravity's native tools.
+  - Verification: existing `e-runtime` guidance and `e-codex` native checks, Pi companion syntax and managed registration smoke check, scoped Rust formatting, an offline release build, and `doco check e-agent-delegation`. Codex 0.172.0 source inspection confirmed the override semantics; live model tool visibility on fresh start and cold resume was not exercised.

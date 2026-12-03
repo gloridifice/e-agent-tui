@@ -71,10 +71,44 @@ function rootForLauncher(entry) {
   throw new Error("unrecognized Pi launcher");
 }
 
-async function discover(kind, entry) {
-  let sdk, ReadOnlyAuthStorage, InMemoryCodingAgentModelsStore;
+async function modelDefault(sdk, root, dir) {
   try {
-    const root = kind === "entry" ? rootForEntry(entry) : rootForLauncher(entry);
+    const { DEFAULT_THINKING_LEVEL } = await import(pathToFileURL(join(root, "dist/core/defaults.js")).href);
+    const { clampThinkingLevel } = await import(import.meta.resolve(
+      "@earendil-works/pi-ai/compat", pathToFileURL(join(root, "dist/index.js")).href,
+    ));
+    const cwd = process.cwd();
+    const trust = new sdk.ProjectTrustStore(dir);
+    try {
+      const stat = statSync(trust.trustPath);
+      if (!stat.isFile() || stat.size > MAX_FRAME) return () => undefined;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    const projectTrusted = trust.get(cwd) ?? !sdk.hasTrustRequiringProjectResources(cwd);
+    const settings = sdk.SettingsManager.fromStorage({
+      withLock(scope, read) {
+        const settingsDir = scope === "global" ? dir : join(cwd, sdk.CONFIG_DIR_NAME);
+        let contents;
+        try {
+          contents = readText(join(settingsDir, "settings.json"), MAX_FRAME);
+        } catch (error) {
+          if (error.code !== "ENOENT") throw error;
+        }
+        read(contents);
+      },
+    }, { projectTrusted });
+    const fallback = settings.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL;
+    return model => clampThinkingLevel(model, settings.getModelThinkingLevel(model.provider, model.id) ?? fallback);
+  } catch {
+    return () => undefined;
+  }
+}
+
+async function discover(kind, entry) {
+  let sdk, root, ReadOnlyAuthStorage, InMemoryCodingAgentModelsStore;
+  try {
+    root = kind === "entry" ? rootForEntry(entry) : rootForLauncher(entry);
     const load = relative => import(pathToFileURL(join(root, "dist", relative)).href);
     sdk = await load("index.js");
     ({ ReadOnlyAuthStorage } = await load("core/auth-storage.js"));
@@ -113,6 +147,7 @@ async function discover(kind, entry) {
     const seen = new Set();
     const validId = value => typeof value === "string" && value.trim() === value &&
       value.length > 0 && value.length <= 1024 && !/[\u0000-\u001f\u007f-\u009f]/u.test(value);
+    const defaultEffortFor = await modelDefault(sdk, root, dir);
     const result = [];
     for (const model of models) {
       const { provider, id, contextWindow, reasoning } = model;
@@ -127,7 +162,8 @@ async function discover(kind, entry) {
           .map(level => [level, map[level] === null ? null : true]),
       );
       const name = validId(model.name) ? model.name : id;
-      result.push({ provider, id, name, contextWindow, reasoning, thinkingLevelMap });
+      const defaultEffort = reasoning ? defaultEffortFor(model) : undefined;
+      result.push({ provider, id, name, contextWindow, reasoning, thinkingLevelMap, defaultEffort });
     }
     return { status: "models", models: result };
   } catch {

@@ -1,8 +1,11 @@
 //! Application-owned tasks; neither execution nor delivery uses a pane.
 mod bridge;
 mod child;
+mod interaction;
 
 pub(crate) use bridge::{Action, Bridge, Caller, Request, Response};
+pub(crate) use child::Launch;
+use interaction::Interactions;
 
 use std::{collections::HashMap, time::Duration};
 
@@ -12,12 +15,13 @@ use e_agent::storage::{
     TaskId, ACTIVE_TASK_LIMIT, MAX_SUMMARY_BYTES,
 };
 use e_runtime::{
+    agent::InteractionEvent,
     delegation_guidance::{CANCELLING_TASK_NEXT, RUNNING_TASK_NEXT},
-    BackendId,
+    AgentRequest, BackendId, Binding,
 };
 use serde_json::{json, Value};
 use tokio::{
-    sync::{oneshot, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::Instant,
 };
@@ -45,16 +49,45 @@ struct Offer {
 
 type ChildExit = (TaskId, BackendId, anyhow::Result<TaskChildState>);
 
-#[derive(Default)]
+struct Child {
+    binding: Binding,
+    cancel: watch::Sender<bool>,
+    replies: mpsc::Sender<AgentRequest>,
+}
+
+pub(crate) struct ChildEvent {
+    binding: Binding,
+    interaction: InteractionEvent,
+}
+
 pub(crate) struct Delegation {
     jobs: JoinSet<ChildExit>,
-    cancels: HashMap<TaskId, watch::Sender<bool>>,
+    children: HashMap<TaskId, Child>,
+    events: (
+        mpsc::Sender<Box<ChildEvent>>,
+        mpsc::Receiver<Box<ChildEvent>>,
+    ),
+    interactions: Interactions,
     waiting: Option<oneshot::Sender<Response>>,
     offer: Option<Offer>,
 }
 
+impl Default for Delegation {
+    fn default() -> Self {
+        Self {
+            jobs: JoinSet::new(),
+            children: HashMap::new(),
+            events: mpsc::channel(16),
+            interactions: Interactions::default(),
+            waiting: None,
+            offer: None,
+        }
+    }
+}
+
 pub(crate) enum Progress {
     Child(Result<ChildExit, tokio::task::JoinError>),
+    Interaction(Box<ChildEvent>),
     ReceiptExpired,
     NativeDeliveryExpired,
 }
@@ -64,19 +97,14 @@ impl Delegation {
         &mut self,
         lease: &Conversation,
         parent: &Parent,
-        launch: NativeLaunch,
+        launch: Launch,
+        binding: Binding,
         task: TaskId,
         prompt: String,
     ) -> anyhow::Result<(Value, bool)> {
-        let backend = launch.backend;
+        let backend = launch.backend();
         let agent = backend.name();
-        if let Some(reason) = unsupported_target(backend) {
-            anyhow::bail!("{reason}");
-        }
-        ensure!(
-            launch.cwd.is_dir(),
-            "Restore the verified parent workspace before delegating"
-        );
+        let workspace = launch.cwd().to_path_buf();
         ensure!(
             !prompt.trim().is_empty() && prompt.len() <= MAX_SUMMARY_BYTES,
             "Provide a nonempty, self-contained brief up to 16 KiB"
@@ -86,14 +114,13 @@ impl Delegation {
             ensure!(
                 parent.owns(&existing)
                     && existing.target_agent == agent
-                    && existing.prompt_summary == prompt,
+                    && existing.prompt_summary == prompt
+                    && existing.workspace.as_deref().map(std::path::Path::new)
+                        == Some(workspace.as_path()),
                 "Application tool call identity was already used"
             );
             return Ok((status(&existing), false));
         }
-        let executable = launch
-            .locate_executable()
-            .with_context(|| missing_executable(backend))?;
         lease
             .queue_task(TaskAdmission {
                 id: task.clone(),
@@ -102,35 +129,40 @@ impl Delegation {
                 parent_run: parent.run.clone(),
                 target_agent: agent.into(),
                 prompt_summary: prompt.into(),
+                workspace: workspace.clone(),
             })
             .await?;
         let (signal, cancel) = watch::channel(false);
-        self.cancels.insert(task.clone(), signal);
+        let (reply, replies) = mpsc::channel(4);
+        self.children.insert(
+            task.clone(),
+            Child {
+                binding,
+                cancel: signal,
+                replies: reply,
+            },
+        );
+        let ports = child::Ports {
+            cancel,
+            replies,
+            events: self.events.0.clone(),
+        };
         let (lease, id, brief) = (lease.clone(), task.clone(), prompt.to_owned());
         self.jobs.spawn(async move {
-            let result = child::run(
-                lease,
-                id.clone(),
-                backend,
-                executable,
-                launch.cwd,
-                brief,
-                cancel,
-            )
-            .await;
+            let result = child::run(lease, id.clone(), binding, launch, brief, ports).await;
             (id, backend, result)
         });
         Ok((
-            json!({"task_id":task, "agent":agent, "status":"running", "next":RUNNING_TASK_NEXT}),
+            json!({"task_id":task, "agent":agent, "workspace":workspace, "status":"running", "next":RUNNING_TASK_NEXT}),
             true,
         ))
     }
 
     pub async fn cancel(&self, lease: &Conversation, task: &AppTask) -> anyhow::Result<Value> {
         if self
-            .cancels
+            .children
             .get(&task.id)
-            .is_some_and(|signal| signal.send(true).is_ok())
+            .is_some_and(|child| child.cancel.send(true).is_ok())
         {
             return Ok(
                 json!({"task_id":task.id, "status":"cancellation_requested", "next":CANCELLING_TASK_NEXT}),
@@ -245,6 +277,7 @@ impl Delegation {
     pub async fn next(&mut self, native_deadline: Option<Instant>) -> Progress {
         tokio::select! {
             result = self.jobs.join_next(), if !self.jobs.is_empty() => Progress::Child(result.expect("nonempty job set")),
+            Some(event) = self.events.1.recv() => Progress::Interaction(event),
             _ = async {
                 match &self.offer {
                     Some(offer) => tokio::time::sleep_until(offer.deadline).await,
@@ -261,7 +294,39 @@ impl Delegation {
     }
 
     pub fn settled(&mut self, id: &TaskId) {
-        self.cancels.remove(id);
+        if let Some(child) = self.children.remove(id) {
+            self.interactions.retire(child.binding);
+        }
+    }
+
+    pub fn interact(&mut self, event: ChildEvent) -> Option<(&TaskId, &'static str)> {
+        let (id, _) = self
+            .children
+            .iter()
+            .find(|(_, child)| child.binding == event.binding)?;
+        self.interactions
+            .observe(event, id)
+            .map(|notice| (id, notice))
+    }
+
+    pub fn sync_interactions(&self, state: &mut e_tui::runtime::state::RuntimeState) {
+        self.interactions.sync(state);
+    }
+
+    pub fn answer(&mut self, request: &AgentRequest) -> Option<anyhow::Result<()>> {
+        let (binding, response) = self.interactions.take_answer(request)?;
+        Some(
+            self.children
+                .values()
+                .find(|child| child.binding == binding)
+                .context("The child interaction is no longer active")
+                .and_then(|child| {
+                    child
+                        .replies
+                        .try_send(response)
+                        .context("The child could not receive the answer")
+                }),
+        )
     }
 
     pub fn drop_receiver(&mut self) {
@@ -270,8 +335,8 @@ impl Delegation {
 
     pub fn stop(&mut self) {
         self.drop_receiver();
-        for cancel in self.cancels.values() {
-            let _ = cancel.send(true);
+        for child in self.children.values() {
+            let _ = child.cancel.send(true);
         }
     }
 
@@ -300,7 +365,7 @@ pub(crate) async fn lookup(lease: &Conversation, id: &str) -> anyhow::Result<App
 
 pub(crate) fn status(task: &AppTask) -> Value {
     let mut payload = json!({"task_id": task.id, "agent": task.target_agent, "status": task.child_state.as_str().to_ascii_lowercase(),
-        "delivery_state": task.delivery_state, "result": task.result_summary, "error": task.error_reason});
+        "delivery_state": task.delivery_state, "workspace": task.workspace, "result": task.result_summary, "error": task.error_reason});
     if matches!(
         task.child_state,
         TaskChildState::Queued | TaskChildState::Running | TaskChildState::Cancelling
@@ -313,41 +378,34 @@ pub(crate) fn status(task: &AppTask) -> Value {
 pub(crate) async fn capabilities(
     lease: &Conversation,
     parent_agent: BackendId,
-    targets: [NativeLaunch; 2],
+    targets: [NativeLaunch; 3],
 ) -> anyhow::Result<Value> {
     let active_tasks = lease.active_task_count().await?;
     let targets = targets.map(|launch| {
         let available = launch.locate_executable().is_some();
         let mut target = json!({"agent": launch.backend.name(), "available": available,
-            "mode": "ephemeral", "sandbox": "read_only", "network_access": false,
-            "approval_ceiling": "never", "max_prompt_bytes": MAX_SUMMARY_BYTES});
+            "mode": "native", "max_prompt_bytes": MAX_SUMMARY_BYTES});
         if !available {
             target["reason"] = json!(missing_executable(launch.backend));
         }
         target
     });
-    let unavailable = [BackendId::Antigravity, BackendId::Dsh].map(|backend| {
-        json!({"agent": backend.name(), "available": false, "reason": unsupported_target(backend)})
-    });
+    let unavailable = [json!({"agent": "dsh", "available": false, "reason": DSH_UNAVAILABLE})];
     Ok(
         json!({"parent_agent": parent_agent.name(), "max_active_tasks": ACTIVE_TASK_LIMIT,
         "active_tasks": active_tasks, "targets": targets, "unavailable_agents": unavailable}),
     )
 }
 
-fn unsupported_target(backend: BackendId) -> Option<&'static str> {
-    match backend {
-        BackendId::Antigravity => Some("Antigravity child confinement is not qualified. Choose codex or pi for a read-only task, or open Antigravity separately."),
-        BackendId::Dsh => Some("DSH does not support a constrained child. Choose codex or pi for a read-only task, or open DSH separately."),
-        BackendId::Codex | BackendId::Pi => None,
-    }
-}
+pub(crate) const DSH_UNAVAILABLE: &str =
+    "DSH does not expose correlated task settlement; open a DSH conversation separately";
 
-fn missing_executable(backend: BackendId) -> &'static str {
+pub(crate) fn missing_executable(backend: BackendId) -> &'static str {
     match backend {
         BackendId::Pi => "Pi executable not found; install Pi or configure --pi or PIE_PI_COMMAND before delegating",
         BackendId::Codex => "Codex executable not found; install Codex or set EAGENT_CODEX_EXECUTABLE to its absolute path before delegating",
-        _ => unreachable!("unqualified delegation target"),
+        BackendId::Antigravity => "Antigravity executable not found; install agy or set EAGENT_ANTIGRAVITY_EXECUTABLE to its absolute path before delegating",
+        BackendId::Dsh => DSH_UNAVAILABLE,
     }
 }
 

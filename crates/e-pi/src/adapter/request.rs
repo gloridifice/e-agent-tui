@@ -298,6 +298,17 @@ fn route_request(
             model,
             reasoning_effort,
         } => {
+            let same_model = adapter.current_model.as_ref().is_some_and(|current| {
+                current.get("provider").and_then(serde_json::Value::as_str) == Some(provider.as_str())
+                    && current.get("id").and_then(serde_json::Value::as_str) == Some(model.as_str())
+            });
+            if same_model && adapter.pending_compaction.is_none() {
+                if let Some(level) = reasoning_effort {
+                    let id = adapter.request_id("thinking");
+                    adapter.configuration_request = Some(id.clone());
+                    return AdapterOutput::command(RpcCommand::SetThinkingLevel { id: Some(id), level });
+                }
+            }
             let id = adapter.request_id("model");
             adapter.configuration_request = Some(id.clone());
             adapter

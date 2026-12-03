@@ -134,6 +134,19 @@ impl InputPageSession {
         Self::new(InputPage::Effort(EffortPage::loading()))
     }
 
+    pub(crate) fn effort_for(
+        backend: e_runtime::BackendId,
+        current: &ModelSelection,
+        reasoning: &crate::agent::ModelReasoning,
+    ) -> Self {
+        let mut effort = EffortPage::loading();
+        effort.backend = Some(backend);
+        effort.apply_route(Some(current.clone()), Some(reasoning));
+        let mut session = Self::new(InputPage::Effort(effort));
+        session.rebuild_focus();
+        session
+    }
+
     pub fn resume() -> Self {
         Self::new(InputPage::Resume(ResumePage::loading()))
     }
@@ -167,6 +180,7 @@ impl InputPageSession {
 
     pub fn key_scope(&self) -> Scope {
         match &self.page {
+            InputPage::ModelPicker(_) => Scope::PageModel,
             InputPage::Settings(settings) => settings.key_scope(),
             InputPage::Login(login) => login.key_scope(),
             InputPage::Resume(_) => Scope::PageResume,
@@ -178,7 +192,10 @@ impl InputPageSession {
 
     pub fn handle_key(&mut self, key: &KeyEvent, config: &mut Config) -> PageOutcome {
         if let InputPage::ModelPicker(picker) = &mut self.page {
-            return picker.handle_input(config.key_mapping.model_input(key), config);
+            return picker.handle_input(
+                config.key_mapping.model_input_for(Scope::PageModel, key),
+                config,
+            );
         }
         let key = if matches!(&self.page, InputPage::Model(model) if !model.read_only) {
             config.key_mapping.model_input(key)

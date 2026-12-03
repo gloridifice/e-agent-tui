@@ -390,11 +390,12 @@ impl LiveTranscript {
         &mut self,
         op: Option<OperationId>,
         event: &AgentEvent,
+        model: Option<storage::UsedModel>,
     ) -> storage::Result<()> {
         if self.failed {
             return Ok(());
         }
-        let result = self.capture(op, event).await;
+        let result = self.capture(op, event, model).await;
         self.failed |= result.is_err();
         result
     }
@@ -403,6 +404,7 @@ impl LiveTranscript {
         &mut self,
         op: Option<OperationId>,
         event: &AgentEvent,
+        model: Option<storage::UsedModel>,
     ) -> storage::Result<()> {
         if self.tracks_native_admission() && !self.owns(op) {
             return Ok(());
@@ -429,7 +431,7 @@ impl LiveTranscript {
                 session_id,
                 expects_run: true,
             }) if self.matches(op, request_id, session_id) => {
-                self.accept().await?;
+                self.accept(model).await?;
             }
             AgentEvent::Interaction(InteractionEvent::PromptSettlement {
                 request_id,
@@ -442,7 +444,7 @@ impl LiveTranscript {
                 if self.frontend == FrontendKind::Pi && self.native_input.is_some() {
                     if matches!(&record.fact, TimelineFact::UserMessage { text, source_kind, .. } if source_kind.as_deref() == Some("user") && self.native_input.as_ref().is_some_and(|input| *text == input.wire_text))
                     {
-                        return self.accept().await;
+                        return self.accept(model).await;
                     }
                     self.fact(&record.fact).await?;
                     if matches!(record.fact, TimelineFact::RunFinished) {
@@ -470,7 +472,7 @@ impl LiveTranscript {
         Ok(())
     }
 
-    async fn accept(&mut self) -> storage::Result<()> {
+    async fn accept(&mut self, model: Option<storage::UsedModel>) -> storage::Result<()> {
         let mut input = self.native_input.take().expect("matched input");
         if input.state == DeliveryState::Uncertain {
             let mut user = self.record(
@@ -481,7 +483,7 @@ impl LiveTranscript {
             )?;
             user.attachments = std::mem::take(&mut input.artifacts);
             self.conversation
-                .accept_input(input.delivery.clone(), user)
+                .accept_input_with_model(input.delivery.clone(), user, model)
                 .await?;
             if let Some(context) = &input.context {
                 self.conversation

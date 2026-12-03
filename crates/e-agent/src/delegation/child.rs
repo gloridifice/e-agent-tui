@@ -1,19 +1,82 @@
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
 use e_agent::storage::{Conversation, TaskChildState as State, TaskId, MAX_SUMMARY_BYTES};
 use e_runtime::{
-    agent::{InteractionEvent, TimelineEvent, TimelineFact, ToolCapability},
+    agent::{
+        AgentStatus, CatalogEvent, InteractionEvent, ModelSelection, SessionEvent, TimelineEvent,
+        TimelineFact,
+    },
     delegation_guidance::format_child_task_prompt,
-    AgentEvent, AgentRequest, ApprovalCeiling, BackendId, Binding, CommandEnvelope, LaunchBoundary,
-    LaunchPolicy, LaunchRequest, OperationId, PromptInput, ReadableRoots, RuntimeCommand,
-    RuntimeError, RuntimeErrorKind, RuntimeEventKind, RuntimeFactory, RuntimeHandle, SandboxMode,
+    AgentEvent, AgentRequest, BackendId, Binding, CommandEnvelope, OperationId, PromptInput,
+    RuntimeCommand, RuntimeErrorKind, RuntimeEventKind, RuntimeHandle,
 };
 use tokio::{
-    sync::watch,
+    sync::{mpsc, watch},
     time::{timeout, Instant},
 };
 
-use super::truncate;
+use super::{truncate, ChildEvent};
+use crate::backends::NativeLaunch;
+
+pub(crate) enum Launch {
+    Pi {
+        options: Box<e_pi::process::PiLaunchOptions>,
+        compaction_path: std::path::PathBuf,
+        retry: bool,
+    },
+    Native(NativeLaunch, Option<ModelSelection>),
+}
+
+impl Launch {
+    pub(super) fn backend(&self) -> BackendId {
+        match self {
+            Self::Pi { .. } => BackendId::Pi,
+            Self::Native(launch, _) => launch.backend,
+        }
+    }
+
+    pub(super) fn cwd(&self) -> &std::path::Path {
+        match self {
+            Self::Pi { options, .. } => &options.cwd,
+            Self::Native(launch, _) => &launch.cwd,
+        }
+    }
+
+    fn route(&self) -> Option<&ModelSelection> {
+        match self {
+            Self::Pi { options, .. } => options.initial_route.as_ref(),
+            Self::Native(_, route) => route.as_ref(),
+        }
+    }
+
+    fn open(self, binding: Binding) -> anyhow::Result<RuntimeHandle> {
+        match self {
+            Self::Pi {
+                options,
+                compaction_path,
+                retry,
+            } => Ok(e_pi::session_worker::PiFactory::open_session(
+                binding,
+                *options,
+                Some(compaction_path),
+                retry,
+            )),
+            Self::Native(launch, route) => launch.open(binding, None, route, None, Vec::new()),
+        }
+    }
+}
+
+pub(super) struct Ports {
+    pub cancel: watch::Receiver<bool>,
+    pub replies: mpsc::Receiver<AgentRequest>,
+    pub events: mpsc::Sender<Box<ChildEvent>>,
+}
+
+struct Input {
+    prompt: String,
+    route: Option<ModelSelection>,
+    backend: BackendId,
+}
 
 const PROMPT: OperationId = OperationId(1);
 const INTERRUPT: OperationId = OperationId(2);
@@ -33,47 +96,23 @@ impl Outcome {
 pub(super) async fn run(
     lease: Conversation,
     task: TaskId,
-    backend: BackendId,
-    executable: PathBuf,
-    cwd: PathBuf,
+    binding: Binding,
+    launch: Launch,
     brief: String,
-    cancel: watch::Receiver<bool>,
+    ports: Ports,
 ) -> anyhow::Result<State> {
-    let prompt = format_child_task_prompt(&cwd.to_string_lossy(), &brief);
-    let boundary = LaunchBoundary {
-        workspace: cwd.clone(),
-        readable_roots: ReadableRoots::NativeAmbient,
-        sandbox: SandboxMode::ReadOnly,
-        approval_ceiling: ApprovalCeiling::Never,
+    let input = Input {
+        prompt: format_child_task_prompt(&launch.cwd().to_string_lossy(), &brief),
+        route: launch.route().cloned(),
+        backend: launch.backend(),
     };
     let mut phase = State::Queued;
-    let outcome = if *cancel.borrow() {
+    let outcome = if *ports.cancel.borrow() {
         Outcome(State::Cancelled, None, None)
     } else {
-        let launch = LaunchRequest {
-            binding: Binding {
-                instance: 1,
-                epoch: 1,
-            }, // This worker's channels are private to the task.
-            cwd,
-            continuation: None,
-            initial_route: None,
-            policy: LaunchPolicy::ConstrainedChild {
-                requested: boundary.clone(),
-                parent: boundary,
-            },
-            host_tools: Vec::new(),
-            host_mcp: None,
-            system_guidance: Vec::new(),
-        };
-        let opened = match backend {
-            BackendId::Codex => run_codex(executable, launch),
-            BackendId::Pi => run_pi(executable, launch),
-            _ => unreachable!("unqualified delegation target"),
-        };
-        match opened {
+        match launch.open(binding) {
             Ok(mut child) => {
-                let outcome = execute(&mut child, &lease, &task, &mut phase, prompt, cancel).await;
+                let outcome = execute(&mut child, &lease, &task, &mut phase, input, ports).await;
                 let cleanup = child.shutdown().await;
                 let outcome = outcome?;
                 match (outcome.0, cleanup) {
@@ -83,7 +122,7 @@ pub(super) async fn run(
                     _ => outcome,
                 }
             }
-            Err(error) => Outcome::failed(error.message),
+            Err(error) => Outcome::failed(error.to_string()),
         }
     };
     let Outcome(state, result, reason) = outcome;
@@ -105,22 +144,18 @@ pub(super) async fn run(
     Ok(state)
 }
 
-fn run_codex(executable: PathBuf, launch: LaunchRequest) -> Result<RuntimeHandle, RuntimeError> {
-    e_codex::CodexFactory::new(executable).open(launch)
-}
-
-fn run_pi(executable: PathBuf, launch: LaunchRequest) -> Result<RuntimeHandle, RuntimeError> {
-    let executable = executable.into_os_string().into_string().map_err(|_| {
-        RuntimeError::new(
-            RuntimeErrorKind::Rejected,
-            "Pi executable path must be UTF-8",
-        )
-    })?;
-    e_pi::session_worker::PiFactory {
-        executable: Some(executable),
-        compaction_path: None,
+fn settled(reason: Option<&str>, answer: String, timed_out: bool, phase: State) -> Outcome {
+    match reason {
+        Some("completed" | "end_turn" | "stop") => Outcome(State::Completed, Some(answer), None),
+        Some("interrupted" | "cancelled" | "aborted") if timed_out => {
+            Outcome::failed("Child exceeded its time limit and was interrupted")
+        }
+        Some("interrupted" | "cancelled" | "aborted") if phase == State::Cancelling => {
+            Outcome(State::Cancelled, None, None)
+        }
+        Some(_) => Outcome::failed("Child turn did not complete successfully"),
+        None => Outcome::uncertain("Child settlement did not include a turn outcome"),
     }
-    .open(launch)
 }
 
 async fn execute(
@@ -128,16 +163,42 @@ async fn execute(
     lease: &Conversation,
     task: &TaskId,
     phase: &mut State,
-    prompt: String,
-    mut cancel: watch::Receiver<bool>,
+    Input {
+        prompt,
+        route,
+        backend,
+    }: Input,
+    Ports {
+        mut cancel,
+        mut replies,
+        events,
+    }: Ports,
 ) -> anyhow::Result<Outcome> {
     let startup = timeout(Duration::from_secs(30), async {
+        let mut current = None;
         while let Some(event) = child.recv().await {
             if event.binding != child.binding() {
                 continue;
             }
             match event.kind {
-                RuntimeEventKind::Ready(_) => return Ok(()),
+                RuntimeEventKind::Agent(AgentEvent::Catalog(CatalogEvent::Models {
+                    current: model,
+                    ..
+                })) => current = model,
+                RuntimeEventKind::Ready(_) => {
+                    if let Some(expected) = &route {
+                        if !current.as_ref().is_some_and(|actual| {
+                            actual.provider == expected.provider
+                                && actual.model == expected.model
+                                && expected.reasoning_effort.as_ref().is_none_or(|effort| {
+                                    actual.reasoning_effort.as_ref() == Some(effort)
+                                })
+                        }) {
+                            return Err("The child did not confirm the requested model and effort; no task was sent".into());
+                        }
+                    }
+                    return Ok(());
+                }
                 RuntimeEventKind::Error(error) => return Err(error.message),
                 _ => {}
             }
@@ -175,6 +236,9 @@ async fn execute(
     let mut dispatched = false;
     let mut outcome = None;
     let mut answer = String::new();
+    let mut reply_op = INTERRUPT.0;
+    let pi = backend == BackendId::Pi;
+    let mut pi_run_finished = false;
     loop {
         tokio::select! {
             event = child.recv() => {
@@ -183,25 +247,47 @@ async fn execute(
                 match event.kind {
                     RuntimeEventKind::Error(error) if matches!(error.kind, RuntimeErrorKind::Transport | RuntimeErrorKind::Uncertain | RuntimeErrorKind::Cancelled) => return Ok(Outcome::uncertain(error.message)),
                     RuntimeEventKind::Error(error) if event.operation == Some(PROMPT) && (error.kind == RuntimeErrorKind::Rejected || !dispatched) => return Ok(Outcome::failed(error.message)),
-                    RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::PromptDispatched { .. })) if event.operation == Some(PROMPT) => dispatched = true,
-                    RuntimeEventKind::Agent(AgentEvent::Timeline(TimelineEvent::Append(record))) if event.operation == Some(PROMPT) => match record.fact {
-                        TimelineFact::AssistantMessage { text, .. } if !text.trim().is_empty() => answer = truncate(&text, MAX_SUMMARY_BYTES).into(),
-                        TimelineFact::ToolCall(tool) if matches!(&tool.capability, ToolCapability::Custom { namespace, name } if namespace == "codex" && name == "collaboration") => {
-                            return Ok(Outcome::uncertain("Codex reported unexpected native collaboration; child settlement is unverified"));
+                    RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::PromptDispatched { request_id, .. }))
+                        if event.operation == Some(PROMPT) || (pi && request_id.starts_with("pie-prompt-")) => dispatched = true,
+                    RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::PromptRejected { .. })) if pi => return Ok(Outcome::failed("Pi rejected the delegated prompt")),
+                    RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::Error { code, message }))
+                        if pi && code == "input-failed" => return Ok(Outcome::failed(message)),
+                    RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::Approval { review: None, .. })) if !pi => {
+                        return Ok(Outcome::uncertain("The native runtime sent an approval without a review"));
+                    }
+                    RuntimeEventKind::Agent(AgentEvent::Interaction(interaction @ (
+                        InteractionEvent::Approval { .. } | InteractionEvent::ApprovalWithdrawn { .. } |
+                        InteractionEvent::Question { .. } | InteractionEvent::QuestionResolved { .. }
+                    ))) => {
+                        if events.try_send(Box::new(ChildEvent { binding: event.binding, interaction })).is_err() {
+                            return Ok(Outcome::uncertain("Could not relay the child interaction"));
                         }
+                    }
+                    RuntimeEventKind::Agent(AgentEvent::Timeline(TimelineEvent::Append(record))) if (pi && dispatched) || event.operation == Some(PROMPT) => match record.fact {
+                        TimelineFact::RunStarted if pi => { pi_run_finished = false; outcome = None; answer.clear(); }
+                        TimelineFact::RunFinished if pi => pi_run_finished = true,
+                        TimelineFact::AssistantMessage { text, .. } if !text.trim().is_empty() => answer = truncate(&text, MAX_SUMMARY_BYTES).into(),
                         TimelineFact::TurnEnd { reason, .. } => outcome = reason,
                         _ => {}
                     },
-                    RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::PromptSettlement { confirmed: true, .. })) if event.operation == Some(PROMPT) => {
-                        return Ok(match outcome.as_deref() {
-                            Some("completed") => Outcome(State::Completed, Some(answer), None),
-                            Some("interrupted") if timed_out => Outcome::failed("Child exceeded its time limit and was interrupted"),
-                            Some("interrupted") if *phase == State::Cancelling => Outcome(State::Cancelled, None, None),
-                            Some(_) => Outcome::failed("Child turn did not complete successfully"),
-                            None => Outcome::uncertain("Child settlement did not include a turn outcome"),
+                    RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::PromptSettlement { confirmed, .. })) if event.operation == Some(PROMPT) => {
+                        return Ok(if confirmed {
+                            settled(outcome.as_deref(), answer, timed_out, *phase)
+                        } else {
+                            Outcome::uncertain("The native runtime did not confirm child settlement")
                         });
                     }
+                    RuntimeEventKind::Agent(AgentEvent::Session(SessionEvent::Status(AgentStatus::Idle))) if pi && pi_run_finished => {
+                        return Ok(settled(outcome.as_deref(), answer, timed_out, *phase));
+                    }
                     _ => {}
+                }
+                continue;
+            }
+            Some(reply) = replies.recv() => {
+                reply_op += 1;
+                if send.try_send(CommandEnvelope { operation: OperationId(reply_op), command: RuntimeCommand::Agent(reply) }).is_err() {
+                    return Ok(Outcome::uncertain("Could not answer the child interaction"));
                 }
                 continue;
             }

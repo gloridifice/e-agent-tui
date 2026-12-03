@@ -35,22 +35,30 @@ pub struct RenderLine {
     /// Full-width background fill: the UI pads the row to the area width
     /// with Night (`bg`, glow-style code/mermaid blocks).
     pub fill: bool,
+    pub(crate) code_body: bool,
     pub(crate) copy: Option<crate::wrap::CopyRow>,
 }
 
 impl RenderLine {
-    pub(crate) fn layout_line(&self) -> crate::wrap::LayoutLine {
-        crate::wrap::LayoutLine {
-            line: self.line.clone(),
-            copy: self.copy_row(),
-        }
-    }
-
-    pub(crate) fn copy_row(&self) -> crate::wrap::CopyRow {
-        self.copy.clone().unwrap_or_else(|| crate::wrap::CopyRow {
-            content: 0..self.line.width(),
-            join_before: None,
-        })
+    pub(crate) fn layout_rows(
+        source: Option<&Self>,
+        line: Line<'static>,
+        width: usize,
+    ) -> impl Iterator<Item = crate::wrap::LayoutLine> {
+        let (single, wrapped) = if let Some(source) = source {
+            if source.code_body {
+                (None, Some(code::layout_body(line, width)))
+            } else {
+                let copy = source.copy.clone().unwrap_or_else(|| crate::wrap::CopyRow {
+                    content: 0..source.line.width(),
+                    join_before: None,
+                });
+                (Some(crate::wrap::LayoutLine { line, copy }), None)
+            }
+        } else {
+            (Some(line.into()), None)
+        };
+        single.into_iter().chain(wrapped.into_iter().flatten())
     }
 }
 
@@ -261,6 +269,7 @@ fn blank_row(unit: u64, atomic: bool) -> RenderLine {
         raw_line: None,
         atomic,
         fill: false,
+        code_body: false,
         copy: None,
     }
 }
@@ -390,6 +399,7 @@ fn render_block(
                     raw_line: Some(i),
                     atomic: false,
                     fill: false,
+                    code_body: false,
                     copy: None,
                 });
             }
@@ -437,6 +447,7 @@ fn render_block(
                     raw_line: Some(i),
                     atomic: false,
                     fill: false,
+                    code_body: false,
                     copy: None,
                 });
             }
@@ -483,6 +494,7 @@ fn render_block(
                 raw_line: Some(0),
                 atomic: false,
                 fill: false,
+                code_body: false,
                 copy: None,
             });
         }
@@ -494,6 +506,7 @@ fn render_block(
                     raw_line: Some(i),
                     atomic: false,
                     fill: false,
+                    code_body: false,
                     copy: None,
                 });
             }
@@ -552,6 +565,7 @@ fn render_quote(
                     raw_line: Some(index),
                     atomic: false,
                     fill: false,
+                    code_body: false,
                     copy: Some(row.copy),
                 });
             }
@@ -784,6 +798,7 @@ impl ListRenderer<'_> {
                     raw_line: Some(self.raw_line_no),
                     atomic: false,
                     fill: false,
+                    code_body: false,
                     copy: Some(row.copy),
                 });
             }

@@ -1,6 +1,10 @@
 use std::path::PathBuf;
 
-use e_agent::storage::{Conversation, ConversationId, RecordContent, Store, TaskId, Watermark};
+use e_agent::storage::{
+    Conversation, ConversationId, GitCheckout, RecordContent, Store, TaskId, Watermark,
+};
+
+use crate::worktrees;
 use e_runtime::{
     agent::{AgentStatus, ModelSelection, TimelineFact, TimelineRecord},
     BackendId, PromptInput,
@@ -28,8 +32,12 @@ struct DraftRoute {
 pub(crate) struct LocalConversation {
     pub lease: Conversation,
     pub cwd: PathBuf,
+    pub checkout: Option<GitCheckout>,
+    pub previous_workspace: Option<PathBuf>,
+    workspace_available: bool,
     pub agent: BackendId,
     pub pending_route: Option<ModelSelection>,
+    pub resolve_startup_effort: bool,
     title: String,
     before: Option<Watermark>,
     draft: Option<SavedComposer>,
@@ -43,6 +51,7 @@ impl LocalConversation {
         cwd: PathBuf,
         agent: BackendId,
     ) -> anyhow::Result<Self> {
+        let id_is_resume = id.is_some();
         let lease = match id {
             Some(id) => {
                 let lease = store.acquire(id).await?;
@@ -52,12 +61,27 @@ impl LocalConversation {
             None => {
                 let cwd = std::path::absolute(&cwd)?;
                 anyhow::ensure!(cwd.is_dir(), "workspace is not a directory");
+                let checkout = worktrees::discover(&cwd).await?;
                 store
-                    .create(ConversationId::random()?, cwd, "Conversation".into())
+                    .create_in_project(
+                        ConversationId::random()?,
+                        cwd,
+                        "Conversation".into(),
+                        checkout,
+                    )
                     .await?
             }
         };
-        let info = lease.info().await?;
+        let mut info = lease.info().await?;
+        if id_is_resume && info.checkout.is_none() {
+            if let Some(checkout) = worktrees::discover(&info.workspace).await? {
+                lease.remember_project(&checkout).await?;
+                info.checkout = Some(checkout);
+            }
+        }
+        let workspace_available = worktrees::available(&info.workspace, info.checkout.as_ref())
+            .await
+            .unwrap_or(false);
         let mut draft = lease
             .draft()
             .await?
@@ -78,9 +102,13 @@ impl LocalConversation {
         Ok(Self {
             lease,
             cwd: info.workspace,
+            checkout: info.checkout,
+            previous_workspace: info.previous_workspace,
+            workspace_available,
             agent,
             title: info.title,
             before,
+            resolve_startup_effort: false,
             pending_route: draft
                 .as_mut()
                 .and_then(|draft| draft.route.take())
@@ -92,6 +120,16 @@ impl LocalConversation {
             draft: draft.map(|draft| draft.composer),
             initial,
         })
+    }
+
+    pub fn set_startup_model(&mut self, model: e_agent::storage::UsedModel) {
+        self.agent = model.backend;
+        self.pending_route = Some(ModelSelection {
+            provider: model.provider,
+            model: model.model,
+            reasoning_effort: None,
+        });
+        self.resolve_startup_effort = true;
     }
 
     pub fn hydrate(&mut self, state: &mut RuntimeState, detached: bool) -> anyhow::Result<()> {
@@ -117,8 +155,27 @@ impl LocalConversation {
                 .restore_composer(draft, self.lease.id().as_str())
                 .map_err(anyhow::Error::msg)?;
         }
-        if !self.cwd.is_dir() {
-            state.push_error_message("Saved workspace unavailable. Reading and editing are local; restore the workspace before sending.");
+        state.workspace_unavailable = !self.workspace_available;
+        if !self.workspace_available {
+            let recovery = self.checkout.as_ref().map_or_else(
+                || "Restore the saved directory before sending.".into(),
+                |checkout| {
+                    format!(
+                        "Project: {}. Use /worktree to select a remaining checkout.",
+                        checkout.project.main.display()
+                    )
+                },
+            );
+            state.push_error_message(format!(
+                "Saved workspace unavailable: {}. {recovery}",
+                self.cwd.display()
+            ));
+        } else if let Some(previous) = &self.previous_workspace {
+            state.push_system_message(format!(
+                "Workspace: {} → {}",
+                previous.display(),
+                self.cwd.display()
+            ));
         }
         Ok(())
     }
@@ -126,7 +183,7 @@ impl LocalConversation {
     pub fn qualify(&self, prompt: &PromptInput) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.cwd.is_dir(),
-            "Saved workspace unavailable; restore it before sending"
+            "Saved workspace unavailable; restore it or use /worktree before sending"
         );
         anyhow::ensure!(
             prompt
@@ -136,6 +193,23 @@ impl LocalConversation {
                     && text.len() <= e_agent::storage::MAX_TEXT_BYTES),
             "First send requires a bounded ordinary text prompt; the draft was not sent"
         );
+        Ok(())
+    }
+
+    pub async fn ensure_workspace(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            worktrees::available(&self.cwd, self.checkout.as_ref()).await?,
+            "Saved workspace unavailable: {}. Restore it or use /worktree before sending",
+            self.cwd.display()
+        );
+        Ok(())
+    }
+
+    pub async fn switch_workspace(&mut self, target: PathBuf) -> anyhow::Result<()> {
+        self.lease.switch_workspace(&self.cwd, &target).await?;
+        self.checkout.as_mut().expect("saved project").root = target.clone();
+        self.previous_workspace = Some(std::mem::replace(&mut self.cwd, target));
+        self.workspace_available = true;
         Ok(())
     }
 
@@ -179,6 +253,12 @@ impl LocalConversation {
                             ""
                         }
                     ));
+                    if let Some(workspace) = task.workspace {
+                        lines
+                            .last_mut()
+                            .expect("task line")
+                            .push_str(&format!(" · {workspace}"));
+                    }
                 }
                 Ok(lines.join("\n"))
             }

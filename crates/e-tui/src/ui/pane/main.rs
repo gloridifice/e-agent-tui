@@ -164,6 +164,7 @@ fn render_main_pane_with_cursor(
                 &state.shell.name,
                 &state.config.prompt_macros,
                 &[],
+                state.session.app_task_retry_frame(),
                 None,
                 state.viewport.is_none_or(|view| view.focused),
                 &mut state.render.selection_layout,
@@ -265,6 +266,7 @@ fn render_main_pane_with_cursor(
             &state.shell.name,
             &state.config.prompt_macros,
             &state.session.delegated_tasks(),
+            state.session.app_task_retry_frame(),
             if state.side_session_opening {
                 Some(region::composer::BottomHint::SideOpening(
                     state.config.language,

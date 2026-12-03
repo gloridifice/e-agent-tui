@@ -428,6 +428,11 @@ impl Conversation {
                         .push_system_message(format!("[App Task {}] {message}", &id.as_str()[..8]));
                 }
             }
+            Progress::RetryChanged => {
+                self.delegation
+                    .sync_retry_status(&mut self.state.lock().unwrap());
+                return;
+            }
             Progress::ReceiptExpired => {
                 let lease = self.local().lease.clone();
                 if let Err(error) = self.delegation.expire(&lease).await {

@@ -38,11 +38,12 @@ pub(super) fn fit<'a>(entries: &[&'a DelegatedTask], budget: usize) -> Strip<'a>
             return strip;
         }
         for running in [true, false] {
-            for entry in entries
-                .iter()
-                .copied()
-                .filter(|e| (e.status == DelegatedStatus::Running) == running)
-            {
+            for entry in entries.iter().copied().filter(|e| {
+                matches!(
+                    e.status,
+                    DelegatedStatus::Running | DelegatedStatus::Retrying
+                ) == running
+            }) {
                 if strip.width + width(entry) <= budget {
                     strip.entries.push(entry);
                     strip.hidden -= 1;
@@ -58,7 +59,7 @@ pub(super) fn fit<'a>(entries: &[&'a DelegatedTask], budget: usize) -> Strip<'a>
 }
 
 impl Strip<'_> {
-    pub fn line(&self, theme: &Theme) -> Line<'_> {
+    pub fn line(&self, theme: &Theme, retry_frame: &'static str) -> Line<'_> {
         let palette = [
             theme.link,
             theme.running,
@@ -69,12 +70,17 @@ impl Strip<'_> {
         ];
         let mut spans = vec![Span::raw(" ")];
         for e in &self.entries {
-            spans.push(Span::styled(
-                "■ ",
-                Style::default().fg(palette[e.slot % palette.len()]),
-            ));
+            if e.status == DelegatedStatus::Retrying {
+                spans.push(Span::styled(retry_frame, Style::default().fg(theme.err)));
+                spans.push(Span::raw(" "));
+            } else {
+                spans.push(Span::styled(
+                    "■ ",
+                    Style::default().fg(palette[e.slot % palette.len()]),
+                ));
+            }
             let style = match e.status {
-                DelegatedStatus::Running => {
+                DelegatedStatus::Running | DelegatedStatus::Retrying => {
                     Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)
                 }
                 DelegatedStatus::Done => Style::default().fg(theme.dim),

@@ -80,6 +80,7 @@ pub(crate) fn render(
     shell_name: &str,
     macros: &crate::prompt_macros::PromptMacros,
     entries: &[&crate::agent::DelegatedTask],
+    retry_frame: &'static str,
     hint: Option<BottomHint<'_>>,
     focused: bool,
     selection: &mut crate::selection_layout::SelectionLayout,
@@ -147,7 +148,7 @@ pub(crate) fn render(
             frame.buffer_mut().set_line(
                 x,
                 area.bottom() - 1,
-                &strip.line(theme),
+                &strip.line(theme, retry_frame),
                 strip.width as u16,
             );
         }

@@ -765,6 +765,22 @@ impl Actor {
                     self.settle().await?;
                 }
             }
+            "error" => {
+                let owned = params["threadId"]
+                    .as_str()
+                    .zip(params["turnId"].as_str())
+                    .is_some_and(|(thread, turn)| self.owns(thread, turn));
+                if let (Some(retrying), Some(active)) = (
+                    params["willRetry"].as_bool(),
+                    self.active
+                        .as_ref()
+                        .filter(|a| owned && a.completed.is_none()),
+                ) {
+                    self.output
+                        .send(Some(active.operation), RuntimeEventKind::Retrying(retrying))
+                        .await?;
+                }
+            }
             "serverRequest/resolved" => {
                 let resolved: Resolved = decode_value(params)?;
                 if resolved.thread_id == self.thread

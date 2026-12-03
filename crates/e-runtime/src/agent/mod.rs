@@ -54,6 +54,7 @@ pub struct DelegatedTask {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DelegatedStatus {
     Running,
+    Retrying,
     Done,
     Failed,
 }

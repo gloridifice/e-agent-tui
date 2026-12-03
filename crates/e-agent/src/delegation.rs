@@ -7,7 +7,14 @@ pub(crate) use bridge::{Action, Bridge, Caller, Request, Response};
 pub(crate) use child::Launch;
 use interaction::Interactions;
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use anyhow::{ensure, Context};
 use e_agent::storage::{
@@ -21,7 +28,7 @@ use e_runtime::{
 };
 use serde_json::{json, Value};
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch, Notify},
     task::JoinSet,
     time::Instant,
 };
@@ -54,6 +61,21 @@ struct Child {
     binding: Binding,
     cancel: watch::Sender<bool>,
     replies: mpsc::Sender<AgentRequest>,
+    retry: ChildRetry,
+}
+
+#[derive(Clone)]
+struct ChildRetry {
+    active: Arc<AtomicBool>,
+    changed: Arc<Notify>,
+}
+
+impl ChildRetry {
+    fn set(&self, active: bool) {
+        if self.active.swap(active, Ordering::AcqRel) != active {
+            self.changed.notify_one();
+        }
+    }
 }
 
 pub(crate) struct ChildEvent {
@@ -69,6 +91,7 @@ pub(crate) struct Delegation {
         mpsc::Receiver<Box<ChildEvent>>,
     ),
     interactions: Interactions,
+    retry_changed: Arc<Notify>,
     waiting: Option<oneshot::Sender<Response>>,
     offer: Option<Offer>,
 }
@@ -80,6 +103,7 @@ impl Default for Delegation {
             children: HashMap::new(),
             events: mpsc::channel(16),
             interactions: Interactions::default(),
+            retry_changed: Arc::new(Notify::new()),
             waiting: None,
             offer: None,
         }
@@ -89,6 +113,7 @@ impl Default for Delegation {
 pub(crate) enum Progress {
     Child(Result<ChildExit, tokio::task::JoinError>),
     Interaction(Box<ChildEvent>),
+    RetryChanged,
     ReceiptExpired,
     NativeDeliveryExpired,
 }
@@ -135,10 +160,15 @@ impl Delegation {
             .await?;
         let (signal, cancel) = watch::channel(false);
         let (reply, replies) = mpsc::channel(4);
+        let retry = ChildRetry {
+            active: Arc::new(AtomicBool::new(false)),
+            changed: self.retry_changed.clone(),
+        };
         let ports = child::Ports {
             cancel,
             replies,
             events: self.events.0.clone(),
+            retry: retry.clone(),
         };
         let (lease, id, brief) = (lease.clone(), task.clone(), prompt.to_owned());
         let job = self.jobs.spawn(async move {
@@ -152,6 +182,7 @@ impl Delegation {
                 binding,
                 cancel: signal,
                 replies: reply,
+                retry,
             },
         );
         Ok((
@@ -280,6 +311,7 @@ impl Delegation {
         tokio::select! {
             result = self.jobs.join_next(), if !self.jobs.is_empty() => Progress::Child(result.expect("nonempty job set")),
             Some(event) = self.events.1.recv() => Progress::Interaction(event),
+            _ = self.retry_changed.notified() => Progress::RetryChanged,
             _ = async {
                 match &self.offer {
                     Some(offer) => tokio::time::sleep_until(offer.deadline).await,
@@ -318,6 +350,17 @@ impl Delegation {
         self.interactions
             .observe(event, id)
             .map(|notice| (id, notice))
+    }
+
+    pub fn sync_retry_status(&self, state: &mut e_tui::runtime::state::RuntimeState) {
+        let now = std::time::Instant::now();
+        for (id, child) in &self.children {
+            state.set_app_task_retrying(
+                id.as_str(),
+                child.retry.active.load(Ordering::Acquire),
+                now,
+            );
+        }
     }
 
     pub fn sync_interactions(&self, state: &mut e_tui::runtime::state::RuntimeState) {

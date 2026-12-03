@@ -44,3 +44,6 @@ Other parent/target pairs, model or effort overrides, scoped artifact references
 - [x] 5.1 Show named application tasks in the owning pane.
   - Acceptance: [status strip contract](../../../../specs/presentation.md#screen-and-copy).
   - Verification: Windows ConPTY smoke with existing scripted workers showed concurrent <code>/delegate --label</code> entries and their automatic expiry after settlement. Existing delegation guidance tests, Pi companion syntax, the locked offline build, and workspace formatting and Clippy passed. Managed tool calls were checked at the schema and source level, not through a live model.
+- [x] 5.2 Show child retries only in the owning pane's task strip.
+  - Acceptance: [child retry contract](../../../../specs/runtime-and-adapters.md#background-delegation) and [status strip contract](../../../../specs/presentation.md#screen-and-copy).
+  - Verification: Windows ConPTY with scripted Pi/Codex workers observed the four red frames, no retry text in the transcript, normal squares on recovery, spinner cleanup on fallback cancellation, and rejection of stale or non-retrying Codex errors. Codex 0.172.0 generated schema confirmed the native retry field. Locked offline build, workspace formatting and Clippy, existing Codex native checks, and the TUI animation check passed. No live providers were contacted.

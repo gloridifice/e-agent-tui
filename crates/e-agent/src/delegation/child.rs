@@ -1,10 +1,10 @@
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use e_agent::storage::{Conversation, TaskChildState as State, TaskId, MAX_SUMMARY_BYTES};
 use e_runtime::{
     agent::{
-        AgentStatus, CatalogEvent, InteractionEvent, ModelSelection, SessionEvent, TimelineEvent,
-        TimelineFact,
+        ActivityState, AgentStatus, CatalogEvent, InteractionEvent, ModelSelection, SessionEvent,
+        TimelineEvent, TimelineFact,
     },
     delegation_guidance::format_child_task_prompt,
     AgentEvent, AgentRequest, BackendId, Binding, CommandEnvelope, OperationId, PromptInput,
@@ -15,7 +15,7 @@ use tokio::{
     time::{timeout, Instant},
 };
 
-use super::{truncate, ChildEvent};
+use super::{truncate, ChildEvent, ChildRetry};
 use crate::backends::NativeLaunch;
 
 pub(crate) enum Launch {
@@ -70,6 +70,7 @@ pub(super) struct Ports {
     pub cancel: watch::Receiver<bool>,
     pub replies: mpsc::Receiver<AgentRequest>,
     pub events: mpsc::Sender<Box<ChildEvent>>,
+    pub retry: ChildRetry,
 }
 
 struct Input {
@@ -112,7 +113,9 @@ pub(super) async fn run(
     } else {
         match launch.open(binding) {
             Ok(mut child) => {
+                let retry = ports.retry.clone();
                 let outcome = execute(&mut child, &lease, &task, &mut phase, input, ports).await;
+                retry.set(false);
                 let cleanup = child.shutdown().await;
                 let outcome = outcome?;
                 match (outcome.0, cleanup) {
@@ -172,6 +175,7 @@ async fn execute(
         mut cancel,
         mut replies,
         events,
+        retry,
     }: Ports,
 ) -> anyhow::Result<Outcome> {
     let startup = timeout(Duration::from_secs(30), async {
@@ -239,6 +243,7 @@ async fn execute(
     let mut reply_op = INTERRUPT.0;
     let pi = backend == BackendId::Pi;
     let mut pi_run_finished = false;
+    let mut pi_retries = HashSet::new();
     loop {
         tokio::select! {
             event = child.recv() => {
@@ -247,6 +252,7 @@ async fn execute(
                 match event.kind {
                     RuntimeEventKind::Error(error) if matches!(error.kind, RuntimeErrorKind::Transport | RuntimeErrorKind::Uncertain | RuntimeErrorKind::Cancelled) => return Ok(Outcome::uncertain(error.message)),
                     RuntimeEventKind::Error(error) if event.operation == Some(PROMPT) && (error.kind == RuntimeErrorKind::Rejected || !dispatched) => return Ok(Outcome::failed(error.message)),
+                    RuntimeEventKind::Retrying(active) if event.operation == Some(PROMPT) && *phase == State::Running => retry.set(active),
                     RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::PromptDispatched { request_id, .. }))
                         if event.operation == Some(PROMPT) || (pi && request_id.starts_with("pie-prompt-")) => dispatched = true,
                     RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::PromptRejected { .. })) if pi => return Ok(Outcome::failed("Pi rejected the delegated prompt")),
@@ -266,7 +272,22 @@ async fn execute(
                     RuntimeEventKind::Agent(AgentEvent::Timeline(TimelineEvent::Append(record))) if (pi && dispatched) || event.operation == Some(PROMPT) => match record.fact {
                         TimelineFact::RunStarted if pi => { pi_run_finished = false; outcome = None; answer.clear(); }
                         TimelineFact::RunFinished if pi => pi_run_finished = true,
-                        TimelineFact::AssistantMessage { text, .. } if !text.trim().is_empty() => answer = truncate(&text, MAX_SUMMARY_BYTES).into(),
+                        TimelineFact::RetryScheduled { id, .. } | TimelineFact::RetryStarted { id, .. }
+                        | TimelineFact::RetryProgress { id, state: ActivityState::Waiting | ActivityState::Running, .. } if pi && *phase == State::Running => {
+                            pi_retries.insert(id);
+                            retry.set(true);
+                        }
+                        TimelineFact::RetryFinished { id, .. }
+                        | TimelineFact::RetryProgress { id, state: ActivityState::Success | ActivityState::Failure | ActivityState::Cancelled, .. } if pi && *phase == State::Running => {
+                            pi_retries.remove(&id);
+                            retry.set(!pi_retries.is_empty());
+                        }
+                        TimelineFact::AssistantChunk { text, reasoning, .. } if !pi && (!text.is_empty() || !reasoning.is_empty()) => retry.set(false),
+                        TimelineFact::ToolCall(_) if !pi => retry.set(false),
+                        TimelineFact::AssistantMessage { text, .. } => {
+                            if !pi { retry.set(false); }
+                            if !text.trim().is_empty() { answer = truncate(&text, MAX_SUMMARY_BYTES).into(); }
+                        },
                         TimelineFact::TurnEnd { reason, .. } => outcome = reason,
                         _ => {}
                     },
@@ -297,6 +318,7 @@ async fn execute(
                 timed_out = true;
             }
         }
+        retry.set(false);
         lease
             .transition_task_child(task.clone(), State::Running, State::Cancelling, None, None)
             .await?;

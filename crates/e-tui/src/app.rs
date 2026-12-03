@@ -266,6 +266,10 @@ impl SessionModel {
             .collect()
     }
 
+    pub(crate) fn app_task_retry_frame(&self) -> &'static str {
+        self.app_tasks.retry_frame()
+    }
+
     pub fn start_app_task(&mut self, id: String, label: String) {
         self.app_tasks.start(id, label);
     }
@@ -433,6 +437,14 @@ impl TuiApp {
             .min()
     }
 
+    pub fn set_app_task_retrying(&mut self, id: &str, retrying: bool, now: Instant) {
+        self.session.app_tasks.set_retrying(
+            id,
+            retrying,
+            now + crate::runtime::policy::animation_interval(self.config.spinner_frame_ms),
+        );
+    }
+
     pub fn reveal_deadline(&self) -> Option<Instant> {
         [
             self.transcript_reveal_deadline(),
@@ -506,7 +518,10 @@ impl TuiApp {
             false
         });
         let tips = self.render.tips.tick(now);
-        let tasks = self.session.app_tasks.expire(now);
+        let tasks = self.session.app_tasks.tick(
+            now,
+            crate::runtime::policy::animation_interval(self.config.spinner_frame_ms),
+        );
         transcript || preview || status || resume || tips || tasks
     }
 

@@ -241,6 +241,8 @@ pub enum RuntimeEventKind {
     HistoryExport(crate::HistoryExport),
     CapabilitiesChanged(Capabilities),
     HostTool(HostToolRequest),
+    /// Live native retry status for the owning turn, not a transcript event.
+    Retrying(bool),
     Error(RuntimeError),
 }
 

@@ -2,14 +2,18 @@
 mod bridge;
 mod child;
 
-pub(crate) use bridge::{Action, Bridge, Request, Response};
+pub(crate) use bridge::{Action, Bridge, Caller, Request, Response};
 
 use std::{collections::HashMap, time::Duration};
 
 use anyhow::{ensure, Context};
 use e_agent::storage::{
     AppTask, BindingId, Conversation, RunId, TaskAdmission, TaskChildState, TaskDeliveryState,
-    TaskId, MAX_SUMMARY_BYTES,
+    TaskId, ACTIVE_TASK_LIMIT, MAX_SUMMARY_BYTES,
+};
+use e_runtime::{
+    delegation_guidance::{CANCELLING_TASK_NEXT, RUNNING_TASK_NEXT},
+    BackendId,
 };
 use serde_json::{json, Value};
 use tokio::{
@@ -39,16 +43,18 @@ struct Offer {
     deadline: Instant,
 }
 
+type ChildExit = (TaskId, BackendId, anyhow::Result<TaskChildState>);
+
 #[derive(Default)]
 pub(crate) struct Delegation {
-    jobs: JoinSet<(TaskId, anyhow::Result<TaskChildState>)>,
+    jobs: JoinSet<ChildExit>,
     cancels: HashMap<TaskId, watch::Sender<bool>>,
     waiting: Option<oneshot::Sender<Response>>,
     offer: Option<Offer>,
 }
 
 pub(crate) enum Progress {
-    Child(Result<(TaskId, anyhow::Result<TaskChildState>), tokio::task::JoinError>),
+    Child(Result<ChildExit, tokio::task::JoinError>),
     ReceiptExpired,
 }
 
@@ -59,29 +65,34 @@ impl Delegation {
         parent: &Parent,
         launch: NativeLaunch,
         task: TaskId,
-        agent: &str,
         prompt: String,
     ) -> anyhow::Result<(Value, bool)> {
-        ensure!(agent == "codex", "Only codex is qualified for application delegation (read-only, no approval escalation)");
+        let backend = launch.backend;
+        let agent = backend.name();
+        if let Some(reason) = unsupported_target(backend) {
+            anyhow::bail!("{reason}");
+        }
         ensure!(
             launch.cwd.is_dir(),
             "Restore the verified parent workspace before delegating"
         );
-        let prompt = prompt.trim();
         ensure!(
-            !prompt.is_empty() && prompt.len() <= MAX_SUMMARY_BYTES,
+            !prompt.trim().is_empty() && prompt.len() <= MAX_SUMMARY_BYTES,
             "Provide a nonempty, self-contained brief up to 16 KiB"
         );
+        let prompt = prompt.trim();
         if let Some(existing) = lease.task(task.clone()).await? {
             ensure!(
-                parent.owns(&existing) && existing.prompt_summary == prompt,
-                "Pi tool call identity was already used"
+                parent.owns(&existing)
+                    && existing.target_agent == agent
+                    && existing.prompt_summary == prompt,
+                "Application tool call identity was already used"
             );
             return Ok((status(&existing), false));
         }
         let executable = launch
             .locate_executable()
-            .context("Install Codex or configure its absolute executable path before delegating")?;
+            .with_context(|| missing_executable(backend))?;
         lease
             .queue_task(TaskAdmission {
                 id: task.clone(),
@@ -96,17 +107,33 @@ impl Delegation {
         self.cancels.insert(task.clone(), signal);
         let (lease, id, brief) = (lease.clone(), task.clone(), prompt.to_owned());
         self.jobs.spawn(async move {
-            let result = child::run(lease, id.clone(), executable, launch.cwd, brief, cancel).await;
-            (id, result)
+            let result = child::run(
+                lease,
+                id.clone(),
+                backend,
+                executable,
+                launch.cwd,
+                brief,
+                cancel,
+            )
+            .await;
+            (id, backend, result)
         });
-        Ok((json!({"task_id":task, "status":"running"}), true))
+        Ok((
+            json!({"task_id":task, "agent":agent, "status":"running", "next":RUNNING_TASK_NEXT}),
+            true,
+        ))
     }
 
     pub async fn cancel(&self, lease: &Conversation, task: &AppTask) -> anyhow::Result<Value> {
-        if let Some(signal) = self.cancels.get(&task.id) {
-            if signal.send(true).is_ok() {
-                return Ok(json!({"task_id":task.id, "status":"cancellation_requested"}));
-            }
+        if self
+            .cancels
+            .get(&task.id)
+            .is_some_and(|signal| signal.send(true).is_ok())
+        {
+            return Ok(
+                json!({"task_id":task.id, "status":"cancellation_requested", "next":CANCELLING_TASK_NEXT}),
+            );
         }
         let task = lookup(lease, task.id.as_str()).await?;
         ensure!(
@@ -255,8 +282,56 @@ pub(crate) async fn lookup(lease: &Conversation, id: &str) -> anyhow::Result<App
 }
 
 pub(crate) fn status(task: &AppTask) -> Value {
-    json!({"task_id": task.id, "agent": task.target_agent, "status": task.child_state.as_str().to_ascii_lowercase(),
-        "delivery_state": task.delivery_state, "result": task.result_summary, "error": task.error_reason})
+    let mut payload = json!({"task_id": task.id, "agent": task.target_agent, "status": task.child_state.as_str().to_ascii_lowercase(),
+        "delivery_state": task.delivery_state, "result": task.result_summary, "error": task.error_reason});
+    if matches!(
+        task.child_state,
+        TaskChildState::Queued | TaskChildState::Running | TaskChildState::Cancelling
+    ) {
+        payload["next"] = json!(RUNNING_TASK_NEXT);
+    }
+    payload
+}
+
+pub(crate) async fn capabilities(
+    lease: &Conversation,
+    parent_agent: BackendId,
+    targets: [NativeLaunch; 2],
+) -> anyhow::Result<Value> {
+    let active_tasks = lease.active_task_count().await?;
+    let targets = targets.map(|launch| {
+        let available = launch.locate_executable().is_some();
+        let mut target = json!({"agent": launch.backend.name(), "available": available,
+            "mode": "ephemeral", "sandbox": "read_only", "network_access": false,
+            "approval_ceiling": "never", "max_prompt_bytes": MAX_SUMMARY_BYTES});
+        if !available {
+            target["reason"] = json!(missing_executable(launch.backend));
+        }
+        target
+    });
+    let unavailable = [BackendId::Antigravity, BackendId::Dsh].map(|backend| {
+        json!({"agent": backend.name(), "available": false, "reason": unsupported_target(backend)})
+    });
+    Ok(
+        json!({"parent_agent": parent_agent.name(), "max_active_tasks": ACTIVE_TASK_LIMIT,
+        "active_tasks": active_tasks, "targets": targets, "unavailable_agents": unavailable}),
+    )
+}
+
+fn unsupported_target(backend: BackendId) -> Option<&'static str> {
+    match backend {
+        BackendId::Antigravity => Some("Antigravity child confinement is not qualified. Choose codex or pi for a read-only task, or open Antigravity separately."),
+        BackendId::Dsh => Some("DSH does not support a constrained child. Choose codex or pi for a read-only task, or open DSH separately."),
+        BackendId::Codex | BackendId::Pi => None,
+    }
+}
+
+fn missing_executable(backend: BackendId) -> &'static str {
+    match backend {
+        BackendId::Pi => "Pi executable not found; install Pi or configure --pi or PIE_PI_COMMAND before delegating",
+        BackendId::Codex => "Codex executable not found; install Codex or set EAGENT_CODEX_EXECUTABLE to its absolute path before delegating",
+        _ => unreachable!("unqualified delegation target"),
+    }
 }
 
 pub(crate) fn label(id: &TaskId, agent: &str) -> String {

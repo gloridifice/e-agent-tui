@@ -3,9 +3,10 @@ use std::{path::PathBuf, time::Duration};
 use e_agent::storage::{Conversation, TaskChildState as State, TaskId, MAX_SUMMARY_BYTES};
 use e_runtime::{
     agent::{InteractionEvent, TimelineEvent, TimelineFact, ToolCapability},
-    AgentEvent, AgentRequest, ApprovalCeiling, Binding, CommandEnvelope, LaunchBoundary,
+    delegation_guidance::format_child_task_prompt,
+    AgentEvent, AgentRequest, ApprovalCeiling, BackendId, Binding, CommandEnvelope, LaunchBoundary,
     LaunchPolicy, LaunchRequest, OperationId, PromptInput, ReadableRoots, RuntimeCommand,
-    RuntimeErrorKind, RuntimeEventKind, RuntimeFactory, RuntimeHandle, SandboxMode,
+    RuntimeError, RuntimeErrorKind, RuntimeEventKind, RuntimeFactory, RuntimeHandle, SandboxMode,
 };
 use tokio::{
     sync::watch,
@@ -32,11 +33,13 @@ impl Outcome {
 pub(super) async fn run(
     lease: Conversation,
     task: TaskId,
+    backend: BackendId,
     executable: PathBuf,
     cwd: PathBuf,
     brief: String,
     cancel: watch::Receiver<bool>,
 ) -> anyhow::Result<State> {
+    let prompt = format_child_task_prompt(&cwd.to_string_lossy(), &brief);
     let boundary = LaunchBoundary {
         workspace: cwd.clone(),
         readable_roots: ReadableRoots::NativeAmbient,
@@ -60,15 +63,22 @@ pub(super) async fn run(
                 parent: boundary,
             },
             host_tools: Vec::new(),
+            host_mcp: None,
+            system_guidance: Vec::new(),
         };
-        match e_codex::CodexFactory::new(executable).open(launch) {
+        let opened = match backend {
+            BackendId::Codex => run_codex(executable, launch),
+            BackendId::Pi => run_pi(executable, launch),
+            _ => unreachable!("unqualified delegation target"),
+        };
+        match opened {
             Ok(mut child) => {
-                let outcome = execute(&mut child, &lease, &task, &mut phase, brief, cancel).await;
+                let outcome = execute(&mut child, &lease, &task, &mut phase, prompt, cancel).await;
                 let cleanup = child.shutdown().await;
                 let outcome = outcome?;
                 match (outcome.0, cleanup) {
                     (State::Completed | State::Cancelled, Err(_)) => {
-                        Outcome::uncertain("Could not confirm Codex child process cleanup")
+                        Outcome::uncertain("Could not confirm child process cleanup")
                     }
                     _ => outcome,
                 }
@@ -95,12 +105,30 @@ pub(super) async fn run(
     Ok(state)
 }
 
+fn run_codex(executable: PathBuf, launch: LaunchRequest) -> Result<RuntimeHandle, RuntimeError> {
+    e_codex::CodexFactory::new(executable).open(launch)
+}
+
+fn run_pi(executable: PathBuf, launch: LaunchRequest) -> Result<RuntimeHandle, RuntimeError> {
+    let executable = executable.into_os_string().into_string().map_err(|_| {
+        RuntimeError::new(
+            RuntimeErrorKind::Rejected,
+            "Pi executable path must be UTF-8",
+        )
+    })?;
+    e_pi::session_worker::PiFactory {
+        executable: Some(executable),
+        compaction_path: None,
+    }
+    .open(launch)
+}
+
 async fn execute(
     child: &mut RuntimeHandle,
     lease: &Conversation,
     task: &TaskId,
     phase: &mut State,
-    brief: String,
+    prompt: String,
     mut cancel: watch::Receiver<bool>,
 ) -> anyhow::Result<Outcome> {
     let startup = timeout(Duration::from_secs(30), async {
@@ -114,7 +142,7 @@ async fn execute(
                 _ => {}
             }
         }
-        Err("Codex closed before child readiness".into())
+        Err("Worker closed before child readiness".into())
     });
     tokio::select! {
         biased;
@@ -122,7 +150,7 @@ async fn execute(
         ready = startup => match ready {
             Ok(Ok(())) => {},
             Ok(Err(reason)) => return Ok(Outcome::failed(reason)),
-            Err(_) => return Ok(Outcome::failed("Codex child startup timed out")),
+            Err(_) => return Ok(Outcome::failed("Child startup timed out")),
         }
     }
     lease
@@ -134,12 +162,12 @@ async fn execute(
         .try_send(CommandEnvelope {
             operation: PROMPT,
             command: RuntimeCommand::Agent(AgentRequest::Input {
-                prompt: PromptInput::text(format!("Delegated read-only task:\n{brief}")),
+                prompt: PromptInput::text(prompt),
             }),
         })
         .is_err()
     {
-        return Ok(Outcome::failed("Codex closed before child submission"));
+        return Ok(Outcome::failed("Worker closed before child submission"));
     }
 
     let mut deadline = Instant::now() + Duration::from_secs(15 * 60);
@@ -150,7 +178,7 @@ async fn execute(
     loop {
         tokio::select! {
             event = child.recv() => {
-                let Some(event) = event else { return Ok(Outcome::uncertain("Codex closed without confirming child settlement")); };
+                let Some(event) = event else { return Ok(Outcome::uncertain("Worker closed without confirming child settlement")); };
                 if event.binding != child.binding() { continue; }
                 match event.kind {
                     RuntimeEventKind::Error(error) if matches!(error.kind, RuntimeErrorKind::Transport | RuntimeErrorKind::Uncertain | RuntimeErrorKind::Cancelled) => return Ok(Outcome::uncertain(error.message)),
@@ -167,10 +195,10 @@ async fn execute(
                     RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::PromptSettlement { confirmed: true, .. })) if event.operation == Some(PROMPT) => {
                         return Ok(match outcome.as_deref() {
                             Some("completed") => Outcome(State::Completed, Some(answer), None),
-                            Some("interrupted") if timed_out => Outcome::failed("Codex child exceeded its time limit and was interrupted"),
+                            Some("interrupted") if timed_out => Outcome::failed("Child exceeded its time limit and was interrupted"),
                             Some("interrupted") if *phase == State::Cancelling => Outcome(State::Cancelled, None, None),
-                            Some(_) => Outcome::failed("Codex child turn did not complete successfully"),
-                            None => Outcome::uncertain("Codex child settlement did not include a turn outcome"),
+                            Some(_) => Outcome::failed("Child turn did not complete successfully"),
+                            None => Outcome::uncertain("Child settlement did not include a turn outcome"),
                         });
                     }
                     _ => {}
@@ -179,7 +207,7 @@ async fn execute(
             }
             _ = cancel.wait_for(|value| *value), if *phase == State::Running => {}
             _ = tokio::time::sleep_until(deadline) => {
-                if *phase == State::Cancelling { return Ok(Outcome::uncertain("Codex did not confirm child settlement after interruption")); }
+                if *phase == State::Cancelling { return Ok(Outcome::uncertain("Worker did not confirm child settlement after interruption")); }
                 timed_out = true;
             }
         }
@@ -195,9 +223,7 @@ async fn execute(
             })
             .is_err()
         {
-            return Ok(Outcome::uncertain(
-                "Could not send the Codex child interrupt",
-            ));
+            return Ok(Outcome::uncertain("Could not send the child interrupt"));
         }
     }
 }

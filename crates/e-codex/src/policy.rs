@@ -11,6 +11,9 @@ pub(crate) fn validate(launch: &LaunchRequest) -> Result<(), RuntimeError> {
         return Ok(());
     };
     if launch.continuation.is_some()
+        || !launch.host_tools.is_empty()
+        || launch.host_mcp.is_some()
+        || !launch.system_guidance.is_empty()
         || requested.workspace != launch.cwd
         || requested.workspace != parent.workspace
         || requested.sandbox > parent.sandbox

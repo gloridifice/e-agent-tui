@@ -35,6 +35,8 @@ fn launch() -> LaunchRequest {
         initial_route: None,
         policy: LaunchPolicy::NativeDefault,
         host_tools: vec![],
+        host_mcp: None,
+        system_guidance: Vec::new(),
     }
 }
 

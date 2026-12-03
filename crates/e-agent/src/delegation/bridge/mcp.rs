@@ -1,0 +1,136 @@
+use e_agent::storage::{TaskId, MAX_SUMMARY_BYTES};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::{net::TcpStream, sync::mpsc};
+
+use super::{dispatch, Action, Caller, Request, Response};
+
+pub(super) async fn request(
+    socket: &mut TcpStream,
+    send: &mpsc::Sender<Request>,
+    body: &[u8],
+) -> Option<Response> {
+    let Ok(packet) = serde_json::from_slice::<Value>(body) else {
+        return Some(rpc_error(Value::Null, -32700, "Parse error"));
+    };
+    let id = packet.get("id");
+    let method = packet["method"].as_str();
+    if packet["jsonrpc"] != "2.0"
+        || method.is_none()
+        || id.is_some_and(|id| !(id.is_string() || id.is_i64() || id.is_u64()))
+    {
+        return Some(rpc_error(Value::Null, -32600, "Invalid Request"));
+    }
+    // Notifications must never start work or produce a JSON-RPC response.
+    let Some(id) = id else {
+        return Some(Response(202, Value::Null));
+    };
+    let result = match method.unwrap() {
+        "initialize" => json!({"protocolVersion": "2025-03-26", "capabilities": {"tools": {}},
+            "serverInfo": {"name": "e-agent", "version": env!("CARGO_PKG_VERSION")}}),
+        "tools/list" => json!({"tools": tools()}),
+        "tools/call" => match tool_call(&packet["params"], id) {
+            Ok(action) => {
+                let response = dispatch(socket, send, Caller::Mcp, action).await?;
+                if response.0 == 200 {
+                    tool_result(response.1.to_string(), false)
+                } else {
+                    tool_result(
+                        response.1["error"]
+                            .as_str()
+                            .unwrap_or("Application bridge rejected the request"),
+                        true,
+                    )
+                }
+            }
+            Err(error) => tool_result(error, true),
+        },
+        _ => return Some(rpc_error(id.clone(), -32601, "Method not found")),
+    };
+    Some(Response::ok(
+        json!({"jsonrpc": "2.0", "id": id, "result": result}),
+    ))
+}
+
+fn rpc_error(id: Value, code: i32, message: &str) -> Response {
+    Response::ok(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}))
+}
+
+fn tool_result(text: impl AsRef<str>, is_error: bool) -> Value {
+    json!({"content": [{"type": "text", "text": text.as_ref()}], "isError": is_error})
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DelegateArgs {
+    agent: String,
+    prompt: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskArgs {
+    task_id: String,
+}
+
+fn tool_call(params: &Value, id: &Value) -> Result<Action, &'static str> {
+    let name = params["name"].as_str().ok_or("Provide a tool name")?;
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if !args.is_object() {
+        return Err("Tool arguments must be an object");
+    }
+    match name {
+        "e_capabilities" => {
+            serde_json::from_value::<EmptyArgs>(args)
+                .map_err(|_| "e_capabilities takes no arguments")?;
+            Ok(Action::Capabilities)
+        }
+        "e_delegate" => {
+            let DelegateArgs { agent, prompt } = serde_json::from_value(args)
+                .map_err(|_| "e_delegate requires agent and prompt strings")?;
+            // The coordinator owns target qualification and its actionable rejection reasons.
+            let call_id = id.to_string();
+            if call_id.len() > 512 {
+                return Err("Invalid application tool call identity");
+            }
+            Ok(Action::Delegate {
+                agent,
+                prompt,
+                call_id,
+            })
+        }
+        "e_task_status" | "e_task_cancel" => {
+            let TaskArgs { task_id } =
+                serde_json::from_value(args).map_err(|_| "Provide a task_id string")?;
+            TaskId::parse(&task_id).map_err(|_| "Invalid task_id")?;
+            Ok(if name == "e_task_status" {
+                Action::Status { task_id }
+            } else {
+                Action::Cancel { task_id }
+            })
+        }
+        _ => Err("Unknown application tool"),
+    }
+}
+
+fn tools() -> [Value; 4] {
+    let tool = |name, description, properties: Value, required: &[&str]| {
+        json!({"name": name, "description": description, "inputSchema": {
+            "type": "object", "additionalProperties": false, "properties": properties, "required": required
+        }})
+    };
+    let task = json!({"task_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}});
+    [
+        tool("e_capabilities", "Report available application delegation targets, their limits, and active task capacity.", json!({}), &[]),
+        tool("e_delegate", "Start an ephemeral read-only Codex or Pi task with a self-contained brief. Returns immediately; completion arrives as a follow-up.", json!({"agent": {"type": "string", "enum": ["codex", "pi"]}, "prompt": {"type": "string", "minLength": 1, "maxLength": MAX_SUMMARY_BYTES}}), &["agent", "prompt"]),
+        tool("e_task_status", "Inspect an application task by ID without consuming its result. Do not poll.", task.clone(), &["task_id"]),
+        tool("e_task_cancel", "Request interruption of an application task by ID. The settled outcome arrives as a follow-up.", task, &["task_id"]),
+    ]
+}

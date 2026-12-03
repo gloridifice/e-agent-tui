@@ -1,5 +1,5 @@
 use super::*;
-use crate::delegation::{self, Action, Parent, Progress, Request, Response};
+use crate::delegation::{self, Action, Caller, Parent, Progress, Request, Response};
 use e_agent::storage::TaskId;
 use e_tui::runtime::state::AppTaskAction;
 use serde_json::{json, Value};
@@ -66,22 +66,43 @@ impl Conversation {
         agent: &str,
         prompt: String,
     ) -> anyhow::Result<(Value, bool)> {
-        let launch = options.native_launch(BackendId::Codex, &self.local.cwd);
+        let target = BackendId::from_name(agent)
+            .context("Unknown target; choose codex or pi for a read-only application task")?;
+        let launch = options.native_launch(target, &self.local.cwd);
         self.delegation
-            .start(&self.local.lease, parent, launch, id, agent, prompt)
+            .start(&self.local.lease, parent, launch, id, prompt)
             .await
     }
 
     pub(super) async fn bridge_request(&mut self, request: Request, options: &LaunchOptions) {
         let Request {
-            session_id,
+            caller,
             action,
             reply,
         } = request;
         if reply.is_closed() {
             return;
         }
-        let parent = match self.task_parent(Some(&session_id)) {
+        let session = match &caller {
+            Caller::Pi { session_id } => Some(session_id.as_str()),
+            Caller::Mcp
+                if self
+                    .active_plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.binding.epoch == self.projection_epoch) =>
+            {
+                None
+            }
+            Caller::Mcp => {
+                // Pi can replace a branch in the same process; the original MCP grant cannot follow it.
+                let _ = reply.send(Response::error(
+                    403,
+                    "MCP parent binding is no longer active",
+                ));
+                return;
+            }
+        };
+        let parent = match self.task_parent(session) {
             Ok(parent) => parent,
             Err(error) => {
                 let _ = reply.send(Response::error(403, error));
@@ -98,11 +119,12 @@ impl Conversation {
             }
             return;
         }
-        if !matches!(action, Action::Receipt { .. }) && parent.run.is_none() {
+        if !matches!(action, Action::Capabilities | Action::Receipt { .. }) && parent.run.is_none()
+        {
             let _ = reply.send(Response::run_pending());
             return;
         }
-        let response = match self.bridge_action(action, options, &parent).await {
+        let response = match self.bridge_action(action, options, &parent, &caller).await {
             Ok(body) => Response::ok(body),
             Err(error) => Response::error(409, error),
         };
@@ -114,8 +136,14 @@ impl Conversation {
         action: Action,
         options: &LaunchOptions,
         parent: &Parent,
+        caller: &Caller,
     ) -> anyhow::Result<Value> {
         let task_id = match action {
+            Action::Capabilities => {
+                let targets = [BackendId::Codex, BackendId::Pi]
+                    .map(|backend| options.native_launch(backend, &self.local.cwd));
+                return delegation::capabilities(&self.local.lease, BackendId::Pi, targets).await;
+            }
             Action::Delegate {
                 agent,
                 prompt,
@@ -124,13 +152,17 @@ impl Conversation {
                 let id = self
                     .bridge
                     .as_ref()
-                    .context("Pi bridge is not active")?
-                    .task_id(parent.run.as_ref().context("No active Pi run")?, &call_id)?;
+                    .context("Application bridge is not active")?
+                    .task_id(
+                        parent.run.as_ref().context("No active parent run")?,
+                        caller,
+                        &call_id,
+                    )?;
                 let (result, started) = self
                     .start_task(options, parent, id.clone(), &agent, prompt)
                     .await?;
                 if started {
-                    self.task_notice(&id, "Started (read-only, no escalation)");
+                    self.task_notice(&id, &agent, "Started (read-only, no escalation)");
                 }
                 return Ok(result);
             }
@@ -151,7 +183,7 @@ impl Conversation {
                 self.delegation
                     .receipt(&self.local.lease, &task, &receipt)
                     .await?;
-                self.task_notice(&task.id, "Result received by Pi");
+                self.task_notice(&task.id, &task.target_agent, "Result received by Pi");
                 if let Err(error) = self.delegation.offer(&self.local.lease, parent).await {
                     self.error(format!("Application task delivery failed: {error}"));
                 }
@@ -163,11 +195,11 @@ impl Conversation {
 
     pub(super) async fn task_progress(&mut self, progress: Progress) {
         match progress {
-            Progress::Child(Ok((id, result))) => {
+            Progress::Child(Ok((id, agent, result))) => {
                 self.delegation.settled(&id);
                 match result {
-                    Ok(state) => self.task_notice(&id, state.as_str()),
-                    Err(error) => self.error(format!("{} Child outcome could not be saved: {error}", delegation::label(&id, "codex"))),
+                    Ok(state) => self.task_notice(&id, agent.name(), state.as_str()),
+                    Err(error) => self.error(format!("{} Child outcome could not be saved: {error}", delegation::label(&id, agent.name()))),
                 }
             }
             Progress::Child(Err(error)) => self.error(format!("Application task worker stopped: {error}. Reopen the conversation to reconcile its ledger.")),
@@ -186,10 +218,10 @@ impl Conversation {
         }
     }
 
-    fn task_notice(&self, id: &TaskId, message: &str) {
+    fn task_notice(&self, id: &TaskId, agent: &str, message: &str) {
         self.state
             .lock()
             .unwrap()
-            .push_system_message(format!("{} {message}", delegation::label(id, "codex")));
+            .push_system_message(format!("{} {message}", delegation::label(id, agent)));
     }
 }

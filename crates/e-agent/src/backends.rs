@@ -54,7 +54,15 @@ impl NativeLaunch {
         Ok(launch)
     }
 
+    pub fn with_executable(mut self, executable: Option<PathBuf>) -> Self {
+        self.executable = executable;
+        self
+    }
+
     pub fn locate_executable(&self) -> Option<PathBuf> {
+        if self.backend == BackendId::Pi {
+            return self.executable.clone().filter(|path| path.is_file());
+        }
         if let Some(path) = &self.executable {
             return (path.is_absolute()
                 && path.is_file()
@@ -108,6 +116,8 @@ impl NativeLaunch {
             initial_route: None,
             policy: Default::default(),
             host_tools: Vec::new(),
+            host_mcp: None,
+            system_guidance: Vec::new(),
         })?)
     }
 }

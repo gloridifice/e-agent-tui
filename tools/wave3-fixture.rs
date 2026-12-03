@@ -217,7 +217,9 @@ fn codex() {
                         !Path::new("widen-child").exists(),
                         "widened child reached turn/start"
                     );
-                    let brief = text.strip_prefix("Delegated read-only task:\n").unwrap();
+                    assert!(text.starts_with("<e_delegated_child>\n"));
+                    let (_, brief) = text.split_once("\n</e_delegated_child>\n\n<delegated_task>\n").unwrap();
+                    let brief = brief.strip_suffix("\n</delegated_task>").unwrap();
                     if brief == "lose-transport" {
                         return;
                     }
@@ -247,8 +249,8 @@ fn codex() {
                 if Path::new("hold-interrupt").exists() {
                     gate("release-interrupt");
                 }
-                settle(turn, "interrupted");
                 log("codex", json!({"interrupt_settled":true}));
+                settle(turn, "interrupted");
             }
             None if id == 101 => {
                 assert_eq!(msg["result"]["decision"], "decline");

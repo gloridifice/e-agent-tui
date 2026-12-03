@@ -63,6 +63,7 @@ pub struct PiLaunchOptions {
     pub extension_paths: Vec<PathBuf>,
     pub model_aliases_file: Option<PathBuf>,
     pub app_bridge: Option<PiAppBridge>,
+    pub system_guidance: Vec<String>,
 }
 
 impl PiLaunchOptions {
@@ -77,6 +78,7 @@ impl PiLaunchOptions {
             extension_paths: Vec::new(),
             model_aliases_file: None,
             app_bridge: None,
+            system_guidance: Vec::new(),
         }
     }
 
@@ -101,7 +103,7 @@ impl PiLaunchOptions {
         }
     }
 
-    pub fn args(&self) -> Vec<String> {
+    pub fn args(&self, system_prompt_file: Option<&Path>) -> Vec<String> {
         let mut args = vec!["--mode".into(), "rpc".into()];
         match self.trust {
             ProjectTrust::Native => {}
@@ -120,6 +122,12 @@ impl PiLaunchOptions {
                 extension.to_string_lossy().into_owned(),
             ]);
         }
+        if let Some(path) = system_prompt_file {
+            args.extend([
+                "--append-system-prompt".into(),
+                path.to_string_lossy().into_owned(),
+            ]);
+        }
         args
     }
 }
@@ -136,15 +144,50 @@ pub struct PiProcess {
     outbound: mpsc::Sender<RpcCommand>,
     inbound: mpsc::Receiver<PiProcessEvent>,
     stderr_tail: Arc<Mutex<VecDeque<u8>>>,
+    guidance_dir: Option<tempfile::TempDir>,
 }
 
 impl PiProcess {
     pub async fn spawn(options: &PiLaunchOptions) -> anyhow::Result<Self> {
+        let guidance = if options.system_guidance.is_empty() {
+            None
+        } else {
+            let text = options.system_guidance.join("\n\n");
+            Some(tokio::task::spawn_blocking(move || materialize_guidance(&text)).await??)
+        };
+        let args = options.args(guidance.as_ref().map(|(_, path)| path.as_path()));
+        Self::spawn_with_args(options, args, guidance.map(|(dir, _)| dir))
+    }
+
+    pub(crate) fn spawn_constrained(options: &PiLaunchOptions) -> anyhow::Result<Self> {
+        let args = [
+            "--mode",
+            "rpc",
+            "--no-session",
+            "--no-approve",
+            "--no-extensions",
+            "--no-mcp",
+            "--no-prompt-templates",
+            "--no-themes",
+            "--no-skills",
+            "--no-context-files",
+            "--offline",
+            "--tools",
+            "read,grep,find,ls",
+        ];
+        Self::spawn_with_args(options, args.into_iter().map(String::from), None)
+    }
+
+    fn spawn_with_args(
+        options: &PiLaunchOptions,
+        args: impl IntoIterator<Item = String>,
+        guidance_dir: Option<tempfile::TempDir>,
+    ) -> anyhow::Result<Self> {
         let executable = resolve_executable(&options.executable);
         let mut command = Command::new(&executable);
         command
             .args(&options.executable_args)
-            .args(options.args())
+            .args(args)
             .current_dir(&options.cwd)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -152,7 +195,8 @@ impl PiProcess {
             .kill_on_drop(true);
         command
             .env_remove(APP_BRIDGE_URL)
-            .env_remove(APP_BRIDGE_TOKEN);
+            .env_remove(APP_BRIDGE_TOKEN)
+            .env_remove("PIE_MODEL_ALIASES_FILE");
         if let Some(bridge) = &options.app_bridge {
             command
                 .env(APP_BRIDGE_URL, &bridge.url)
@@ -196,6 +240,7 @@ impl PiProcess {
             outbound,
             inbound,
             stderr_tail,
+            guidance_dir,
         })
     }
 
@@ -230,10 +275,41 @@ impl PiProcess {
     }
 
     pub async fn shutdown(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            terminate(&mut child).await;
-        }
+        self.shutdown_confirmed().await;
     }
+
+    pub(crate) async fn shutdown_confirmed(&mut self) -> bool {
+        let terminated = match self.child.take() {
+            Some(mut child) => terminate(&mut child).await,
+            None => true,
+        };
+        self.guidance_dir.take();
+        terminated
+    }
+}
+
+fn materialize_guidance(text: &str) -> std::io::Result<(tempfile::TempDir, PathBuf)> {
+    use std::io::Write;
+
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.prefix("e-agent-pi-").tempdir()?;
+    let path = dir.path().join("e-agent-orchestration.md");
+    let mut file = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        file.mode(0o600);
+    }
+    file.write(true)
+        .create_new(true)
+        .open(&path)?
+        .write_all(text.as_bytes())?;
+    Ok((dir, path))
 }
 
 impl Drop for PiProcess {
@@ -242,8 +318,10 @@ impl Drop for PiProcess {
             return;
         };
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let guidance_dir = self.guidance_dir.take();
             runtime.spawn(async move {
                 terminate(&mut child).await;
+                drop(guidance_dir);
             });
         } else {
             let _ = child.start_kill();
@@ -251,7 +329,7 @@ impl Drop for PiProcess {
     }
 }
 
-async fn terminate(child: &mut Child) {
+async fn terminate(child: &mut Child) -> bool {
     if child.try_wait().ok().flatten().is_none() {
         if let Some(pid) = child.id() {
             #[cfg(windows)]
@@ -279,7 +357,10 @@ async fn terminate(child: &mut Child) {
         }
         let _ = child.start_kill();
     }
-    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, child.wait()).await;
+    matches!(
+        tokio::time::timeout(SHUTDOWN_TIMEOUT, child.wait()).await,
+        Ok(Ok(_))
+    )
 }
 
 async fn write_loop(
@@ -443,11 +524,11 @@ mod tests {
     #[test]
     fn launch_arguments_preserve_native_trust_default() {
         let mut options = PiLaunchOptions::for_cwd(".");
-        assert_eq!(options.args(), ["--mode", "rpc"]);
+        assert_eq!(options.args(None), ["--mode", "rpc"]);
         options.trust = ProjectTrust::Approve;
         options.session = Some("s.jsonl".into());
         assert_eq!(
-            options.args(),
+            options.args(None),
             ["--mode", "rpc", "--approve", "--session", "s.jsonl"]
         );
     }

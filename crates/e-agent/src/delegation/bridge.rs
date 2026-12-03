@@ -1,3 +1,5 @@
+mod mcp;
+
 use std::{io, time::Duration};
 
 use e_agent::storage::{RunId, TaskId};
@@ -27,6 +29,7 @@ pub(super) struct Call {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Action {
+    Capabilities,
     Delegate {
         agent: String,
         prompt: String,
@@ -45,8 +48,13 @@ pub(crate) enum Action {
     },
 }
 
+pub(crate) enum Caller {
+    Pi { session_id: String },
+    Mcp,
+}
+
 pub(crate) struct Request {
-    pub session_id: String,
+    pub caller: Caller,
     pub action: Action,
     pub reply: oneshot::Sender<Response>,
 }
@@ -65,13 +73,14 @@ impl Response {
     pub fn run_pending() -> Self {
         Self(
             403,
-            json!({"error": "Application tools require an active Pi run", "code": "parent_run_pending"}),
+            json!({"error": "Application tools require an active parent run", "code": "parent_run_pending"}),
         )
     }
 }
 
 pub(crate) struct Bridge {
-    pub launch: e_pi::process::PiAppBridge,
+    pub url: String,
+    pub mcp_url: String,
     token: String,
     server: JoinHandle<()>,
     requests: mpsc::Receiver<Request>,
@@ -80,12 +89,11 @@ pub(crate) struct Bridge {
 impl Bridge {
     pub async fn start() -> io::Result<Self> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-        let url = format!("http://{}/tasks", listener.local_addr()?);
+        let address = listener.local_addr()?;
         let mut secret = [0u8; 32];
         getrandom::fill(&mut secret)
             .map_err(|_| io::Error::other("Could not generate Pi bridge token"))?;
         let token: String = secret.iter().map(|byte| format!("{byte:02x}")).collect();
-        let launch = e_pi::process::PiAppBridge::new(url, token.clone());
         let (send, requests) = mpsc::channel(CONNECTIONS);
         let auth = format!("Bearer {token}");
         let server = tokio::spawn(async move {
@@ -101,11 +109,24 @@ impl Bridge {
             }
         });
         Ok(Self {
-            launch,
+            url: format!("http://{address}/tasks"),
+            mcp_url: format!("http://{address}/mcp"),
             token,
             server,
             requests,
         })
+    }
+
+    pub fn host_mcp(&self) -> e_runtime::HostMcpServer {
+        e_runtime::HostMcpServer {
+            name: "e-agent".into(),
+            url: self.mcp_url.clone(),
+            bearer_token: self.token.clone(),
+        }
+    }
+
+    pub fn pi_launch(&self) -> e_pi::process::PiAppBridge {
+        e_pi::process::PiAppBridge::new(self.url.clone(), self.host_mcp().bearer_token)
     }
 
     pub async fn recv(&mut self) -> Request {
@@ -115,14 +136,18 @@ impl Bridge {
         }
     }
 
-    pub fn task_id(&self, run: &RunId, call_id: &str) -> anyhow::Result<TaskId> {
+    pub fn task_id(&self, run: &RunId, caller: &Caller, call_id: &str) -> anyhow::Result<TaskId> {
         anyhow::ensure!(
             !call_id.is_empty() && call_id.len() <= 512,
-            "Invalid Pi tool call identity"
+            "Invalid application tool call identity"
         );
         let mut hash = Sha256::new();
         hash.update(self.token.as_bytes());
         hash.update(run.as_str().as_bytes());
+        hash.update(match caller {
+            Caller::Pi { .. } => [0],
+            Caller::Mcp => [1],
+        });
         hash.update(call_id.as_bytes());
         let digest: String = hash.finalize()[..16]
             .iter()
@@ -140,25 +165,19 @@ impl Drop for Bridge {
 
 async fn serve(mut socket: TcpStream, send: mpsc::Sender<Request>, auth: String) {
     let response = match timeout(IO_LIMIT, parse(&mut socket, &auth)).await {
-        Ok(Ok(Call { session_id, action })) => {
-            let (reply, result) = oneshot::channel();
-            if send
-                .try_send(Request {
-                    session_id,
-                    action,
-                    reply,
-                })
-                .is_err()
-            {
-                Response::error(503, "Application bridge unavailable")
-            } else {
-                let mut extra = [0];
-                tokio::select! {
-                    response = result => response.unwrap_or_else(|_| Response::error(403, "Parent binding is no longer active")),
-                    _ = socket.read(&mut extra) => return,
+        Ok(Ok((Route::Tasks, body))) => match serde_json::from_slice::<Call>(&body) {
+            Ok(Call { session_id, action }) => {
+                match dispatch(&mut socket, &send, Caller::Pi { session_id }, action).await {
+                    Some(response) => response,
+                    None => return,
                 }
             }
-        }
+            Err(_) => Response::error(400, "Invalid bridge request"),
+        },
+        Ok(Ok((Route::Mcp, body))) => match mcp::request(&mut socket, &send, &body).await {
+            Some(response) => response,
+            None => return,
+        },
         Ok(Err(code)) => Response::error(
             code,
             match code {
@@ -169,17 +188,28 @@ async fn serve(mut socket: TcpStream, send: mpsc::Sender<Request>, auth: String)
         ),
         Err(_) => return,
     };
-    let body = response.1.to_string();
+    let body = if response.0 == 202 {
+        String::new()
+    } else {
+        response.1.to_string()
+    };
     let reason = match response.0 {
         200 => "OK",
+        202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
+        405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Content Too Large",
         _ => "Service Unavailable",
     };
-    let head = format!("HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n", response.0, body.len());
+    let extra = match response.0 {
+        401 => "WWW-Authenticate: Bearer\r\n",
+        405 => "Allow: POST\r\n",
+        _ => "",
+    };
+    let head = format!("HTTP/1.1 {} {reason}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n", response.0, body.len());
     let _ = timeout(IO_LIMIT, async {
         socket.write_all(head.as_bytes()).await?;
         socket.write_all(body.as_bytes()).await
@@ -187,7 +217,37 @@ async fn serve(mut socket: TcpStream, send: mpsc::Sender<Request>, auth: String)
     .await;
 }
 
-async fn parse(socket: &mut TcpStream, auth: &str) -> Result<Call, u16> {
+async fn dispatch(
+    socket: &mut TcpStream,
+    send: &mpsc::Sender<Request>,
+    caller: Caller,
+    action: Action,
+) -> Option<Response> {
+    let (reply, result) = oneshot::channel();
+    if send
+        .try_send(Request {
+            caller,
+            action,
+            reply,
+        })
+        .is_err()
+    {
+        return Some(Response::error(503, "Application bridge unavailable"));
+    }
+    let mut extra = [0];
+    tokio::select! {
+        response = result => Some(response.unwrap_or_else(|_| Response::error(403, "Parent binding is no longer active"))),
+        _ = socket.read(&mut extra) => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Route {
+    Tasks,
+    Mcp,
+}
+
+async fn parse(socket: &mut TcpStream, auth: &str) -> Result<(Route, Vec<u8>), u16> {
     let mut buffer = Vec::new();
     let mut chunk = [0; 1024];
     let end = loop {
@@ -212,11 +272,11 @@ async fn parse(socket: &mut TcpStream, auth: &str) -> Result<Call, u16> {
     }
     let header = std::str::from_utf8(&buffer[..end - 4]).map_err(|_| 400u16)?;
     let mut lines = header.split("\r\n");
-    if lines.next() != Some("POST /tasks HTTP/1.1") {
-        return Err(400);
-    }
+    let request_line = lines.next().ok_or(400u16)?;
     let mut bearer = None;
     let mut length = None;
+    let mut origin = false;
+    let mut transfer_encoding = false;
     for line in lines {
         let (key, value) = line.split_once(':').ok_or(400u16)?;
         if key.eq_ignore_ascii_case("authorization") {
@@ -224,20 +284,31 @@ async fn parse(socket: &mut TcpStream, auth: &str) -> Result<Call, u16> {
                 return Err(401);
             }
         } else if key.eq_ignore_ascii_case("content-length") {
-            if length
-                .replace(value.trim().parse::<usize>().map_err(|_| 400u16)?)
-                .is_some()
-            {
+            if length.replace(value.trim()).is_some() {
                 return Err(400);
             }
         } else if key.eq_ignore_ascii_case("transfer-encoding") {
-            return Err(400);
+            transfer_encoding = true;
+        } else if key.eq_ignore_ascii_case("origin") {
+            origin = true;
         }
     }
     if bearer != Some(auth) {
         return Err(401);
     }
-    let length = length.ok_or(400u16)?;
+    if origin {
+        return Err(403);
+    }
+    let route = match request_line {
+        "POST /tasks HTTP/1.1" => Route::Tasks,
+        "POST /mcp HTTP/1.1" => Route::Mcp,
+        "GET /mcp HTTP/1.1" | "DELETE /mcp HTTP/1.1" => return Err(405),
+        _ => return Err(400),
+    };
+    if transfer_encoding {
+        return Err(400);
+    }
+    let length = length.ok_or(400u16)?.parse::<usize>().map_err(|_| 400u16)?;
     if length > BODY_LIMIT {
         return Err(413);
     }
@@ -250,5 +321,5 @@ async fn parse(socket: &mut TcpStream, auth: &str) -> Result<Call, u16> {
         .read_exact(&mut buffer[read..])
         .await
         .map_err(|_| 400u16)?;
-    serde_json::from_slice(&buffer[end..]).map_err(|_| 400)
+    Ok((route, buffer.split_off(end)))
 }

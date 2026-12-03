@@ -4,6 +4,7 @@
 
 pub mod action;
 pub mod agent;
+pub mod delegation_guidance;
 pub mod lifecycle;
 pub mod link;
 pub mod mcp;

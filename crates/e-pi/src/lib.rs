@@ -5,6 +5,7 @@
 pub mod adapter;
 pub mod auth;
 mod compaction_store;
+mod constrained_child;
 pub mod framing;
 pub mod process;
 pub mod protocol;

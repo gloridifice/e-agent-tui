@@ -38,6 +38,9 @@ impl LaunchOptions {
             .filter(|launch| launch.backend == backend)
             .unwrap_or_else(|| crate::backends::NativeLaunch::defaults(backend, cwd.to_path_buf()));
         launch.cwd = cwd.to_path_buf();
+        if backend == BackendId::Pi {
+            launch = launch.with_executable(self.pi.locate_executable());
+        }
         launch
     }
 

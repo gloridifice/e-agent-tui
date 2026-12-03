@@ -220,16 +220,17 @@ impl e_runtime::RuntimeFactory for PiFactory {
     }
 
     fn open(&self, launch: e_runtime::LaunchRequest) -> Result<RuntimeHandle, RuntimeError> {
-        if launch.policy != e_runtime::LaunchPolicy::NativeDefault {
-            return Err(RuntimeError::new(
-                RuntimeErrorKind::Unsupported,
-                "Pi cannot enforce a constrained child policy",
-            ));
-        }
-        let mut options = PiLaunchOptions::for_cwd(launch.cwd);
+        let mut options = PiLaunchOptions::for_cwd(&launch.cwd);
         if let Some(executable) = &self.executable {
             options.executable = executable.clone();
         }
+        if matches!(
+            launch.policy,
+            e_runtime::LaunchPolicy::ConstrainedChild { .. }
+        ) {
+            return crate::constrained_child::open(launch, options);
+        }
+        options.system_guidance = launch.system_guidance;
         options.session = match launch.continuation {
             Some(value) if value.backend == self.backend() && !value.resume_ref.is_empty() => {
                 Some(value.resume_ref)
@@ -242,7 +243,10 @@ impl e_runtime::RuntimeFactory for PiFactory {
                 ))
             }
         };
-        if launch.initial_route.is_some() || !launch.host_tools.is_empty() {
+        if launch.initial_route.is_some()
+            || !launch.host_tools.is_empty()
+            || launch.host_mcp.is_some()
+        {
             return Err(RuntimeError::new(RuntimeErrorKind::Unsupported, "Pi does not expose an initial launch route or application host tools through this factory"));
         }
         let (_preparations, preparations) = mpsc::channel(1);

@@ -202,7 +202,7 @@ def main(root):
         eventually(lambda: sql("SELECT state FROM deliveries WHERE state = 4"))
         cid, = sql("SELECT id FROM conversations")[0]
         command("/delegate antigravity not-qualified")
-        expect("Only codex is qualified")
+        expect("Antigravity child confinement is not qualified")
         assert starts() == ["pi"]
         live = launch("await-release-cli")
         expect(f"[App Task {live[:8]} · codex]")
@@ -233,7 +233,8 @@ def main(root):
         expect("codex-model")
         assert starts() == ["pi", "codex", "codex"] and turn_count() == 1
         command("/agent pi")
-        expect("pi-model")
+        expect("e·pi pi-model")
+        tui("wait", "idle", "--timeout", 10000)
         command("parent after switch back")
         eventually(lambda: len(sql("SELECT state FROM deliveries WHERE state = 4")) == 2)
         print("PASS: CLI child is pane-free and confined on wire; SQLite outcome precedes the Pi receipt and switch release", flush=True)
@@ -280,6 +281,22 @@ def main(root):
         eventually(lambda: state_is(ids[2], "Cancelled", "Consumed") and state_is(widened, "Failed", "Consumed"))
         assert turn_count() == 5 and "did not confirm" in tasks()[widened]["error_reason"]
         (cwd / "widen-child").unlink()
+
+        tui("wait", "idle", "--timeout", 10000)
+        command("mcp delegate pi")
+        pi_task = task("held Pi brief")
+        eventually(lambda: packets("pi", "mcp_cancelled", pi_task))
+        eventually(lambda: packets("pi-child", "child_abort", True))
+        assert state_is(pi_task, "Cancelling", "Pending"), "Pi abort reply is not settlement"
+        assert len(packets("pi-child", "child_prompt", "held Pi brief")) == 1
+        (cwd / "release-pi-interrupt").touch()
+        eventually(lambda: state_is(pi_task, "Cancelled", "Consumed"))
+        command("/delegate pi completed Pi brief")
+        completed = task("completed Pi brief")
+        eventually(lambda: state_is(completed, "Completed", "Consumed"))
+        assert tasks()[completed]["result_summary"] == "Pi child fixture reply"
+        print("PASS: MCP auth, tools and idempotency; confined Pi child completion and cancellation await settlement", flush=True)
+
         lost = launch("lose-transport")
         eventually(lambda: state_is(lost, "Uncertain", "Unreconciled"))
         assert not packets("pi", "task_id", lost)

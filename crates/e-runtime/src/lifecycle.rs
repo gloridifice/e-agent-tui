@@ -59,6 +59,25 @@ pub struct LaunchRequest {
     /// Native settings remain authoritative; never lower the approval boundary.
     pub policy: LaunchPolicy,
     pub host_tools: Vec<HostTool>,
+    pub host_mcp: Option<HostMcpServer>,
+    pub system_guidance: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct HostMcpServer {
+    pub name: String,
+    pub url: String,
+    pub bearer_token: String,
+}
+
+impl fmt::Debug for HostMcpServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostMcpServer")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("bearer_token", &"[redacted]")
+            .finish()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]

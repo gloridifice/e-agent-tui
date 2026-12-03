@@ -7,7 +7,7 @@ mod tasks;
 
 pub use error::{Error, Result};
 pub use model::*;
-pub use tasks::{AppTask, TaskAdmission, TaskChildState, TaskDeliveryState};
+pub use tasks::{AppTask, TaskAdmission, TaskChildState, TaskDeliveryState, ACTIVE_TASK_LIMIT};
 
 use std::{
     collections::{HashMap, HashSet},

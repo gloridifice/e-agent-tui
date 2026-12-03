@@ -234,7 +234,12 @@ impl Conversation {
                     let server = delegation::Bridge::start()
                         .await
                         .context("Start the Pi application task bridge")?;
-                    launch.app_bridge = Some(server.launch.clone());
+                    launch.app_bridge = Some(server.pi_launch());
+                    // Fresh attached Pi sessions start with native subagents enabled.
+                    launch.system_guidance =
+                        e_runtime::delegation_guidance::parent_orchestration_sections(Some(
+                            "spawn_agent",
+                        ));
                     bridge = Some(server);
                 }
                 let aliases = config::ModelAliasSnapshot::new(&config.for_backend(backend.name()))
@@ -267,6 +272,8 @@ impl Conversation {
                     initial_route: None,
                     policy: Default::default(),
                     host_tools: Vec::new(),
+                    host_mcp: None,
+                    system_guidance: Vec::new(),
                 })?)
             }
             _ => Worker::Native(

@@ -12,7 +12,9 @@ use super::{
     MAX_SUMMARY_BYTES, PAGE_SIZE,
 };
 
-const ACTIVE_LIMIT: i64 = 3;
+pub const ACTIVE_TASK_LIMIT: i64 = 3;
+const COUNT_ACTIVE: &str =
+    "SELECT count(*) FROM app_tasks WHERE child_state IN ('Queued', 'Running', 'Cancelling')";
 const MAX_ERROR_BYTES: usize = 2048;
 const COLUMNS: &str =
     "id, conversation, parent_binding, parent_epoch, parent_run, target_agent, depth,
@@ -180,6 +182,11 @@ impl Conversation {
         .await
     }
 
+    pub async fn active_task_count(&self) -> Result<i64> {
+        self.request(|db, _| Ok(db.sql.query_row(COUNT_ACTIVE, [], |row| row.get(0))?))
+            .await
+    }
+
     /// Reserve a ledger slot before launching work. The caller still owns policy
     /// qualification, authorization and worker lifespan.
     pub async fn queue_task(&self, entry: TaskAdmission) -> Result<()> {
@@ -196,9 +203,8 @@ impl Conversation {
                 [id], |row| row.get::<_, Option<BindingId>>(0))? != Some(entry.parent_binding.clone()) {
                 return Err(Error::Conflict("task parent binding is not active"));
             }
-            let active: i64 = tx.query_row("SELECT count(*) FROM app_tasks WHERE child_state IN ('Queued', 'Running', 'Cancelling')",
-                [], |row| row.get(0))?;
-            if active >= ACTIVE_LIMIT {
+            let active: i64 = tx.query_row(COUNT_ACTIVE, [], |row| row.get(0))?;
+            if active >= ACTIVE_TASK_LIMIT {
                 return Err(Error::Limit("three application tasks are already active"));
             }
             // A native continuation can delegate before its first transcript record.

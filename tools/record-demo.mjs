@@ -440,7 +440,7 @@ async function main() {
       await sleep(700);
       if (!/❯\s*█/.test(await terminal.state())) throw new Error('Fork draft reappeared; refusing to type resume');
       await terminal.line('/resume');
-      await terminal.wait(text => text.includes('eagent resume <e-id>'), 'application resume guidance');
+      await terminal.wait(text => text.includes('Resume e conversation'), 'application resume picker');
       await sleep(2_000);
     });
     }

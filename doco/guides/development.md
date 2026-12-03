@@ -48,7 +48,7 @@ cargo build --release --features tracy
 
 Use `eagent history list` to find application history IDs, `eagent history read <id>` to read captured records, `eagent history index <id>` to publish a bounded local index with readable records, and `eagent history pending <id>` to inspect unresolved delivery metadata. `eagent history guidance <id>` prints optional reference instructions for manual use with an agent that already has access to the index and its parts. Supply the same `--state-dir <absolute path>` prefix used when starting the application, if any. These commands do not read a native session, change permissions, or submit model work.
 
-Use `eagent resume` to list recently active e conversations and `eagent resume <e-id>` (also `--resume` or `-r`) to reopen one in its saved workspace. This restores only application data; a native session ID or file is not accepted. New and reopened panes do not start a backend until an eligible send. Use `eagent --help` for launch options and application maintenance commands.
+In the TUI, use `/resume` to search recent e conversations and reopen one in the focused pane. From the shell, use `eagent resume` to list recent conversations and `eagent resume <e-id>` (also `--resume` or `-r`) to reopen one in its saved workspace. This restores only application data; a native session ID or file is not accepted. New and reopened panes do not start a backend until an eligible send. Use `eagent --help` for launch options and application maintenance commands.
 
 ## Pi workflows
 
@@ -60,7 +60,7 @@ Provider discovery uses Pi's SDK service catalog, including providers registered
 
 ### Fork, clone, and resume
 
-Use `/fork` to branch before a selected earlier user message and restore its text to the composer, or `/clone` to duplicate the current branch with an empty composer. Both accept an optional message sent only after the replacement session is ready. These operations affect native conversation history, not workspace files or Git branches. `/resume` shows the CLI commands for reopening the local e conversation; see [session lifecycle](../specs/interaction-and-sessions.md#session-lifecycle).
+Use `/fork` to branch before a selected earlier user message and restore its text to the composer, or `/clone` to duplicate the current branch with an empty composer. Both accept an optional message sent only after the replacement session is ready. These operations affect native conversation history, not workspace files or Git branches. Reopening a local e conversation does not fork or clone its native history; see [session lifecycle](../specs/interaction-and-sessions.md#session-lifecycle).
 
 ### Herdr status
 

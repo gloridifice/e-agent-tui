@@ -79,6 +79,7 @@ function registerApplicationDelegation(pi) {
   tool("e_delegate", "delegate", "Start a fresh native agent session with a self-contained brief. Returns immediately; completion arrives as a follow-up.", {
     agent: { type: "string", enum: ["codex", "pi", "antigravity"] },
     prompt: { type: "string", minLength: 1, maxLength: 16384 },
+    label: { type: "string", minLength: 1, maxLength: 20, description: "Choose a short task name for the status strip (letters or digits only)." },
     worktree: { type: "string", description: "Existing worktree of the parent's Git project, by exact directory name or absolute path. Omit to inherit the parent's execution directory. Does not create a worktree." },
     cwd: { type: "string", description: "Compatibility option: path to an existing worktree root of the parent's Git project, absolute or relative to the parent cwd. Do not combine with worktree." },
     model: { type: "string", description: "Exact provider/model-id for the target agent. Defaults to the target's native selection." },

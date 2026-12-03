@@ -156,11 +156,14 @@ pub(crate) fn record_route(
     Ok(target)
 }
 
-pub(crate) fn command_mutates_backend(line: &str) -> bool {
+pub(crate) fn command_mutates_backend(line: &str, application: bool) -> bool {
     let Some((name, args)) = parse_line(line) else {
         return true;
     };
-    if name.eq_ignore_ascii_case("agent") || (name == "model" && args.trim().is_empty()) {
+    if name.eq_ignore_ascii_case("agent")
+        || (name == "model" && args.trim().is_empty())
+        || (application && name == "resume")
+    {
         return false;
     }
     !builtin_command(name).is_some_and(|command| {
@@ -333,9 +336,12 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
     {
         let mut app = context.state.lock().unwrap();
         if app.application_conversation && name == "resume" {
-            app.push_system_message(
-                "List e conversations with `eagent resume`; open one with `eagent resume <e-id>`.",
-            );
+            if raw_input.trim().is_empty() {
+                *context.input_page = Some(InputPageSession::application_resume());
+            } else {
+                app.push_error_message(tr(context.language, "command.resume.application_usage"));
+                outcome.restore_input = true;
+            }
             return outcome;
         }
         if app.application_conversation && name == "new" {

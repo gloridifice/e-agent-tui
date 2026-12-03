@@ -20,6 +20,9 @@ mod model_discovery;
 #[path = "delegation_tasks.rs"]
 mod delegation_tasks;
 
+#[path = "resume_picker.rs"]
+mod resume_picker;
+
 #[path = "side_startup.rs"]
 mod side_startup;
 use side_startup::SideStartup;
@@ -2159,6 +2162,33 @@ pub(super) async fn run_frontend(
             let side_preparing = workspace
                 .pending()
                 .is_some_and(|creation| creation.source() == slot.id);
+            if slot.load_resume_picker(&store).await {
+                scheduler.request(DirtyReason::Interactive, Instant::now());
+            }
+            let resume = slot.state.lock().unwrap().resume_conversation.take();
+            if let Some(resume) = resume {
+                match Box::pin(slot.reopen_from_picker(
+                    &resume,
+                    &store,
+                    &config,
+                    workspace.pending().is_some(),
+                ))
+                .await
+                {
+                    Ok(Some(replacement)) => {
+                        cleanup.spawn(std::mem::replace(slot, replacement).shutdown());
+                        if probes.is_empty()
+                            && discovered.is_empty()
+                            && !slot.state.lock().unwrap().workspace_unavailable
+                        {
+                            probes = model_discovery::start(&options, slot.local().cwd.clone());
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => slot.error(format!("Could not reopen conversation: {error:#}")),
+                }
+                scheduler.request(DirtyReason::Interactive, Instant::now());
+            }
             let (worktree, workspace_unavailable) = {
                 let mut state = slot.state.lock().unwrap();
                 (state.worktree_command.take(), state.workspace_unavailable)

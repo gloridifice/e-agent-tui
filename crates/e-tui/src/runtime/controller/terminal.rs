@@ -438,10 +438,9 @@ pub(super) fn apply_terminal_route(
             let macro_blocks = {
                 let app = state.lock().unwrap();
                 app.session.macro_execution.is_some()
-                    && (matches!(
-                        action,
-                        Action::ChooseEffort | Action::ResumeSession | Action::OpenMcp
-                    ) || (action == Action::ChooseModel && !app.application_conversation))
+                    && (matches!(action, Action::ChooseEffort | Action::OpenMcp)
+                        || (matches!(action, Action::ChooseModel | Action::ResumeSession)
+                            && !app.application_conversation))
             };
             if macro_blocks {
                 state
@@ -482,7 +481,7 @@ pub(super) fn apply_terminal_route(
                         (app.application_conversation, app.pending_backend.is_some())
                     };
                     if application && action == Action::ResumeSession {
-                        state.lock().unwrap().push_system_message("List e conversations with `eagent resume`; open one with `eagent resume <e-id>`.");
+                        *ui.input_page = Some(InputPageSession::application_resume());
                     } else if application && action == Action::ChooseEffort {
                         *ui.input_page = state.lock().unwrap().open_effort_picker();
                     } else if detached {
@@ -949,7 +948,8 @@ pub(super) fn apply_ordinary_key(
         outcome.effects.extend(enter_reading(size, now, state, ui));
     }
     if let Some(pending) = outcome.command {
-        if runtime_command::command_mutates_backend(&pending.line) {
+        let application = state.lock().unwrap().application_conversation;
+        if runtime_command::command_mutates_backend(&pending.line, application) {
             let mut app = state.lock().unwrap();
             let blocked = if app.side_session_opening || app.side_session_failed {
                 Some("This command requires a ready side session")

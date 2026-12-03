@@ -18,8 +18,12 @@
 - [ ] 2.1 Verify runtime round trips and synchronize delivered contracts.
   - Dependencies: 1.4, 1.5
   - Acceptance: actual versus unrun native scenarios recorded; no prompt replay or test edits; qualified adapters only.
+- [x] 3.1 Restore the interactive e conversation picker.
+  - Acceptance: [session lifecycle contract](../../../../specs/interaction-and-sessions.md#session-lifecycle).
 
 ## Verification
+
+- Task 3.1: Windows ConPTY smoke with the existing Pi/Codex workers verified <code>/resume</code> and Ctrl+N, filtering, Escape, cross-workspace history and draft restoration without a Pi start, and refusal while application children were running. The locked offline build, workspace formatting and Clippy, and existing TUI resume checks passed. No live providers or other terminal platforms were exercised.
 
 - Task 1.1, metadata listing only: the locked offline binary build passed. A disposable Windows v1 store with 1,000 conversations migrated on open; `eagent --state-dir <dir> resume` returned the bounded 32-row page. Creation and a committed record promoted the corresponding session, soft deletion excluded it, and an unknown future schema was rejected without changing the database. The SQLite plan used the partial recency index and a binding-key lookup, no temporary sort or transcript access. This does not verify interactive resume or lazy activation.
 

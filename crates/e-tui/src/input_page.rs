@@ -151,6 +151,10 @@ impl InputPageSession {
         Self::new(InputPage::Resume(ResumePage::loading()))
     }
 
+    pub(crate) fn application_resume() -> Self {
+        Self::new(InputPage::Resume(ResumePage::application()))
+    }
+
     pub fn question(batch: QuestionBatch) -> Self {
         let mut page = Self::new(InputPage::Question(batch));
         page.rebuild_focus();

@@ -15,7 +15,7 @@ pub(super) struct Strip<'a> {
     pub width: usize,
 }
 
-pub(super) fn fit(entries: &[DelegatedTask], budget: usize) -> Strip<'_> {
+pub(super) fn fit<'a>(entries: &[&'a DelegatedTask], budget: usize) -> Strip<'a> {
     let mut strip = Strip {
         entries: Vec::new(),
         hidden: entries.len(),
@@ -26,9 +26,9 @@ pub(super) fn fit(entries: &[DelegatedTask], budget: usize) -> Strip<'_> {
     }
     // Outer padding, square, inner space, and one separator between entries.
     let width = |e: &DelegatedTask| 3 + e.label.width();
-    let total = 1 + entries.iter().map(width).sum::<usize>();
+    let total = 1 + entries.iter().copied().map(width).sum::<usize>();
     if total <= budget {
-        strip.entries.extend(entries);
+        strip.entries.extend(entries.iter().copied());
         strip.width = total;
         strip.hidden = 0;
     } else {
@@ -40,6 +40,7 @@ pub(super) fn fit(entries: &[DelegatedTask], budget: usize) -> Strip<'_> {
         for running in [true, false] {
             for entry in entries
                 .iter()
+                .copied()
                 .filter(|e| (e.status == DelegatedStatus::Running) == running)
             {
                 if strip.width + width(entry) <= budget {

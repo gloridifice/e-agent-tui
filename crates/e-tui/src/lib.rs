@@ -10,6 +10,7 @@
 pub mod action;
 pub mod agent;
 pub mod app;
+mod app_task_strip;
 pub mod assets;
 pub mod cache;
 pub mod catalog;

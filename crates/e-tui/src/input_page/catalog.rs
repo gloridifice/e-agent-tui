@@ -15,6 +15,7 @@ pub struct ResumePage {
     pub titles_pending: bool,
     pub paging: crate::resume::ResumePaging,
     pub(crate) age_refresh: Option<std::time::Instant>,
+    application: bool,
 }
 
 impl ResumePage {
@@ -28,10 +29,42 @@ impl ResumePage {
             titles_pending: false,
             paging: crate::resume::ResumePaging::default(),
             age_refresh: None,
+            application: false,
+        }
+    }
+
+    pub(super) fn application() -> Self {
+        Self {
+            application: true,
+            ..Self::loading()
+        }
+    }
+
+    pub(crate) fn is_application(&self) -> bool {
+        self.application
+    }
+
+    pub fn needs_application_list(&self) -> bool {
+        self.application && self.loading
+    }
+
+    pub fn apply_application_list(&mut self, result: Result<Vec<SessionSummary>, String>) {
+        if !self.needs_application_list() {
+            return;
+        }
+        match result {
+            Ok(rows) => self.replace_sessions(rows, false),
+            Err(error) => {
+                self.loading = false;
+                self.paging.diagnostic = Some(error);
+            }
         }
     }
 
     pub fn take_request(&mut self, workspace: &str) -> Option<crate::resume::ResumeRequest> {
+        if self.application {
+            return None;
+        }
         if self.paging.bind_workspace(workspace) {
             self.sessions.clear();
             self.parents.clear();
@@ -53,7 +86,7 @@ impl ResumePage {
         workspace: &str,
         parents: &crate::resume::SessionParents,
     ) -> bool {
-        if !self.paging.admit(&batch, workspace) {
+        if self.application || !self.paging.admit(&batch, workspace) {
             return false;
         }
         let selected = self.selected_id().map(str::to_owned);
@@ -75,7 +108,9 @@ impl ResumePage {
     }
 
     pub fn search_pending(&self) -> bool {
-        self.loading || self.paging.loading() || (!self.query.is_empty() && self.paging.has_more)
+        self.loading
+            || (!self.application
+                && (self.paging.loading() || (!self.query.is_empty() && self.paging.has_more)))
     }
 
     pub fn filtered_indices(&self) -> Vec<usize> {
@@ -133,6 +168,12 @@ impl ResumePage {
     }
 
     pub fn apply_sessions(&mut self, sessions: Vec<SessionSummary>, titles_pending: bool) {
+        if !self.application {
+            self.replace_sessions(sessions, titles_pending);
+        }
+    }
+
+    fn replace_sessions(&mut self, sessions: Vec<SessionSummary>, titles_pending: bool) {
         let selected_id = self.selected_id().map(str::to_owned);
         self.sessions = sessions;
         self.parents.clear();
@@ -166,12 +207,19 @@ impl ResumePage {
             Command(Action::Confirm) => self
                 .selected_id()
                 .map(|session_id| {
-                    PageOutcome::send(
-                        AgentRequest::Attach {
-                            session_id: session_id.to_owned(),
-                        },
-                        true,
-                    )
+                    if self.application {
+                        PageOutcome {
+                            close: true,
+                            effects: vec![PageEffect::OpenConversation(session_id.to_owned())],
+                        }
+                    } else {
+                        PageOutcome::send(
+                            AgentRequest::Attach {
+                                session_id: session_id.to_owned(),
+                            },
+                            true,
+                        )
+                    }
                 })
                 .unwrap_or_default(),
             Command(Action::DeleteBackward) => {

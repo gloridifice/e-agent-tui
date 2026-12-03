@@ -337,7 +337,7 @@ impl Conversation {
         .await
     }
 
-    async fn task_switch_barrier(&self) -> anyhow::Result<()> {
+    pub(super) async fn task_switch_barrier(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.local().lease.has_unsettled_tasks().await?,
             "Unsettled application tasks or results block switching; inspect /tasks"
@@ -478,6 +478,7 @@ impl Conversation {
         state.workspace_unavailable = false;
         state.session.session_id = None;
         state.session.delegation = None;
+        state.session.clear_app_tasks();
         state.session.cost_usd = None;
         state.side_session_failed = false;
         state.side_sessions_available = false;
@@ -649,6 +650,7 @@ impl Conversation {
                     state.session.session_id = None;
                     state.session.cost_usd = None;
                     state.session.delegation = None;
+                    state.session.clear_app_tasks();
                     let history = Arc::clone(&self.ports.history);
                     self.ports
                         .set_frontend(self.frontend, &mut state)

@@ -503,6 +503,9 @@ pub(super) fn apply_input_page_key(
                     effects.push(UiAction::Agent(message));
                 }
             }
+            PageEffect::OpenConversation(id) => {
+                state.lock().unwrap().resume_conversation = Some(id);
+            }
             PageEffect::SelectModelRoute(route) => {
                 state.lock().unwrap().request_model_route(route);
             }

@@ -74,6 +74,7 @@ pub struct RuntimeState {
     pub first_send: Option<e_runtime::PromptInput>,
     pub awaiting_first_admission: bool,
     pub open_new_conversation: bool,
+    pub resume_conversation: Option<String>,
     pub app_task_action: Option<AppTaskAction>,
     pub worktree_command: Option<String>,
     pub workspace_unavailable: bool,
@@ -107,6 +108,7 @@ impl Default for RuntimeState {
             first_send: None,
             awaiting_first_admission: false,
             open_new_conversation: false,
+            resume_conversation: None,
             app_task_action: None,
             worktree_command: None,
             workspace_unavailable: false,
@@ -772,6 +774,7 @@ impl RuntimeState {
         self.session.cost_usd = None;
         self.session.extension_fast = false;
         self.session.delegation = None;
+        self.session.clear_app_tasks();
         self.extension_statuses.clear();
         self.session.last_usage_sample = None;
         self.session.context_usage_unknown = false;

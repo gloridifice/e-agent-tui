@@ -38,3 +38,9 @@ Other parent/target pairs, model or effort overrides, scoped artifact references
 - [x] 4.1 Route guided parents through `e_delegate` for same-agent and cross-agent work.
   - Acceptance: shared guidance defaults to doing the work directly, managed Pi registers only the application launcher and alias lookup, managed Codex requests native subagent feature overrides on start and resume, and the terminal command still uses the same coordinator. ACP guidance does not claim control of Antigravity's native tools.
   - Verification: existing `e-runtime` guidance and `e-codex` native checks, Pi companion syntax and managed registration smoke check, scoped Rust formatting, an offline release build, and `doco check e-agent-delegation`. Codex 0.172.0 source inspection confirmed the override semantics; live model tool visibility on fresh start and cold resume was not exercised.
+
+## Composer task strip
+
+- [x] 5.1 Show named application tasks in the owning pane.
+  - Acceptance: [status strip contract](../../../../specs/presentation.md#screen-and-copy).
+  - Verification: Windows ConPTY smoke with existing scripted workers showed concurrent <code>/delegate --label</code> entries and their automatic expiry after settlement. Existing delegation guidance tests, Pi companion syntax, the locked offline build, and workspace formatting and Clippy passed. Managed tool calls were checked at the schema and source level, not through a live model.

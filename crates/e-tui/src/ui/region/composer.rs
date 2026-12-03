@@ -48,7 +48,7 @@ pub(crate) fn tips_width(
     input: &InputState,
     shell_name: &str,
     macros: &crate::prompt_macros::PromptMacros,
-    entries: &[crate::agent::DelegatedTask],
+    entries: &[&crate::agent::DelegatedTask],
 ) -> usize {
     let budget = rule_budget(width, input, shell_name, macros);
     let strip = super::task_strip::fit(entries, budget);
@@ -79,7 +79,7 @@ pub(crate) fn render(
     catalogs: &crate::CatalogModel,
     shell_name: &str,
     macros: &crate::prompt_macros::PromptMacros,
-    entries: &[crate::agent::DelegatedTask],
+    entries: &[&crate::agent::DelegatedTask],
     hint: Option<BottomHint<'_>>,
     focused: bool,
     selection: &mut crate::selection_layout::SelectionLayout,

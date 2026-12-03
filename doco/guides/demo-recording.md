@@ -1,6 +1,6 @@
 # Automated Pi demo recording
 
-This Windows-first workflow drives a real Pi session in `eagent` with `tui-test` and exports an H.264 MP4 using FFmpeg. The default profile records two short conversations in sequence, waiting for the first answer to finish before submitting the second. It publishes only videos at or below 30 seconds. `--profile full` preserves the five-scene demonstration: a working answer and tool Preview, Reading, a saved model default effort, a letter-marked temporary model route, and native fork followed by application resume guidance. The recording uses an isolated synthetic Rust workspace and native session directory; it does not replay model output.
+This Windows-first workflow drives a real Pi session in `eagent` with `tui-test` and exports an H.264 MP4 using FFmpeg. The default profile records two short conversations in sequence, waiting for the first answer to finish before submitting the second. It publishes only videos at or below 30 seconds. `--profile full` preserves the five-scene demonstration: a working answer and tool Preview, Reading, a saved model default effort, a letter-marked temporary model route, and native fork followed by the application resume picker. The recording uses an isolated synthetic Rust workspace and native session directory; it does not replay model output.
 
 From the repository root, build `eagent` in release mode and install `tui-test`, FFmpeg/FFprobe, Node.js, and the official Pi runtime on `PATH`:
 

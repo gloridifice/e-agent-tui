@@ -19,7 +19,14 @@ pub(super) fn render_resume_page(
             Span::styled(
                 format!(
                     "  {}  ",
-                    crate::i18n::tr(language, "input_page.resume.title")
+                    crate::i18n::tr(
+                        language,
+                        if page.is_application() {
+                            "input_page.resume.application_title"
+                        } else {
+                            "input_page.resume.title"
+                        }
+                    )
                 ),
                 Style::default().fg(theme.dim),
             ),
@@ -52,15 +59,22 @@ pub(super) fn render_resume_page(
         } else {
             session.title.clone()
         };
-        let title = format!(
-            "{}{title}{}",
-            row.prefix,
-            if page.parents.contains_key(&session.id) {
-                " (fork)"
-            } else {
-                ""
-            }
-        );
+        let title = if page.is_application() && session.live {
+            format!(
+                "{} {title}",
+                crate::i18n::tr(language, "input_page.resume.current")
+            )
+        } else {
+            format!(
+                "{}{title}{}",
+                row.prefix,
+                if page.parents.contains_key(&session.id) {
+                    " (fork)"
+                } else {
+                    ""
+                }
+            )
+        };
         let age = session.modified_at.map(|modified| {
             let (label, refresh_in) = crate::resume::relative_age(modified, now);
             page.age_refresh = crate::reveal::earliest_deadline(

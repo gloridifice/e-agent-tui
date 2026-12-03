@@ -8,6 +8,8 @@ use e_runtime::{
 use e_tui::runtime::state::AppTaskAction;
 use serde_json::{json, Value};
 
+const TASK_LABEL_LIMIT: usize = 20;
+
 pub(super) struct NativeDelivery {
     id: TaskId,
     operation: OperationId,
@@ -17,6 +19,7 @@ pub(super) struct NativeDelivery {
 
 #[derive(Default)]
 struct TargetOptions {
+    label: Option<String>,
     cwd: Option<String>,
     worktree: Option<String>,
     model: Option<String>,
@@ -31,6 +34,7 @@ impl TargetOptions {
             let option = tokens.next().unwrap_or_default();
             let rest = tokens.next().unwrap_or_default().trim_start();
             let value = match option {
+                "--label" => &mut options.label,
                 "--cwd" => &mut options.cwd,
                 "--worktree" => &mut options.worktree,
                 "--model" => &mut options.model,
@@ -160,6 +164,18 @@ impl Conversation {
         (agent, target): (&str, TargetOptions),
         prompt: String,
     ) -> anyhow::Result<(Value, bool)> {
+        let label = match target.label {
+            Some(label) => {
+                anyhow::ensure!(
+                    !label.is_empty()
+                        && label.chars().count() <= TASK_LABEL_LIMIT
+                        && label.chars().all(char::is_alphanumeric),
+                    "Task label must be one word of up to {TASK_LABEL_LIMIT} letters or digits"
+                );
+                label
+            }
+            None => format!("task-{}", &id.as_str()[..4]),
+        };
         let backend = BackendId::from_name(agent)
             .context("Unknown target; choose codex, pi or antigravity")?;
         anyhow::ensure!(backend != BackendId::Dsh, "{}", delegation::DSH_UNAVAILABLE);
@@ -214,9 +230,18 @@ impl Conversation {
             epoch: self.allocate_epoch()?,
         };
         let lease = self.local().lease.clone();
-        self.delegation
-            .start(&lease, parent, launch, binding, id, prompt)
-            .await
+        let (result, started) = self
+            .delegation
+            .start(&lease, parent, launch, binding, id.clone(), prompt)
+            .await?;
+        if started {
+            self.state
+                .lock()
+                .unwrap()
+                .session
+                .start_app_task(id.as_str().into(), label);
+        }
+        Ok((result, started))
     }
 
     pub(super) async fn bridge_request(
@@ -303,6 +328,7 @@ impl Conversation {
             Action::Delegate {
                 agent,
                 prompt,
+                label,
                 cwd,
                 worktree,
                 model,
@@ -319,6 +345,7 @@ impl Conversation {
                         &call_id,
                     )?;
                 let target = TargetOptions {
+                    label,
                     cwd,
                     worktree,
                     model,
@@ -369,25 +396,44 @@ impl Conversation {
         match progress {
             Progress::Child(Ok((id, agent, result))) => {
                 self.delegation.settled(&id);
+                self.settle_task_strip(&id, matches!(&result, Ok(TaskChildState::Completed)));
                 match result {
                     Ok(state) => {
                         self.pending_native_results |= self.frontend != e_tui::FrontendKind::Pi
-                            && matches!(state, TaskChildState::Completed | TaskChildState::Failed | TaskChildState::Cancelled);
+                            && matches!(
+                                state,
+                                TaskChildState::Completed
+                                    | TaskChildState::Failed
+                                    | TaskChildState::Cancelled
+                            );
                         self.task_notice(&id, agent.name(), state.as_str());
                     }
-                    Err(error) => self.error(format!("{} Child outcome could not be saved: {error}", delegation::label(&id, agent.name()))),
+                    Err(error) => self.error(format!(
+                        "{} Child outcome could not be saved: {error}",
+                        delegation::label(&id, agent.name())
+                    )),
                 }
             }
-            Progress::Child(Err(error)) => self.error(format!("Application task worker stopped: {error}. Reopen the conversation to reconcile its ledger.")),
+            Progress::Child(Err(error)) => {
+                if let Some(id) = self.delegation.lost_child(error.id()) {
+                    self.settle_task_strip(&id, false);
+                }
+                self.error(format!("Application task worker stopped: {error}. Reopen the conversation to reconcile its ledger."));
+            }
             Progress::Interaction(event) => {
                 if let Some((id, message)) = self.delegation.interact(*event) {
-                    self.state.lock().unwrap().push_system_message(format!("[App Task {}] {message}", &id.as_str()[..8]));
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .push_system_message(format!("[App Task {}] {message}", &id.as_str()[..8]));
                 }
             }
             Progress::ReceiptExpired => {
                 let lease = self.local().lease.clone();
                 if let Err(error) = self.delegation.expire(&lease).await {
-                    self.error(format!("Could not reconcile application task receipt: {error}"));
+                    self.error(format!(
+                        "Could not reconcile application task receipt: {error}"
+                    ));
                 } else {
                     self.error("Pi did not confirm an application task result. Inspect /tasks; results are not replayed.");
                 }
@@ -404,6 +450,14 @@ impl Conversation {
                 }
             }
         }
+    }
+
+    fn settle_task_strip(&self, id: &TaskId, succeeded: bool) {
+        self.state
+            .lock()
+            .unwrap()
+            .session
+            .settle_app_task(id.as_str(), succeeded, Instant::now());
     }
 
     pub(super) async fn offer_native_result(&mut self) -> anyhow::Result<bool> {

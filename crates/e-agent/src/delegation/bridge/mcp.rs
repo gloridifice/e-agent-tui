@@ -76,6 +76,7 @@ struct EmptyArgs {}
 struct DelegateArgs {
     agent: String,
     prompt: String,
+    label: Option<String>,
     cwd: Option<String>,
     worktree: Option<String>,
     model: Option<String>,
@@ -104,8 +105,8 @@ fn tool_call(params: &Value, id: &Value) -> Result<Action, &'static str> {
             Ok(Action::Capabilities)
         }
         "e_delegate" => {
-            let DelegateArgs { agent, prompt, cwd, worktree, model, reasoning_effort } = serde_json::from_value(args)
-                .map_err(|_| "e_delegate requires agent and prompt strings; worktree, cwd, model and reasoning_effort are optional strings")?;
+            let DelegateArgs { agent, prompt, label, cwd, worktree, model, reasoning_effort } = serde_json::from_value(args)
+                .map_err(|_| "e_delegate requires agent and prompt strings; label, worktree, cwd, model and reasoning_effort are optional strings")?;
             // The coordinator owns target qualification and its actionable rejection reasons.
             let call_id = id.to_string();
             if call_id.len() > 512 {
@@ -114,6 +115,7 @@ fn tool_call(params: &Value, id: &Value) -> Result<Action, &'static str> {
             Ok(Action::Delegate {
                 agent,
                 prompt,
+                label,
                 cwd,
                 worktree,
                 model,
@@ -147,6 +149,7 @@ fn tools() -> [Value; 4] {
         tool("e_delegate", "Start a fresh native agent session with a self-contained brief. Returns immediately; completion arrives as a follow-up.", json!({
             "agent": {"type": "string", "enum": ["codex", "pi", "antigravity"]},
             "prompt": {"type": "string", "minLength": 1, "maxLength": MAX_SUMMARY_BYTES},
+            "label": {"type": "string", "minLength": 1, "maxLength": 20, "description": "Choose a short task name for the status strip (letters or digits only)."},
             "worktree": {"type": "string", "description": "Existing worktree of the parent's Git project, by exact directory name or absolute path. Omit to inherit the parent's execution directory. Does not create a worktree."},
             "cwd": {"type": "string", "description": "Compatibility option: path to an existing worktree root of the parent's Git project, absolute or relative to the parent cwd. Do not combine with worktree."},
             "model": {"type": "string", "description": "Exact provider/model-id for the target agent. Defaults to the target's native selection."},

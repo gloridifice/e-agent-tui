@@ -204,6 +204,7 @@ pub struct SessionModel {
     pub cost_usd: Option<f64>,
     pub extension_fast: bool,
     pub delegation: Option<crate::agent::Delegation>,
+    app_tasks: crate::app_task_strip::AppTaskStrip,
     pub last_usage_sample: Option<(Option<u64>, Option<u64>, TokenUsage)>,
     pub context_usage_unknown: bool,
     pub session_title: Option<String>,
@@ -237,6 +238,7 @@ impl Default for SessionModel {
             cost_usd: None,
             extension_fast: false,
             delegation: None,
+            app_tasks: Default::default(),
             last_usage_sample: None,
             context_usage_unknown: false,
             session_title: None,
@@ -252,11 +254,28 @@ impl Default for SessionModel {
 }
 
 impl SessionModel {
-    pub(crate) fn delegated_tasks(&self) -> &[crate::agent::DelegatedTask] {
+    pub(crate) fn delegated_tasks(&self) -> Vec<&crate::agent::DelegatedTask> {
+        if self.new_conversation.is_some() {
+            return Vec::new();
+        }
         self.delegation
-            .as_ref()
-            .filter(|d| d.enabled && self.new_conversation.is_none())
-            .map_or(&[], |d| d.entries.as_slice())
+            .iter()
+            .filter(|d| d.enabled)
+            .flat_map(|d| &d.entries)
+            .chain(self.app_tasks.entries())
+            .collect()
+    }
+
+    pub fn start_app_task(&mut self, id: String, label: String) {
+        self.app_tasks.start(id, label);
+    }
+
+    pub fn settle_app_task(&mut self, id: &str, succeeded: bool, now: Instant) {
+        self.app_tasks.settle(id, succeeded, now);
+    }
+
+    pub fn clear_app_tasks(&mut self) {
+        self.app_tasks = Default::default();
     }
 
     pub fn cache_hit_rate(&self) -> Option<u64> {
@@ -420,6 +439,7 @@ impl TuiApp {
             self.preview.reveal_deadline(),
             self.render.status_flashes.next_due(),
             self.render.tips.deadline,
+            self.session.app_tasks.deadline(),
             self.interaction.input_page.as_ref().and_then(|session| {
                 if let InputPage::Resume(page) = &session.page {
                     page.age_refresh
@@ -486,7 +506,8 @@ impl TuiApp {
             false
         });
         let tips = self.render.tips.tick(now);
-        transcript || preview || status || resume || tips
+        let tasks = self.session.app_tasks.expire(now);
+        transcript || preview || status || resume || tips || tasks
     }
 
     pub(crate) fn reconcile_tips(&mut self, budget: usize, now: Instant) -> bool {

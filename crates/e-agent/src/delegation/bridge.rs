@@ -33,6 +33,7 @@ pub(crate) enum Action {
     Delegate {
         agent: String,
         prompt: String,
+        label: Option<String>,
         cwd: Option<String>,
         worktree: Option<String>,
         model: Option<String>,

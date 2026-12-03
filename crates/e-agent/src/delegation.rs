@@ -50,6 +50,7 @@ struct Offer {
 type ChildExit = (TaskId, BackendId, anyhow::Result<TaskChildState>);
 
 struct Child {
+    job: tokio::task::Id,
     binding: Binding,
     cancel: watch::Sender<bool>,
     replies: mpsc::Sender<AgentRequest>,
@@ -134,24 +135,25 @@ impl Delegation {
             .await?;
         let (signal, cancel) = watch::channel(false);
         let (reply, replies) = mpsc::channel(4);
-        self.children.insert(
-            task.clone(),
-            Child {
-                binding,
-                cancel: signal,
-                replies: reply,
-            },
-        );
         let ports = child::Ports {
             cancel,
             replies,
             events: self.events.0.clone(),
         };
         let (lease, id, brief) = (lease.clone(), task.clone(), prompt.to_owned());
-        self.jobs.spawn(async move {
+        let job = self.jobs.spawn(async move {
             let result = child::run(lease, id.clone(), binding, launch, brief, ports).await;
             (id, backend, result)
         });
+        self.children.insert(
+            task.clone(),
+            Child {
+                job: job.id(),
+                binding,
+                cancel: signal,
+                replies: reply,
+            },
+        );
         Ok((
             json!({"task_id":task, "agent":agent, "workspace":workspace, "status":"running", "next":RUNNING_TASK_NEXT}),
             true,
@@ -297,6 +299,15 @@ impl Delegation {
         if let Some(child) = self.children.remove(id) {
             self.interactions.retire(child.binding);
         }
+    }
+
+    pub fn lost_child(&mut self, job: tokio::task::Id) -> Option<TaskId> {
+        let id = self
+            .children
+            .iter()
+            .find_map(|(id, child)| (child.job == job).then(|| id.clone()))?;
+        self.settled(&id);
+        Some(id)
     }
 
     pub fn interact(&mut self, event: ChildEvent) -> Option<(&TaskId, &'static str)> {

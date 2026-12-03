@@ -162,7 +162,7 @@ def main(root):
         command("/agent codex")
         expect("e·codex")
         command("/delegate pi unavailable-task")
-        expect("Delegation needs an attached interactive Pi parent")
+        expect("Delegation needs an attached interactive Pi, Codex, or Antigravity parent")
         assert starts() == before, "recovery, dismissal, and detached selection must not launch workers"
         close_app()
         print("PASS: seeded interrupted work is not replayed; explicit dismissal releases the switch hold", flush=True)
@@ -195,7 +195,7 @@ def main(root):
         open_app("--cwd", cwd)
         expect("Detached")
         command("/delegate codex detached")
-        expect("Delegation needs an attached interactive Pi parent")
+        expect("Delegation needs an attached interactive Pi, Codex, or Antigravity parent")
         assert not starts()
         command("interactive parent")
         expect("Pi fixture reply 1")

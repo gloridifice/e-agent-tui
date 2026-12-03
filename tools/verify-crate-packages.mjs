@@ -73,11 +73,12 @@ function verify() {
     ].join('\n'))
     copyFileSync(join(root, 'Cargo.lock'), join(verificationRoot, 'Cargo.lock'))
 
-    // Build separately so workspace feature unification cannot hide missing dependencies.
+    // Keep workspace and previous archive artifacts out of this verification.
+    // Build separately so feature unification cannot hide missing dependencies.
     for (const pkg of packages) {
       run(cargo, [
         'build', '--package', pkg.name, '--locked',
-        '--target-dir', metadata.target_directory,
+        '--target-dir', join(verificationRoot, 'target'),
       ], { cwd: verificationRoot })
     }
   } finally {

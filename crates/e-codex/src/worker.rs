@@ -4,10 +4,10 @@ use std::{
 };
 
 use e_runtime::{
-    agent::*, AgentRequest, ApprovalField, ApprovalKey, BackendId, Capabilities, CommandEnvelope,
-    HistoryExportRequest, LaunchRequest, NativeContinuation, OperationId, PromptInput, PromptPart,
-    RuntimeCommand, RuntimeEndpoint, RuntimeError, RuntimeErrorKind::*, RuntimeEventKind,
-    RuntimeEventSender, Support,
+    agent::*, delegation_guidance::codex_additional_context, AgentRequest, ApprovalField,
+    ApprovalKey, BackendId, Capabilities, CommandEnvelope, HistoryExportRequest, LaunchRequest,
+    NativeContinuation, OperationId, PromptInput, PromptPart, RuntimeCommand, RuntimeEndpoint,
+    RuntimeError, RuntimeErrorKind::*, RuntimeEventKind, RuntimeEventSender, Support,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -81,6 +81,7 @@ struct Actor {
     interrupt: Option<InterruptRpc>,
     pending: Option<Pending>,
     child_policy: Option<ChildPolicy>,
+    system_guidance: Vec<String>,
     retired_requests: VecDeque<Id>,
     next_interaction: u64,
     command_approvals: bool,
@@ -135,6 +136,7 @@ impl Actor {
             interrupt: None,
             pending: None,
             child_policy: None,
+            system_guidance: Vec::new(),
             retired_requests: VecDeque::new(),
             next_interaction: 0,
             command_approvals,
@@ -201,6 +203,16 @@ impl Actor {
         self.child_policy = ChildPolicy::from_launch(launch, cwd);
         if let Some(policy) = &self.child_policy {
             policy.configure_thread(&mut params);
+        } else {
+            self.system_guidance.clone_from(&launch.system_guidance);
+            if let Some(mcp) = &launch.host_mcp {
+                params["config"]["mcp_servers.e-agent"] = json!({
+                    "url": mcp.url,
+                    "tool_timeout_sec": 30,
+                    "http_headers": {"Authorization": format!("Bearer {}", mcp.bearer_token)},
+                    "omit_tools_from": ["code_mode", "deferred"]
+                });
+            }
         }
         if let Some(model) = &launch.initial_route {
             params["model"] = json!(model.model);
@@ -495,6 +507,12 @@ impl Actor {
         let mut params = json!({"threadId":self.thread,"input":parts});
         if let Some(policy) = &self.child_policy {
             policy.configure_turn(&mut params);
+        } else if !self.system_guidance.is_empty() {
+            let context = codex_additional_context(&self.system_guidance)
+                .into_iter()
+                .map(|(key, value)| (key, json!({"kind":"application", "value":value})))
+                .collect::<serde_json::Map<_, _>>();
+            params["additionalContext"] = Value::Object(context);
         }
         let id = match wire.request("turn/start", params).await {
             Ok(id) => id,

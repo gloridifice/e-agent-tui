@@ -86,7 +86,11 @@ const pi = {
 const native = createDelegation(pi, () => {}, ".");
 native.enable();
 assert(tools.has("spawn_agent"));
-log({ start: true });
+const promptOptions = { sections: {} };
+fire("before_agent_start", { systemPromptOptions: promptOptions });
+assert.deepEqual(Object.keys(promptOptions.sections), ["pie_native_subagents"]);
+assert.doesNotMatch(promptOptions.sections.pie_native_subagents, /e_(capabilities|delegate|task_status|task_cancel)|e_delegated_child/);
+log({ start: true, appendedGuidance: true });
 fire("session_start", {});
 const invoke = async (name, id, args) => JSON.parse((await tools.get(name).execute(id, args, undefined, undefined, ctx)).content[0].text);
 const bridgeStatus = (supplied, owner, call = { action: "status", task_id: "0".repeat(32) }) => new Promise((resolve, reject) => {
@@ -225,6 +229,11 @@ async function constrainedChild() {
         reply({ disposition: "started" });
         emit({ type: "agent_start" });
         if (brief === "completed Pi brief") {
+          const deadline = Date.now() + 15000;
+          while (existsSync("hold-wave5-pi")) {
+            assert(Date.now() < deadline, "Pi child completion gate timed out");
+            await sleep(30);
+          }
           const message = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Pi child fixture reply" }] };
           emit({ type: "message_end", message });
           emit({ type: "agent_settled", aborted: false });

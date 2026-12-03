@@ -83,6 +83,8 @@ impl NativeLaunch {
         self,
         binding: Binding,
         continuation: Option<e_runtime::NativeContinuation>,
+        host_mcp: Option<e_runtime::HostMcpServer>,
+        system_guidance: Vec<String>,
     ) -> anyhow::Result<RuntimeHandle> {
         if self
             .executable
@@ -116,8 +118,8 @@ impl NativeLaunch {
             initial_route: None,
             policy: Default::default(),
             host_tools: Vec::new(),
-            host_mcp: None,
-            system_guidance: Vec::new(),
+            host_mcp,
+            system_guidance,
         })?)
     }
 }

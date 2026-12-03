@@ -232,6 +232,15 @@ fn codex() {
                     } else if !brief.starts_with("await-interrupt") {
                         finish(turn);
                     }
+                } else if text == "hold native parent" {
+                    gate("release-parent");
+                    finish(turn);
+                } else if text.contains("\n<e_task_result>\n") && Path::new("hold-delivery").exists() {
+                    gate("release-delivery");
+                    if Path::new("disconnect-delivery").exists() {
+                        return;
+                    }
+                    finish(turn);
                 } else if text.starts_with("codex-first") {
                     emit(
                         json!({"id":101,"method":"item/commandExecution/requestApproval","params":{"threadId":"w3-thread","turnId":"turn-1","itemId":"approval","cwd":cwd,"command":"echo review-only-fixture","reason":"No command will execute"}}),
@@ -268,10 +277,52 @@ fn codex() {
     }
 }
 
+fn antigravity() {
+    let cwd = std::env::current_dir().unwrap();
+    let append = Path::new("advertise-append").exists();
+    log("antigravity", json!({"start":true}));
+    for msg in input() {
+        log("antigravity", msg.clone());
+        let id = &msg["id"];
+        let reply = |result| emit(json!({"jsonrpc":"2.0","id":id,"result":result}));
+        match msg["method"].as_str() {
+            Some("initialize") => {
+                let mut capabilities = json!({});
+                if append {
+                    capabilities["_meta"] = json!({"antigravity":{"systemPrompt":{"append":true}}});
+                }
+                reply(json!({"protocolVersion":1,"agentCapabilities":capabilities}));
+            }
+            Some("session/new") => {
+                reply(json!({"sessionId":"acp-fixture","cwd":cwd,"models":{"currentModelId":"acp-model","availableModels":[{"modelId":"acp-model","name":"ACP Fixture Model"}]}}));
+            }
+            Some("session/prompt") => {
+                let text = msg["params"]["prompt"][0]["text"].as_str().unwrap();
+                let answer = if text.contains("\n<e_task_result>\n") {
+                    let task = text.split_once("\n<e_task_result>\n").unwrap().1.split_once("\n</e_task_result>").unwrap().0;
+                    let task: Value = serde_json::from_str(task).unwrap();
+                    if Path::new("hold-delivery").exists() {
+                        gate(&format!("release-{}", task["task_id"].as_str().unwrap()));
+                    }
+                    "ACP fixture received result"
+                } else {
+                    gate("release-parent");
+                    "ACP fixture parent turn settled"
+                };
+                emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-fixture","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":answer}}}}));
+                reply(json!({"stopReason":"end_turn"}));
+            }
+            _ => panic!("unexpected ACP input: {msg}"),
+        }
+    }
+}
+
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.first().is_some_and(|arg| arg == "app-server") {
         codex();
+    } else if args.first().is_some_and(|arg| arg == "acp") {
+        antigravity();
     } else if let Some(script) = std::env::var_os("WAVE4_PI_JS") {
         assert!(std::process::Command::new("node")
             .arg(script)

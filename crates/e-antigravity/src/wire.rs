@@ -131,9 +131,26 @@ pub(crate) struct NativeCapabilities {
     pub load_session: bool,
     pub prompt_capabilities: Option<PromptCapabilities>,
     pub session_capabilities: Option<SessionCapabilities>,
+    mcp_capabilities: Option<Value>,
+    #[serde(rename = "_meta", default)]
+    meta: Value,
 }
 
 impl NativeCapabilities {
+    pub(crate) fn http_mcp(&self) -> bool {
+        self.mcp_capabilities
+            .as_ref()
+            .and_then(|cap| cap["http"].as_bool())
+            != Some(false)
+    }
+
+    pub(crate) fn append_system_prompt(&self) -> bool {
+        self.meta
+            .pointer("/antigravity/systemPrompt/append")
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+
     pub(crate) fn images(&self) -> bool {
         self.prompt_capabilities
             .as_ref()

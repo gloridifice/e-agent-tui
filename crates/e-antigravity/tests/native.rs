@@ -12,6 +12,9 @@ use e_runtime::{
 };
 use serde_json::{json, Value};
 
+const MCP_URL: &str = "http://127.0.0.1:12345/mcp";
+const GUIDANCE: &str = "Fixture orchestration guidance";
+
 const BINDING: Binding = Binding {
     instance: 7,
     epoch: 2,
@@ -24,6 +27,7 @@ async fn main() {
     } else {
         lifecycle().await;
         continuation_and_absence().await;
+        parent_guidance().await;
     }
 }
 
@@ -199,6 +203,39 @@ async fn continuation_and_absence() {
     assert!(runtime.shutdown().await.is_err());
 }
 
+async fn parent_guidance() {
+    let base = std::env::temp_dir().join(format!(
+        "e-antigravity-native-parent-{}",
+        std::process::id()
+    ));
+    for scenario in ["append", "fallback", "http-disabled"] {
+        let mut request = launch();
+        request.cwd = base.join(scenario);
+        std::fs::create_dir_all(&request.cwd).unwrap();
+        request.host_mcp = Some(HostMcpServer {
+            name: "fixture-mcp".into(),
+            url: MCP_URL.into(),
+            bearer_token: "fixture-token".into(),
+        });
+        request.system_guidance = vec![GUIDANCE.into()];
+        let mut runtime = factory().open(request).unwrap();
+        until(&mut runtime, |e| {
+            matches!(e.kind, RuntimeEventKind::Ready(_))
+        })
+        .await;
+        for (op, prompt) in [
+            (1, "/fixture-help"),
+            (2, "first ordinary input"),
+            (3, "second ordinary input"),
+        ] {
+            input(&runtime, op, prompt).await;
+            settlement(&mut runtime, op, true).await;
+        }
+        runtime.shutdown().await.unwrap();
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
 fn emit(value: Value) {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{value}").unwrap();
@@ -239,6 +276,11 @@ fn server() {
         .to_str()
         .unwrap()
         .to_owned();
+    let scenario = std::path::Path::new(&cwd)
+        .file_name()
+        .and_then(|name| name.to_str());
+    let parent = matches!(scenario, Some("append" | "fallback" | "http-disabled"));
+    let mut parent_prompts = 0;
     let mut prompt_id = Value::Null;
     let mut negotiated = false;
     let mut full = false;
@@ -254,15 +296,38 @@ fn server() {
                 assert_eq!(p["protocolVersion"], 1);
                 assert_eq!(p["clientCapabilities"]["terminal"], false);
                 negotiated = true;
+                let mut capabilities =
+                    json!({"loadSession":true,"sessionCapabilities":{"list":{}}});
+                if scenario == Some("append") {
+                    capabilities["_meta"] = json!({"antigravity":{"systemPrompt":{"append":true}}});
+                } else if scenario == Some("http-disabled") {
+                    capabilities["mcpCapabilities"] = json!({"http":false});
+                }
                 reply(
                     id,
-                    json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}}}}),
+                    json!({"protocolVersion":1,"agentCapabilities":capabilities}),
                 );
             }
             Some("session/new" | "session/load") => {
                 assert!(negotiated);
                 assert_eq!(p["cwd"], cwd);
-                assert_eq!(p["mcpServers"], json!([]));
+                if parent && scenario != Some("http-disabled") {
+                    assert_eq!(
+                        p["mcpServers"],
+                        json!([{"type":"http","name":"fixture-mcp","url":MCP_URL,
+                        "headers":[{"name":"Authorization","value":"Bearer fixture-token"}]}])
+                    );
+                } else {
+                    assert_eq!(p["mcpServers"], json!([]));
+                }
+                if scenario == Some("append") {
+                    assert_eq!(
+                        p["_meta"]["antigravity"]["systemPrompt"]["append"],
+                        GUIDANCE
+                    );
+                } else {
+                    assert!(p.get("_meta").is_none());
+                }
                 let session = p["sessionId"].as_str().unwrap_or("fixture-session");
                 if msg["method"] == "session/load" {
                     assert!(workspace_verified);
@@ -284,6 +349,19 @@ fn server() {
                 assert_eq!(p["sessionId"], "fixture-session");
                 prompt_id = id.clone();
                 let input = p["prompt"][0]["text"].as_str().unwrap();
+                if parent {
+                    let expected = match parent_prompts {
+                        0 => "/fixture-help".into(),
+                        1 if scenario != Some("append") => format!("<e_agent_instructions>\n{GUIDANCE}\n</e_agent_instructions>\n\n<user_request>\nfirst ordinary input\n</user_request>"),
+                        1 => "first ordinary input".into(),
+                        2 => "second ordinary input".into(),
+                        _ => panic!("unexpected parent prompt"),
+                    };
+                    assert_eq!(input, expected);
+                    parent_prompts += 1;
+                    reply(id, json!({"stopReason":"end_turn"}));
+                    continue;
+                }
                 if input == "fixture-background" {
                     update(
                         json!({"sessionUpdate":"tool_call","toolCallId":"background","title":"Run schedule","kind":"other","status":"in_progress"}),

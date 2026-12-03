@@ -96,6 +96,16 @@ impl RuntimeFactory for CodexFactory {
             }
         }
         policy::validate(&launch)?;
+        if launch
+            .system_guidance
+            .iter()
+            .any(|section| section.len() > e_runtime::delegation_guidance::MAX_SECTION_BYTES)
+        {
+            return Err(RuntimeError::new(
+                Rejected,
+                "Codex guidance section exceeds 4,000 UTF-8 bytes",
+            ));
+        }
         if !launch.host_tools.is_empty() {
             return Err(RuntimeError::new(
                 Unsupported,

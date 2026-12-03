@@ -13,6 +13,16 @@ use e_runtime::{
 };
 use serde_json::{json, Value};
 
+const MCP_URL: &str = "http://127.0.0.1:12345/mcp";
+
+fn host_mcp() -> HostMcpServer {
+    HostMcpServer {
+        name: "e-agent".into(),
+        url: MCP_URL.into(),
+        bearer_token: "fixture-token".into(),
+    }
+}
+
 const BINDING: Binding = Binding {
     instance: 4,
     epoch: 8,
@@ -25,6 +35,7 @@ async fn main() {
     } else {
         lifecycle().await;
         continuation_and_policy().await;
+        parent_context().await;
     }
 }
 
@@ -264,6 +275,46 @@ async fn lifecycle() {
     assert!(runtime.shutdown().await.is_err());
 }
 
+async fn parent_context() {
+    for resume in [false, true] {
+        let mut request = launch();
+        request.host_mcp = Some(host_mcp());
+        request.system_guidance = vec!["é".repeat(2_000), "Second instruction".into()];
+        request.initial_route = Some(ModelSelection {
+            provider: "test".into(),
+            model: "fixture-parent".into(),
+            reasoning_effort: None,
+        });
+        if resume {
+            request.continuation = Some(NativeContinuation {
+                backend: BackendId::Codex,
+                source_id: "saved".into(),
+                resume_ref: "saved".into(),
+            });
+        }
+        let mut runtime = factory().open(request).unwrap();
+        until(&mut runtime, |e| {
+            matches!(e.kind, RuntimeEventKind::Ready(_))
+        })
+        .await;
+        input(&runtime, 21, "fixture-parent").await;
+        until(&mut runtime, |e| {
+            e.operation == Some(OperationId(21))
+                && matches!(
+                    e.kind,
+                    RuntimeEventKind::Agent(AgentEvent::Interaction(
+                        InteractionEvent::PromptSettlement {
+                            confirmed: true,
+                            ..
+                        }
+                    ))
+                )
+        })
+        .await;
+        runtime.shutdown().await.unwrap();
+    }
+}
+
 async fn continuation_and_policy() {
     for source in ["saved", "wrong-before", "wrong-after", "wrong-recheck"] {
         let mut request = launch();
@@ -323,6 +374,16 @@ async fn continuation_and_policy() {
             parent: boundary,
         };
         if sandbox == SandboxMode::ReadOnly {
+            let mut with_mcp = request.clone();
+            with_mcp.host_mcp = Some(host_mcp());
+            assert!(
+                matches!(factory().open(with_mcp), Err(e) if e.kind == RuntimeErrorKind::Rejected)
+            );
+            let mut with_guidance = request.clone();
+            with_guidance.system_guidance = vec!["Parent-only instructions".into()];
+            assert!(
+                matches!(factory().open(with_guidance), Err(e) if e.kind == RuntimeErrorKind::Rejected)
+            );
             let mut widened = request.clone();
             widened.initial_route = Some(ModelSelection {
                 provider: "test".into(),
@@ -439,6 +500,19 @@ fn server() {
                     assert_eq!(p["cwd"], cwd);
                 }
                 let mut response = json!({"cwd":cwd,"model":"fixture-model","modelProvider":"test","thread":{"id":thread,"cwd":cwd,"preview":"","createdAt":0,"status":{"type":"idle"}}});
+                if p["model"] == "fixture-parent" {
+                    assert_eq!(
+                        p["config"]["mcp_servers.e-agent"],
+                        json!({
+                            "url": MCP_URL, "tool_timeout_sec": 30,
+                            "http_headers": {"Authorization":"Bearer fixture-token"},
+                            "omit_tools_from": ["code_mode", "deferred"]
+                        })
+                    );
+                    response["model"] = p["model"].clone();
+                } else {
+                    assert!(p["config"].get("mcp_servers.e-agent").is_none());
+                }
                 if thread == "wrong-after" {
                     response["thread"]["cwd"] = json!(format!("{cwd}/wrong"));
                 }
@@ -495,6 +569,18 @@ fn server() {
                     continue;
                 }
                 reply(id, json!({"turn":turn("inProgress")}));
+                if text == "fixture-parent" {
+                    assert_eq!(
+                        p["additionalContext"],
+                        json!({
+                            "e_agent_orchestration_01": {"kind":"application", "value":"é".repeat(2_000)},
+                            "e_agent_orchestration_02": {"kind":"application", "value":"Second instruction"}
+                        })
+                    );
+                    notify("turn/completed", scoped(&thread, "completed"));
+                    continue;
+                }
+                assert!(p.get("additionalContext").is_none());
                 if text == "fixture-child" {
                     assert_eq!(p["approvalPolicy"], "never");
                     assert_eq!(p["sandboxPolicy"]["networkAccess"], false);

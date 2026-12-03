@@ -14,10 +14,11 @@ pub(super) async fn request(
         return Some(rpc_error(Value::Null, -32700, "Parse error"));
     };
     let id = packet.get("id");
-    let method = packet["method"].as_str();
+    let Some(method) = packet["method"].as_str() else {
+        return Some(rpc_error(Value::Null, -32600, "Invalid Request"));
+    };
     if packet["jsonrpc"] != "2.0"
-        || method.is_none()
-        || id.is_some_and(|id| !(id.is_string() || id.is_i64() || id.is_u64()))
+        || id.is_some_and(|id| !(id.is_string() || id.is_number() || id.is_null()))
     {
         return Some(rpc_error(Value::Null, -32600, "Invalid Request"));
     }
@@ -25,9 +26,15 @@ pub(super) async fn request(
     let Some(id) = id else {
         return Some(Response(202, Value::Null));
     };
-    let result = match method.unwrap() {
-        "initialize" => json!({"protocolVersion": "2025-03-26", "capabilities": {"tools": {}},
-            "serverInfo": {"name": "e-agent", "version": env!("CARGO_PKG_VERSION")}}),
+    let result = match method {
+        "initialize" => {
+            let version = packet["params"]["protocolVersion"]
+                .as_str()
+                .filter(|version| matches!(*version, "2025-11-25" | "2025-06-18" | "2025-03-26"))
+                .unwrap_or("2025-03-26");
+            json!({"protocolVersion": version, "capabilities": {"tools": {}},
+                "serverInfo": {"name": "e-agent", "version": env!("CARGO_PKG_VERSION")}})
+        }
         "tools/list" => json!({"tools": tools()}),
         "tools/call" => match tool_call(&packet["params"], id) {
             Ok(action) => {

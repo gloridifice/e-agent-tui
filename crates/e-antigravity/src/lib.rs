@@ -105,10 +105,20 @@ impl RuntimeFactory for AntigravityFactory {
                 "Antigravity cannot enforce a scoped launch policy",
             ));
         }
+        if launch
+            .system_guidance
+            .iter()
+            .any(|section| section.len() > e_runtime::delegation_guidance::MAX_SECTION_BYTES)
+        {
+            return Err(error(
+                RuntimeErrorKind::Rejected,
+                "Antigravity guidance section exceeds 4,000 UTF-8 bytes",
+            ));
+        }
         if !launch.host_tools.is_empty() {
             return Err(error(
                 RuntimeErrorKind::Unsupported,
-                "Application-owned MCP tools are not qualified for Antigravity ACP",
+                "Dynamic host tools are not qualified for Antigravity ACP",
             ));
         }
         let executable = self.executable.clone();

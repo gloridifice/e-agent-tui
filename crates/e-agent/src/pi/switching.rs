@@ -52,7 +52,7 @@ impl LaunchOptions {
     ) -> Vec<e_tui::input_page::AgentChoice> {
         [BackendId::Pi, BackendId::Codex, BackendId::Antigravity, BackendId::Dsh].into_iter().map(|backend| {
             let unavailable = match backend {
-                _ if attached && !matches!(active, e_tui::FrontendKind::Pi | e_tui::FrontendKind::Codex) && backend.name() != active.label() => Some(format!("Switch-away from {} is not qualified; use a separate /new conversation", active.label())),
+                _ if attached && active == e_tui::FrontendKind::Dsh && backend.name() != active.label() => Some(format!("Switch-away from {} is not qualified; use a separate /new conversation", active.label())),
                 BackendId::Pi if self.pi.locate_executable().is_none() => Some("Pi executable not found; configure --pi or PIE_PI_COMMAND".into()),
                 BackendId::Dsh if attached => Some("Attached switching is not qualified for DSH; use a separate /new conversation".into()),
                 BackendId::Antigravity if attached => Some("Attached switching is not qualified for Antigravity; use a separate /new conversation".into()),
@@ -366,6 +366,10 @@ impl Conversation {
                 "Wait for current work in the native Pi worker to settle before switching"
             );
         }
+        self.idle_binding(side_preparing)
+    }
+
+    pub(super) fn idle_binding(&mut self, side_preparing: bool) -> anyhow::Result<()> {
         let state = self.state.lock().unwrap();
         anyhow::ensure!(self.ready && !self.failed && !side_preparing
             && state.session.status == e_tui::SessionStatus::Idle && !state.session.working
@@ -440,7 +444,9 @@ impl Conversation {
         anyhow::ensure!(
             matches!(
                 self.frontend,
-                e_tui::FrontendKind::Pi | e_tui::FrontendKind::Codex
+                e_tui::FrontendKind::Pi
+                    | e_tui::FrontendKind::Codex
+                    | e_tui::FrontendKind::Antigravity
             ),
             "Switch-away is not qualified for this backend; use a separate /new conversation"
         );
@@ -479,6 +485,7 @@ impl Conversation {
                 Ok(false)
             }
             Ok(Some(log)) => {
+                self.bridge = None;
                 self.delegation.drop_receiver();
                 if let Some(worker) = self.worker.take() {
                     retire(worker, cleanup);

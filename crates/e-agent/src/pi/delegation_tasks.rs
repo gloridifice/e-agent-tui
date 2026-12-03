@@ -1,13 +1,28 @@
 use super::*;
 use crate::delegation::{self, Action, Caller, Parent, Progress, Request, Response};
-use e_agent::storage::TaskId;
+use e_agent::storage::{TaskChildState, TaskDeliveryState, TaskId};
+use e_runtime::{
+    agent::{InteractionEvent, TimelineEvent, TimelineFact},
+    OperationId,
+};
 use e_tui::runtime::state::AppTaskAction;
 use serde_json::{json, Value};
 
+pub(super) struct NativeDelivery {
+    id: TaskId,
+    operation: OperationId,
+    completed: bool,
+    pub deadline: tokio::time::Instant,
+}
+
 impl Conversation {
     fn task_parent(&mut self, session: Option<&str>) -> anyhow::Result<Parent> {
-        anyhow::ensure!(self.ready && !self.failed && self.frontend == e_tui::FrontendKind::Pi && self.bridge.is_some(),
-            "Delegation needs an attached interactive Pi parent. Open a standalone Pi conversation and send an ordinary message first.");
+        anyhow::ensure!(self.ready && !self.failed && self.bridge.is_some(),
+            "Delegation needs an attached interactive Pi, Codex, or Antigravity parent. Send an ordinary message first.");
+        anyhow::ensure!(
+            session.is_none() || self.frontend == e_tui::FrontendKind::Pi,
+            "The companion route is available only to Pi parents"
+        );
         anyhow::ensure!(
             self.candidate.is_none() && !self.command_port.pi_branch_pending(),
             "Wait for the current agent or branch change to settle before delegating"
@@ -16,7 +31,7 @@ impl Conversation {
             .command_port
             .transcript()
             .as_ref()
-            .context("Pi has no active application binding")?;
+            .context("No active application binding")?;
         anyhow::ensure!(
             session.is_none_or(|session| session == log.session()),
             "Pi session is no longer active"
@@ -142,7 +157,12 @@ impl Conversation {
             Action::Capabilities => {
                 let targets = [BackendId::Codex, BackendId::Pi]
                     .map(|backend| options.native_launch(backend, &self.local.cwd));
-                return delegation::capabilities(&self.local.lease, BackendId::Pi, targets).await;
+                let backend = self
+                    .active_plan
+                    .as_ref()
+                    .context("No active parent binding")?
+                    .backend;
+                return delegation::capabilities(&self.local.lease, backend, targets).await;
             }
             Action::Delegate {
                 agent,
@@ -198,7 +218,11 @@ impl Conversation {
             Progress::Child(Ok((id, agent, result))) => {
                 self.delegation.settled(&id);
                 match result {
-                    Ok(state) => self.task_notice(&id, agent.name(), state.as_str()),
+                    Ok(state) => {
+                        self.pending_native_results |= self.frontend != e_tui::FrontendKind::Pi
+                            && matches!(state, TaskChildState::Completed | TaskChildState::Failed | TaskChildState::Cancelled);
+                        self.task_notice(&id, agent.name(), state.as_str());
+                    }
                     Err(error) => self.error(format!("{} Child outcome could not be saved: {error}", delegation::label(&id, agent.name()))),
                 }
             }
@@ -210,11 +234,137 @@ impl Conversation {
                     self.error("Pi did not confirm an application task result. Inspect /tasks; results are not replayed.");
                 }
             }
+            Progress::NativeDeliveryExpired => self.finish_native_delivery(false).await,
         }
-        if let Ok(parent) = self.task_parent(None) {
-            if let Err(error) = self.delegation.offer(&self.local.lease, &parent).await {
-                self.error(format!("Application task delivery failed: {error}"));
+        if self.frontend == e_tui::FrontendKind::Pi {
+            if let Ok(parent) = self.task_parent(None) {
+                if let Err(error) = self.delegation.offer(&self.local.lease, &parent).await {
+                    self.error(format!("Application task delivery failed: {error}"));
+                }
             }
+        }
+    }
+
+    pub(super) async fn offer_native_result(&mut self) -> anyhow::Result<bool> {
+        if !self.pending_native_results
+            || self.native_delivery.is_some()
+            || self.bridge.is_none()
+            || self.candidate.is_some()
+            || self.idle_binding(false).is_err()
+        {
+            return Ok(false);
+        }
+        let parent = self.task_parent(None)?;
+        let Some(task) = self
+            .local
+            .lease
+            .pending_task_result(parent.binding, parent.epoch as i64)
+            .await?
+        else {
+            self.pending_native_results = false;
+            return Ok(false);
+        };
+        let prompt = PromptInput::text(delegation::result_prompt(&task));
+        self.local
+            .lease
+            .transition_task_delivery(
+                task.id.clone(),
+                TaskDeliveryState::Pending,
+                TaskDeliveryState::Delivered,
+            )
+            .await?;
+        let submission = self.command_port.send_input(prompt, Vec::new()).await;
+        let operation = self.command_port.last_operation();
+        self.native_delivery = Some(NativeDelivery {
+            id: task.id,
+            operation,
+            completed: false,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(15 * 60),
+        });
+        if let Err(error) = submission {
+            self.command_port.take_rejection();
+            self.finish_native_delivery(false).await;
+            anyhow::bail!("Application task result was not sent: {error}");
+        }
+        self.last_native_result_op = Some(operation);
+        Ok(true)
+    }
+
+    pub(super) fn owns_native_delivery(&self, operation: Option<OperationId>) -> bool {
+        self.native_delivery
+            .as_ref()
+            .is_some_and(|delivery| Some(delivery.operation) == operation)
+    }
+
+    pub(super) async fn observe_native_delivery(
+        &mut self,
+        operation: Option<OperationId>,
+        event: &AgentEvent,
+    ) {
+        if !self.owns_native_delivery(operation) {
+            return;
+        }
+        let delivery = self
+            .native_delivery
+            .as_mut()
+            .expect("matched delivery operation");
+        match event {
+            AgentEvent::Timeline(TimelineEvent::Append(record)) => {
+                if let TimelineFact::TurnEnd {
+                    reason,
+                    error_message,
+                    error_code,
+                } = &record.fact
+                {
+                    delivery.completed = error_message.is_none()
+                        && error_code.is_none()
+                        && matches!(
+                            (self.frontend, reason.as_deref()),
+                            (e_tui::FrontendKind::Codex, Some("completed"))
+                                | (e_tui::FrontendKind::Antigravity, Some("end_turn"))
+                        );
+                }
+            }
+            AgentEvent::Interaction(InteractionEvent::PromptSettlement { confirmed, .. }) => {
+                let consumed = *confirmed
+                    && delivery.completed
+                    && self
+                        .command_port
+                        .transcript()
+                        .as_ref()
+                        .is_some_and(|log| log.switch_ready());
+                self.finish_native_delivery(consumed).await;
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) async fn finish_native_delivery(&mut self, consumed: bool) {
+        let Some(delivery) = self.native_delivery.take() else {
+            return;
+        };
+        let state = if consumed {
+            TaskDeliveryState::Consumed
+        } else {
+            TaskDeliveryState::Unreconciled
+        };
+        if let Err(error) = self
+            .local
+            .lease
+            .transition_task_delivery(delivery.id.clone(), TaskDeliveryState::Delivered, state)
+            .await
+        {
+            self.error(format!(
+                "Could not reconcile application task delivery: {error}"
+            ));
+        } else if consumed {
+            self.state.lock().unwrap().push_system_message(format!(
+                "[App Task {}] Result received by {}",
+                &delivery.id.as_str()[..8],
+                self.frontend.label()
+            ));
+        } else {
+            self.error("The parent did not confirm an application task result. Inspect /tasks; results are not replayed.");
         }
     }
 

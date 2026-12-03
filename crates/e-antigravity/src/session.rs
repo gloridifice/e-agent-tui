@@ -11,6 +11,7 @@ use e_runtime::{
         ModelSelection, SessionEvent, TimelineEvent, TimelineFact, TimelineRecord, ToolActivity,
         ToolCapability, ToolReference,
     },
+    delegation_guidance::acp_prompt_with_instructions,
     AgentEvent, AgentRequest, ApprovalAction, ApprovalDecision, ApprovalField, ApprovalKey,
     ApprovalReview, ApprovalScope, BackendId, Capabilities, CommandEnvelope, LaunchRequest,
     NativeContinuation, OperationId, PromptInput, PromptPart, RuntimeCommand, RuntimeEndpoint,
@@ -71,6 +72,8 @@ struct Session {
     native: NativeCapabilities,
     catalog: Catalog,
     permission_review: bool,
+    system_guidance: Vec<String>,
+    guidance_delivered: bool,
     // ACP has no whole-session idle fence for observed detached work or loaded sessions.
     uncertain: bool,
     prompt: Option<Prompt>,
@@ -86,6 +89,7 @@ struct Prompt {
     deadline: Instant,
     cancel: Option<OperationId>,
     user_text: Option<String>,
+    carries_guidance: bool,
     text: String,
     thought: String,
 }
@@ -185,6 +189,18 @@ async fn setup(
     )?;
     let native = initialized.agent_capabilities.unwrap_or_default();
     let mut params = json!({"cwd":launch.cwd,"mcpServers":[]});
+    if let Some(mcp) = launch.host_mcp.as_ref().filter(|_| native.http_mcp()) {
+        params["mcpServers"] = json!([{
+            "type":"http", "name":mcp.name, "url":mcp.url,
+            "headers":[{"name":"Authorization", "value":format!("Bearer {}", mcp.bearer_token)}]
+        }]);
+    }
+    let append_guidance = native.append_system_prompt() && !launch.system_guidance.is_empty();
+    if append_guidance {
+        params["_meta"] = json!({"antigravity":{
+            "systemPrompt":{"append":launch.system_guidance.join("\n\n")}
+        }});
+    }
     let mut replay = Replay::default();
     let method = if let Some(continuation) = &launch.continuation {
         let method = if native.resume() {
@@ -274,6 +290,8 @@ async fn setup(
         native,
         catalog: Catalog::from_setup(&setup),
         permission_review,
+        system_guidance: launch.system_guidance,
+        guidance_delivered: append_guidance,
         uncertain: method != "session/new",
         prompt: None,
         tools: HashMap::new(),
@@ -847,7 +865,25 @@ impl Session {
                 "Antigravity has unsettled work, a pending prompt, or a pending decision",
             ));
         }
-        let (blocks, display) = build_prompt(prompt, self.native.images())?;
+        let (mut blocks, display) = build_prompt(prompt, self.native.images())?;
+        let mut carries_guidance = false;
+        if !display.trim_start().starts_with('/') && !self.guidance_delivered {
+            let leading = blocks.first_mut().filter(|block| block["type"] == "text");
+            let text = leading
+                .as_ref()
+                .and_then(|block| block["text"].as_str())
+                .unwrap_or("");
+            let (text, wrapped) = acp_prompt_with_instructions(text, &self.system_guidance, false);
+            if wrapped {
+                let block = json!({"type":"text","text":text});
+                if let Some(leading) = leading {
+                    *leading = block;
+                } else {
+                    blocks.insert(0, block);
+                }
+                carries_guidance = true;
+            }
+        }
         let id = transport
             .request(
                 "session/prompt",
@@ -870,6 +906,7 @@ impl Session {
             deadline: Instant::now() + PROMPT_LIMIT,
             cancel: None,
             user_text: Some(display),
+            carries_guidance,
             text: String::new(),
             thought: String::new(),
         });
@@ -889,6 +926,7 @@ impl Session {
     async fn admit(&mut self, endpoint: &RuntimeEndpoint) -> Result<(), RuntimeError> {
         if let Some(prompt) = &mut self.prompt {
             if let Some(user) = prompt.user_text.take() {
+                self.guidance_delivered |= prompt.carries_guidance;
                 let operation = Some(prompt.operation);
                 interaction(
                     endpoint,

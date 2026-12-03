@@ -96,6 +96,9 @@ struct Conversation {
     candidate: Option<Candidate>,
     bridge: Option<delegation::Bridge>,
     delegation: delegation::Delegation,
+    native_delivery: Option<delegation_tasks::NativeDelivery>,
+    last_native_result_op: Option<e_runtime::OperationId>,
+    pending_native_results: bool,
     native_children_unverified: bool,
     first_files: Option<(e_tui::input::PasteSubmission, PromptInput)>,
     file_recovery: Option<e_tui::input::InputState>,
@@ -159,6 +162,9 @@ impl Conversation {
             candidate: None,
             bridge: None,
             delegation: Default::default(),
+            native_delivery: None,
+            last_native_result_op: None,
+            pending_native_results: false,
             native_children_unverified: false,
             first_files: None,
             file_recovery: None,
@@ -208,7 +214,20 @@ impl Conversation {
         let backend = plan.backend;
         let binding = plan.binding;
         let mut model_aliases = None;
-        let mut bridge = None;
+        let bridge = if backend != BackendId::Dsh {
+            Some(
+                delegation::Bridge::start()
+                    .await
+                    .context("Start the application task bridge")?,
+            )
+        } else {
+            None
+        };
+        let system_guidance = bridge.as_ref().map_or_else(Vec::new, |_| {
+            e_runtime::delegation_guidance::parent_orchestration_sections(
+                matches!(backend, BackendId::Pi | BackendId::Codex).then_some("spawn_agent"),
+            )
+        });
         let history = if backend == BackendId::Pi {
             Arc::new(std::sync::Mutex::new(HistoryRecorder::Pi(
                 execution_history_store::HistoryRecorder::new("e-pi"),
@@ -230,18 +249,8 @@ impl Conversation {
                             .map(|native| native.resume_ref.clone())
                     });
                 launch.session_dir = plan.pi_dir.clone();
-                if seed.is_none() {
-                    let server = delegation::Bridge::start()
-                        .await
-                        .context("Start the Pi application task bridge")?;
-                    launch.app_bridge = Some(server.pi_launch());
-                    // Fresh attached Pi sessions start with native subagents enabled.
-                    launch.system_guidance =
-                        e_runtime::delegation_guidance::parent_orchestration_sections(Some(
-                            "spawn_agent",
-                        ));
-                    bridge = Some(server);
-                }
+                launch.app_bridge = bridge.as_ref().map(delegation::Bridge::pi_launch);
+                launch.system_guidance = system_guidance;
                 let aliases = config::ModelAliasSnapshot::new(&config.for_backend(backend.name()))
                     .await
                     .context("prepare subagent model aliases")?;
@@ -276,11 +285,12 @@ impl Conversation {
                     system_guidance: Vec::new(),
                 })?)
             }
-            _ => Worker::Native(
-                options
-                    .native_launch(backend, &self.local.cwd)
-                    .open(binding, continuation)?,
-            ),
+            _ => Worker::Native(options.native_launch(backend, &self.local.cwd).open(
+                binding,
+                continuation,
+                bridge.as_ref().map(delegation::Bridge::host_mcp),
+                system_guidance,
+            )?),
         };
         Ok(Candidate {
             source_epoch: self
@@ -307,6 +317,8 @@ impl Conversation {
         self.projection_run = 0;
         self.worker = Some(candidate.worker);
         self.bridge = candidate.bridge;
+        self.last_native_result_op = None;
+        self.pending_native_results = false;
         self.model_aliases = candidate.aliases;
         if self.frontend == e_tui::FrontendKind::Pi {
             self.ports.history = candidate.history;
@@ -404,7 +416,10 @@ impl Conversation {
             }
             scheduler.request(DirtyReason::Interactive, Instant::now());
         }
-        if self.bridge.is_some() && actions.iter().any(changes_pi_session) {
+        if self.frontend == e_tui::FrontendKind::Pi
+            && self.bridge.is_some()
+            && actions.iter().any(changes_pi_session)
+        {
             match self.local.lease.has_unsettled_tasks().await {
                 Ok(false) => self.delegation.drop_receiver(),
                 result => {
@@ -928,6 +943,7 @@ impl Conversation {
                         .as_ref()
                         .is_some_and(|log| log.owns(event_op));
                     self.observe(event_op, &event).await?;
+                    self.observe_native_delivery(event_op, &event).await;
                     if settled {
                         self.state.lock().unwrap().pending_submissions.clear();
                     }
@@ -955,6 +971,17 @@ impl Conversation {
                 self.command_port.set_native_ready(capabilities);
             }
             RuntimeEventKind::Error(error) => {
+                let delivery_error = self.owns_native_delivery(event_op);
+                if delivery_error
+                    || matches!(
+                        error.kind,
+                        RuntimeErrorKind::Transport
+                            | RuntimeErrorKind::Uncertain
+                            | RuntimeErrorKind::Cancelled
+                    )
+                {
+                    self.finish_native_delivery(false).await;
+                }
                 if !self.ready
                     || (event.operation.is_none()
                         && matches!(
@@ -979,7 +1006,9 @@ impl Conversation {
                 {
                     self.complete_first_admission(true);
                     "input-failed"
-                } else if let Some(text) = rejected {
+                } else if let Some(text) =
+                    rejected.filter(|_| event_op != self.last_native_result_op)
+                {
                     self.restore_rejected_prompt(e_runtime::PromptInput::text(text));
                     "input-failed"
                 } else {
@@ -1149,7 +1178,7 @@ impl Conversation {
         self.state.lock().unwrap().push_error_message(error.into());
     }
 
-    fn fail(&mut self, error: String) {
+    async fn fail(&mut self, error: String) {
         if !self.ready
             && self
                 .active_plan
@@ -1164,10 +1193,15 @@ impl Conversation {
         self.failure = Some(error);
         self.failed = true;
         self.bridge = None;
+        if let Some(candidate) = &mut self.candidate {
+            candidate.bridge = None;
+            candidate.worker.request_shutdown();
+        }
         self.delegation.stop();
         if let Some(worker) = &self.worker {
             worker.request_shutdown();
         }
+        self.finish_native_delivery(false).await;
         self.command_port = super::super::command_port::CommandPort::detached();
         self.first_send = None;
         self.first_files = None;
@@ -1193,9 +1227,17 @@ impl Conversation {
         state.session.status = e_tui::SessionStatus::Idle;
     }
 
-    async fn shutdown(mut self) -> WorkerCleanup {
+    fn shutdown(mut self) -> impl std::future::Future<Output = WorkerCleanup> {
         self.bridge = None;
+        if let Some(candidate) = &mut self.candidate {
+            candidate.bridge = None;
+        }
         self.delegation.stop();
+        self.shutdown_workers()
+    }
+
+    async fn shutdown_workers(mut self) -> WorkerCleanup {
+        self.finish_native_delivery(false).await;
         self.ports.shell.shutdown().await;
         if let Some(mut candidate) = self.candidate.take() {
             let _ = candidate.worker.shutdown().await;
@@ -1265,7 +1307,7 @@ async fn next_inbound(conversations: &mut [Conversation]) -> (SessionId, Inbound
         value = first.ports.shell.next() => (first.id, Inbound::Effect(value)),
         value = first.ports.paste_files.next() => (first.id, Inbound::Effect(value)),
         value = async { first.bridge.as_mut().expect("guarded bridge").recv().await }, if first.bridge.is_some() => (first.id, Inbound::TaskBridge(value)),
-        value = first.delegation.next() => (first.id, Inbound::TaskProgress(value)),
+        value = first.delegation.next(first.native_delivery.as_ref().map(|offer| offer.deadline)) => (first.id, Inbound::TaskProgress(value)),
         value = Box::pin(next_inbound(rest)) => value,
     }
 }
@@ -1489,16 +1531,16 @@ pub(super) async fn run_frontend(
                     Inbound::Worker(Some(envelope)) if envelope.session == id => match envelope.payload {
                         SessionWorkerEvent::Agent(mut event) => {
                             if !slot.ready {
-                                if let Err(error) = slot.buffer_startup(*event) { slot.fail(error); }
+                                if let Err(error) = slot.buffer_startup(*event) { slot.fail(error).await; }
                             } else {
                                 if let Err(error) = slot.observe(None, &event).await {
-                                    slot.fail(error);
+                                    slot.fail(error).await;
                                 } else if !matches!(*event, AgentEvent::Timeline(e_runtime::agent::TimelineEvent::Snapshot { .. })) {
                                     slot.filter_live_event(&mut event);
                                     slot.settle_first_admission(&event);
                                     match Box::pin(slot.agent((*event).into(), &mut scheduler)).await {
                                     Ok(true) => close = Some(id),
-                                    Err(error) => slot.fail(error),
+                                    Err(error) => slot.fail(error).await,
                                     _ => {}
                                 } }
                             }
@@ -1508,7 +1550,7 @@ pub(super) async fn run_frontend(
                             match Box::pin(slot.finish_startup(&mut scheduler)).await {
                                 Ok(true) => close = Some(id),
                                 Ok(false) => {},
-                                Err(error) => slot.fail(error),
+                                Err(error) => slot.fail(error).await,
                             }
                             if id == workspace.main().id() { phases.mark("Pi session ready"); }
                             if let Some(creation) = workspace.pending().filter(|creation| creation.session() == id && !slot.failed) {
@@ -1520,21 +1562,21 @@ pub(super) async fn run_frontend(
                             }
                         }
                         SessionWorkerEvent::SidePrepared { creation, result, artifact } => prepared = Some((creation, result, artifact)),
-                        SessionWorkerEvent::Fatal(error) => slot.fail(error),
+                        SessionWorkerEvent::Fatal(error) => slot.fail(error).await,
                     },
-                    Inbound::Worker(_) => slot.fail("Pi session worker closed".into()),
-                    Inbound::Native(None) => slot.fail("Native session worker closed".into()),
+                    Inbound::Worker(_) => slot.fail("Pi session worker closed".into()).await,
+                    Inbound::Native(None) => slot.fail("Native session worker closed".into()).await,
                     Inbound::Native(Some(event)) => match Box::pin(slot.native_event(event, &mut scheduler)).await {
                         Ok(true) => close = Some(id),
                         Ok(false) => {},
-                        Err(error) => slot.fail(error),
+                        Err(error) => slot.fail(error).await,
                     },
                     Inbound::Candidate { epoch, inbound } => {
                         let side_preparing = workspace.pending().is_some_and(|creation| creation.source() == id);
                         match Box::pin(slot.candidate_event(epoch, inbound.map(|event| *event), side_preparing, &mut scheduler, &mut cleanup)).await {
                             Ok(true) => close = Some(id),
                             Ok(false) => {},
-                            Err(error) => slot.fail(error),
+                            Err(error) => slot.fail(error).await,
                         }
                     }
                     Inbound::Effect(result) => {
@@ -1623,7 +1665,7 @@ pub(super) async fn run_frontend(
                     if !focus_changed && !cancelled {
                         match Box::pin(slot.terminal(event, size, Settings { config: &mut config, themes: &mut themes, theme: &mut theme }, &options, &mut scheduler)).await {
                             Ok(true) => close = Some(target),
-                            Err(error) => slot.fail(error),
+                            Err(error) => slot.fail(error).await,
                             _ => {}
                         }
                     }
@@ -1946,6 +1988,14 @@ pub(super) async fn run_frontend(
             if slot.failed || !slot.ready {
                 continue;
             }
+            match slot.offer_native_result().await {
+                Ok(true) => {
+                    scheduler.request(DirtyReason::Content, Instant::now());
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => slot.error(error.to_string()),
+            }
             let effects = RuntimeController::dispatch_next_queued(&slot.state);
             if !effects.is_empty() {
                 let execution = Box::pin(slot.effects(effects, &mut scheduler)).await;
@@ -1953,7 +2003,7 @@ pub(super) async fn run_frontend(
                     RuntimeController::apply_effect_result(result, &slot.state, Instant::now());
                 }
                 if let Some(error) = execution.fatal {
-                    slot.fail(error);
+                    slot.fail(error).await;
                 }
                 if execution.quit {
                     if workspace.side().is_none() {

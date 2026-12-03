@@ -17,8 +17,8 @@ Unify cross-agent orchestration guidance across runtimes and expand application-
   - Antigravity (ACP): mcpServers in session/new, and _meta.antigravity.systemPrompt.append when advertised by initialize, falling back to wrapping the first non-slash prompt when unsupported (never attached to constrained children).
 - Deliver settled child outcomes back to attached Pi, Codex, and Antigravity parents with confirmed receipt before marking Consumed, preserving the /agent switch barrier, global active cap (3), depth=1 isolation, and restart-without-replay.
 - Keep Antigravity rejected as a constrained child target by default (LaunchPolicy::ConstrainedChild refused in e-antigravity and reported unavailable in e_capabilities) until real agy confinement is verified on a host with agy installed.
-- Verify with offline locked builds, e-dsh (11/11) and e-pi (2/2) architecture checks, crate unit/native suites, and Windows ConPTY end-to-end tests covering Pi <-> Codex bidirectional delegation and ACP-fixture Antigravity -> Pi or Codex. Do not modify root README.md, user credentials, or run paid live model calls.
+- Verify with offline locked builds, e-dsh (11/11) and e-pi (2/2) architecture checks, crate unit/native suites, and Windows ConPTY end-to-end tests covering Pi <-> Codex bidirectional delegation and ACP-fixture Antigravity -> Pi or Codex. The only authorized live check is one `agy 1.5.22` Hydrogen turn in a disposable profile, workspace, and application state directory. Do not modify root README.md or user credentials, configuration, or sessions.
 
 ## Result
 
-Pending — created on feat/e-agent at commit 911feff; awaiting implementation and independent verification.
+Wave 2 wired all three parent adapters to the shared delegation coordinator. Windows fixtures verified both Pi/Codex directions, Antigravity's ACP append and fallback paths, and confirmed delivery and switch holds. A live `agy 1.5.22` Hydrogen turn negotiated MCP 2025-11-25 and called `e_capabilities`; it did not launch a child or qualify Antigravity as one. See [verification](work/tasks.md#verification) for gate results. This change remains active.

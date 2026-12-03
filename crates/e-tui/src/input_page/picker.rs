@@ -23,6 +23,7 @@ pub struct ModelPicker {
     discovery: HashMap<BackendId, ModelDiscovery>,
     live_providers: Vec<ModelProvider>,
     list_rows: usize,
+    initial_focus_pending: bool,
     pub(crate) current_backend: BackendId,
     pub(crate) current_target: Option<ModelRouteTarget>,
     pub(crate) detached: bool,
@@ -51,6 +52,7 @@ impl ModelPicker {
             discovery,
             live_providers,
             list_rows: BACKENDS.len(),
+            initial_focus_pending: provider.is_some(),
             current_backend,
             current_target,
             detached,
@@ -164,6 +166,23 @@ impl ModelPicker {
 
     fn refresh(&mut self) {
         self.providers = self.providers_for(self.backend);
+        match &self.current_target {
+            Some(ModelRouteTarget::Exact(route))
+                if self.initial_focus_pending
+                    && self.backend == self.current_backend
+                    && self.providers.iter().any(|provider| {
+                        provider.id == route.provider
+                            && provider.models.iter().any(|model| model.id == route.model)
+                    }) =>
+            {
+                self.provider = Some(route.provider.clone());
+                self.model = Some(route.model.clone());
+                self.column = Column::Model;
+                self.initial_focus_pending = false;
+                return;
+            }
+            _ => {}
+        }
         let previous = self.model.clone();
         if !self
             .providers
@@ -216,6 +235,7 @@ impl ModelPicker {
     }
 
     fn move_column(&mut self, right: bool) {
+        self.initial_focus_pending = false;
         self.column = match (self.column, right) {
             (Column::Agent, true) if self.show_providers() => Column::Provider,
             (Column::Agent | Column::Provider, true)
@@ -230,6 +250,7 @@ impl ModelPicker {
     }
 
     fn move_row(&mut self, down: bool) {
+        self.initial_focus_pending = false;
         match self.column {
             Column::Agent => {
                 let index = BACKENDS

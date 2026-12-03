@@ -1,0 +1,29 @@
+# Execution tasks
+
+- [ ] 1.1 Add neutral orchestration guidance and parent-only launch fields in e-runtime
+  - Design: [implementation](implement.md)
+  - Acceptance: e-runtime delegation_guidance provides sectioned orchestration guidance (every section <= 4,000 UTF-8 bytes), RUNNING_TASK_NEXT, CANCELLING_TASK_NEXT, format_child_task_prompt, and Codex/ACP formatting helpers; LaunchRequest carries host_mcp (redacted Debug) and system_guidance with zero new workspace dependencies.
+
+- [ ] 1.2 Upgrade loopback bridge to Streamable HTTP MCP and add e_capabilities, next, and constrained-child prompt envelope
+  - Dependencies: 1.1
+  - Design: [implementation](implement.md)
+  - Acceptance: e-agent delegation bridge serves authenticated JSON-RPC 2.0 Streamable HTTP MCP (initialize, notifications/initialized, tools/list, tools/call) alongside the Pi shim route; e_capabilities reports live availability and caps; non-terminal e_delegate, e_task_status, and e_task_cancel responses include next; child runner wraps child briefs with format_child_task_prompt.
+
+- [ ] 1.3 Move Pi orchestration prompt injection to --append-system-prompt and implement Pi read-only ConstrainedChild
+  - Dependencies: 1.1, 1.2
+  - Design: [implementation](implement.md)
+  - Acceptance: e-pi materializes private prompt files and passes --append-system-prompt for parent Pi; subagents.mjs contains zero cross-agent prompt logic and exposes e_capabilities as a direct tool; e-pi implements read-only ConstrainedChild (--mode rpc --no-session --no-approve --no-extensions --no-mcp --no-prompt-templates --no-themes --tools read,grep,find,ls) rejecting broadened policies, host tools, host MCP, or system guidance.
+
+- [ ] 1.4 Enable Codex and Antigravity parent MCP and guidance injection plus generalized parent delegation delivery
+  - Dependencies: 1.1, 1.2, 1.3
+  - Design: [implementation](implement.md)
+  - Acceptance: e-codex injects mcp_servers.e-agent on parent thread/start and thread/resume and sectioned additionalContext on turn/start (rejecting both on ConstrainedChild); e-antigravity injects mcpServers on parent session/new and uses _meta.antigravity.systemPrompt.append or first-non-slash prompt wrapping fallback (continuing to reject ConstrainedChild); e-agent supports attached Pi, Codex, and Antigravity parents delegating to read-only codex and pi children with confirmed result delivery, /tasks, /delegate, and /agent switch barriers.
+
+- [ ] 2.1 Verify end-to-end Pi <-> Codex and ACP-fixture Antigravity -> Pi or Codex and synchronize current Doco specs
+  - Dependencies: 1.4
+  - Design: [implementation](implement.md)
+  - Acceptance: Offline locked build, fmt, clippy, DSH (11/11) and Pi (2/2) architecture tests, all crate unit/native suites, 7/7 crate package verification, node --check on subagents.mjs, wave3-conpty.py, wave4-conpty.py, and wave5-multidelegation-conpty.py pass; current [architecture](../../../../architecture.md), [runtime and adapters](../../../../specs/runtime-and-adapters.md), and [interaction and sessions](../../../../specs/interaction-and-sessions.md) reflect delivered facts and honest live/Antigravity limits; doco check e-agent-multi-delegation passes.
+
+## Verification
+
+Pending execution.

@@ -90,7 +90,6 @@ pub struct EventProjector {
     /// result can enrich the same target instead of replacing it.
     pub tool_preview_seeds: HashMap<String, crate::preview::ToolPreview>,
     pub commands: HashMap<String, DisplayId>,
-    pub retries: HashMap<String, DisplayId>,
     pub compactions: HashMap<String, DisplayId>,
     pub nested_calls: HashMap<String, DisplayId>,
     pub workflows: HashMap<String, DisplayId>,

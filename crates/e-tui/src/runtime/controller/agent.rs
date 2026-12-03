@@ -239,6 +239,8 @@ pub(super) fn apply_session(
                     };
                     if replace {
                         app.reset_transcript();
+                    } else {
+                        app.stop_retry_activities();
                     }
                     app.shell.active = active;
                     app.shell.unfolded = unfolded;
@@ -335,6 +337,7 @@ pub(super) fn apply_session(
             let mut app = state.lock().unwrap();
             if status == crate::agent::AgentStatus::Idle {
                 app.session.interrupt_pending = false;
+                app.stop_retry_activities();
             }
             app.session.status = normalized_session_status(&status);
             let running = app.session.status == crate::SessionStatus::Running;
@@ -801,6 +804,7 @@ pub(super) fn apply_agent_error(
     ui: &mut RuntimeUiState<'_>,
 ) -> Vec<UiAction> {
     if code == "fatal" {
+        state.lock().unwrap().stop_retry_activities();
         return vec![UiAction::Fatal(message.to_owned())];
     }
     if matches!(

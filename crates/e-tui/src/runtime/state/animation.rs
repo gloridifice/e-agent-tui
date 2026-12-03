@@ -8,7 +8,7 @@ use ratatui::style::Color;
 
 fn display_item_animation_active(item: &DisplayItem) -> bool {
     match item {
-        DisplayItem::Activity(row) => row.state.is_active(),
+        DisplayItem::Activity(row) => row.animating(),
         DisplayItem::Block(block) => block.streaming && block.format != TranscriptFormat::Reasoning,
         DisplayItem::Composite { activity, .. } => activity.state.is_active(),
         DisplayItem::Thinking(node) => node.row.state.is_active(),
@@ -40,7 +40,7 @@ pub fn animation_active(state: &RuntimeState, _now: std::time::Instant) -> bool 
         || state.session.status == AgentStatus::Running
 }
 
-/// Advance the Braille spinner and mark only active public display ranges.
+/// Advance live spinners and mark only active public display ranges.
 pub fn tick_spinners(state: &mut RuntimeState, now: std::time::Instant) -> bool {
     if let Some(draft) = &state.session.new_conversation {
         if draft.pending_input.is_some() || state.side_session_opening {
@@ -62,13 +62,20 @@ pub fn tick_spinners(state: &mut RuntimeState, now: std::time::Instant) -> bool 
         || state.session.working
         || state.session.status == AgentStatus::Running;
     let mut dirty = Vec::new();
+    let mut retry_pending = false;
     for (index, node) in state.transcript.nodes().iter().enumerate() {
-        let pending = display_item_animation_active(&node.item);
-        if pending {
+        if display_item_animation_active(&node.item) {
             any_pending = true;
+            retry_pending |=
+                matches!(&node.item, DisplayItem::Activity(row) if row.retry.is_some());
             dirty.push(index);
         }
     }
+    state.render.retry_frame = if retry_pending {
+        (state.render.retry_frame + 1) % crate::app_task_strip::RETRY_FRAMES.len()
+    } else {
+        0
+    };
 
     if any_pending {
         state.session.activity_epoch.get_or_insert(now);

@@ -120,6 +120,42 @@ fn fitted_activity_row_line(
     label_override: Option<Vec<Span<'static>>>,
     width: usize,
 ) -> Line<'static> {
+    if let Some((attempt, info)) = row.retry_text(
+        state.config.language,
+        Some(std::time::Instant::now()),
+        width.saturating_sub(2),
+    ) {
+        if width == 0 {
+            return Line::default();
+        }
+        let theme = state.theme();
+        let (icon, color) = if row.animating() {
+            (
+                crate::app_task_strip::RETRY_FRAMES[state.render.retry_frame],
+                theme.err,
+            )
+        } else if row.state.is_active() {
+            ("·", theme.activity.detail.fg)
+        } else {
+            (
+                working::activity_indicator(state, row),
+                working::activity_color(&theme, row, None),
+            )
+        };
+        let mut line = Line::from(Span::styled(icon, Style::default().fg(color)));
+        if width > 2 {
+            line.push_span(Span::raw(" "));
+            let mut body = Line::default();
+            if let Some(attempt) = attempt {
+                body.push_span(Span::styled(attempt, theme.activity.label.style()));
+                body.push_span(Span::raw(" "));
+            }
+            body.push_span(Span::styled(info, theme.activity.detail.style()));
+            line.spans
+                .extend(truncate_activity_line(body, width - 2).spans);
+        }
+        return line;
+    }
     let width = width.saturating_sub(ACTIVITY_RIGHT_PAD);
     let (prefix, metadata) = activity_row_parts(row, state, label_override);
     let Some(metadata) = metadata else {

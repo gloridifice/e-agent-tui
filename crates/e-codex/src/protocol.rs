@@ -165,6 +165,12 @@ pub(crate) struct Turn {
     pub status: TurnStatus,
     pub items: Vec<Value>,
     pub items_view: Option<String>,
+    pub error: Option<TurnError>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TurnError {
+    pub message: String,
 }
 
 #[derive(Deserialize)]

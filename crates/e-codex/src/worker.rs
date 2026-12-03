@@ -97,9 +97,17 @@ struct Active {
     started: bool,
     deferred_interrupt: Option<OperationId>,
     completed: Option<TurnStatus>,
+    retry: RetryState,
     items: HashMap<String, Item>,
     output: HashMap<String, (String, bool)>,
     file_reviews: HashMap<String, Vec<ApprovalField>>,
+}
+
+#[derive(Default)]
+struct RetryState {
+    attempt: u64,
+    active: bool,
+    final_reason: Option<String>,
 }
 
 struct Item {
@@ -115,6 +123,10 @@ enum ItemState {
 }
 
 impl Active {
+    fn retry_id(&self) -> String {
+        format!("model-retry:{}", self.turn)
+    }
+
     fn item(&mut self, id: &str) -> Result<&mut Item, RuntimeError> {
         if !protocol::valid_id(id) {
             return Err(fault("Invalid Codex item identity"));
@@ -555,6 +567,7 @@ impl Actor {
             started: false,
             deferred_interrupt: None,
             completed: None,
+            retry: RetryState::default(),
             items: HashMap::new(),
             output: HashMap::new(),
             file_reviews: HashMap::new(),
@@ -654,6 +667,7 @@ impl Actor {
                 }
             }
         }
+        self.pause_retry(None).await?;
         self.resolve_interaction("interrupted").await
     }
 
@@ -754,10 +768,23 @@ impl Actor {
                             "Codex reported a nonterminal or conflicting completion",
                         ));
                     }
+                    if active.completed.is_some() {
+                        return Ok(());
+                    }
                     active.completed = Some(scoped.turn.status);
+                    if let Some(reason) = timeline::retry_reason(
+                        scoped
+                            .turn
+                            .error
+                            .as_ref()
+                            .map(|error| error.message.as_str()),
+                    ) {
+                        active.retry.final_reason = Some(reason);
+                    }
                 }
                 self.begin().await?;
                 if method == "turn/completed" {
+                    self.finish_retry(scoped.turn.status).await?;
                     self.resolve_interaction("turn ended").await?;
                     for item in scoped.turn.items {
                         self.project_item(item, true).await?;
@@ -773,12 +800,29 @@ impl Actor {
                 if let (Some(retrying), Some(active)) = (
                     params["willRetry"].as_bool(),
                     self.active
-                        .as_ref()
+                        .as_mut()
                         .filter(|a| owned && a.completed.is_none()),
                 ) {
                     self.output
                         .send(Some(active.operation), RuntimeEventKind::Retrying(retrying))
                         .await?;
+                    let reason = timeline::retry_reason(params["error"]["message"].as_str());
+                    if retrying && self.interrupt.is_none() && active.deferred_interrupt.is_none() {
+                        // ErrorNotification has no event ID, attempt number, cap or delay.
+                        active.retry.attempt = active.retry.attempt.saturating_add(1);
+                        active.retry.active = true;
+                        active.retry.final_reason = None;
+                        let fact = TimelineFact::RetryStarted {
+                            id: active.retry_id(),
+                            retry: active.retry.attempt,
+                            step: None,
+                            reason,
+                        };
+                        self.timeline(fact).await?;
+                    } else if !retrying {
+                        active.retry.final_reason = reason.clone();
+                        self.pause_retry(reason).await?;
+                    }
                 }
             }
             "serverRequest/resolved" => {
@@ -828,6 +872,9 @@ impl Actor {
                                 } else {
                                     (String::new(), delta.delta)
                                 };
+                                if !text.is_empty() || !reasoning.is_empty() {
+                                    self.pause_retry(None).await?;
+                                }
                                 self.timeline(TimelineFact::AssistantChunk {
                                     text,
                                     reasoning,
@@ -839,6 +886,23 @@ impl Actor {
                             }
                         }
                         _ => self.collect_output(delta),
+                    }
+                }
+            }
+            "item/reasoning/textDelta" | "item/plan/delta" => {
+                // These streams prove resumption without surfacing their content.
+                if let Ok(delta) = serde_json::from_value::<Delta>(params) {
+                    if self.owns(&delta.thread_id, &delta.turn_id)
+                        && !delta.delta.is_empty()
+                        && protocol::valid_id(&delta.item_id)
+                        && self.active.as_ref().is_some_and(|active| {
+                            !active
+                                .items
+                                .get(&delta.item_id)
+                                .is_some_and(|item| item.state == ItemState::Completed)
+                        })
+                    {
+                        self.pause_retry(None).await?;
                     }
                 }
             }
@@ -1020,6 +1084,46 @@ impl Actor {
         self.timeline(TimelineFact::TurnStart).await
     }
 
+    async fn pause_retry(&mut self, reason: Option<String>) -> Result<(), RuntimeError> {
+        let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|a| a.completed.is_none() && a.retry.attempt > 0)
+        else {
+            return Ok(());
+        };
+        if !std::mem::take(&mut active.retry.active) && reason.is_none() {
+            return Ok(());
+        }
+        let fact = TimelineFact::RetryPaused {
+            id: active.retry_id(),
+            reason,
+        };
+        self.timeline(fact).await
+    }
+
+    async fn finish_retry(&self, status: TurnStatus) -> Result<(), RuntimeError> {
+        let Some(active) = self.active.as_ref().filter(|a| a.retry.attempt > 0) else {
+            return Ok(());
+        };
+        use timeline::LifecycleOutcome;
+        let outcome = match status {
+            TurnStatus::Completed => LifecycleOutcome::Success,
+            TurnStatus::Interrupted => LifecycleOutcome::Cancelled,
+            TurnStatus::Failed => LifecycleOutcome::Failure,
+            TurnStatus::InProgress => return Ok(()),
+        };
+        self.timeline(TimelineFact::RetryFinished {
+            id: active.retry_id(),
+            outcome,
+            reason: (status == TurnStatus::Failed)
+                .then(|| active.retry.final_reason.clone())
+                .flatten(),
+            covered_turn_end: None,
+        })
+        .await
+    }
+
     async fn settle(&mut self) -> Result<(), RuntimeError> {
         let Some(active) = self.active.as_ref().filter(|a| a.rpc.is_none()) else {
             return Ok(());
@@ -1031,11 +1135,18 @@ impl Actor {
             return Ok(());
         }
         let operation = active.operation;
+        let error_message =
+            (status == TurnStatus::Failed && active.retry.attempt == 0).then(|| {
+                active
+                    .retry
+                    .final_reason
+                    .clone()
+                    .unwrap_or_else(|| "Codex reported a failed turn".into())
+            });
         self.resolve_interaction("turn ended").await?;
         self.timeline(TimelineFact::TurnEnd {
             reason: Some(status.label().into()),
-            error_message: (status == TurnStatus::Failed)
-                .then(|| "Codex reported a failed turn".into()),
+            error_message,
             error_code: None,
         })
         .await?;
@@ -1117,6 +1228,11 @@ impl Actor {
         let call = (previous == ItemState::Observed)
             .then(|| protocol::tool_call(&item, key.clone()))
             .flatten();
+        let resumed = call.is_some()
+            || matches!(
+                item["type"].as_str(),
+                Some("agentMessage" | "reasoning" | "plan")
+            );
         let facts = if completed {
             let (tail, truncated) = active.output.remove(id).unwrap_or_default();
             [
@@ -1127,6 +1243,9 @@ impl Actor {
         } else {
             [call, None]
         };
+        if resumed {
+            self.pause_retry(None).await?;
+        }
         for fact in facts.into_iter().flatten() {
             self.timeline(fact).await?;
         }

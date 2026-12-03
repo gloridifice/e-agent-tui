@@ -29,6 +29,7 @@ pub struct RenderState {
     /// transcript; replay/history never create these sidecars.
     pub transcript_reveals: HashMap<DisplayId, RevealTrack>,
     pub activity_frame: usize,
+    pub(crate) retry_frame: usize,
     pub(crate) status_flashes: status_flash::StatusFlashes,
     pub(crate) tips: crate::tips::TipRotation,
     pub(crate) selection_layout: crate::selection_layout::SelectionLayout,
@@ -47,6 +48,7 @@ impl Default for RenderState {
             },
             transcript_reveals: HashMap::new(),
             activity_frame: 0,
+            retry_frame: 0,
             status_flashes: status_flash::StatusFlashes::default(),
             tips: crate::tips::TipRotation::default(),
             selection_layout: Default::default(),

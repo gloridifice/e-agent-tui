@@ -277,7 +277,7 @@ async fn execute(
                             pi_retries.insert(id);
                             retry.set(true);
                         }
-                        TimelineFact::RetryFinished { id, .. }
+                        TimelineFact::RetryFinished { id, .. } | TimelineFact::RetryPaused { id, .. }
                         | TimelineFact::RetryProgress { id, state: ActivityState::Success | ActivityState::Failure | ActivityState::Cancelled, .. } if pi && *phase == State::Running => {
                             pi_retries.remove(&id);
                             retry.set(!pi_retries.is_empty());

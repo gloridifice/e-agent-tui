@@ -229,6 +229,25 @@ pub(super) fn scope_timeline(epoch: u64, turn_in_binding: u32, event: &mut Agent
         | TimelineFact::ToolPreparation {
             id: activity_id, ..
         } => key(activity_id),
+        TimelineFact::RetryScheduled {
+            id,
+            covered_turn_end,
+            ..
+        }
+        | TimelineFact::RetryProgress {
+            id,
+            covered_turn_end,
+            ..
+        }
+        | TimelineFact::RetryFinished {
+            id,
+            covered_turn_end,
+            ..
+        } => {
+            key(id);
+            *covered_turn_end = covered_turn_end.and_then(number);
+        }
+        TimelineFact::RetryStarted { id, .. } | TimelineFact::RetryPaused { id, .. } => key(id),
         _ => {}
     }
 }
@@ -476,6 +495,7 @@ impl Conversation {
             target: e_tui::model_picker::ModelRouteTarget::Exact(route),
         }));
         state.workspace_unavailable = false;
+        state.stop_retry_activities();
         state.session.session_id = None;
         state.session.delegation = None;
         state.session.clear_app_tasks();
@@ -647,6 +667,7 @@ impl Conversation {
                     state.pending_backend =
                         Some(self.active_plan.as_ref().expect("installed plan").backend);
                     state.catalogs = Default::default();
+                    state.stop_retry_activities();
                     state.session.session_id = None;
                     state.session.cost_usd = None;
                     state.session.delegation = None;

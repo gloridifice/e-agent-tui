@@ -5,8 +5,8 @@ use e_runtime::{
     action::{AgentRequest, PromptInput, PromptPart, QuestionAnswer as UiQuestionAnswer},
     agent::{
         timeline::{
-            ContentBlock, LifecycleOutcome, MessageSource, SurfaceOperation, TimelineFact,
-            TimelineRecord, TokenUsage,
+            retry_reason, ContentBlock, LifecycleOutcome, MessageSource, RetryStep,
+            SurfaceOperation, TimelineFact, TimelineRecord, TokenUsage,
         },
         tool::{ActivityState, ToolActivity, ToolCapability, ToolItem, ToolReference},
         AgentEvent, AgentStatus, AttachedSession, CatalogEvent, CommandDescriptor,
@@ -440,17 +440,32 @@ fn normalize_host_fact(kind: HostEventKind) -> TimelineFact {
             max_retries,
             delay_ms,
             message,
-        } => TimelineFact::RetryScheduled {
+            position: Some((turn, step)),
+        } if !retry_id.is_empty() && retry > 0 => TimelineFact::RetryScheduled {
             id: retry_id,
             retry,
             max_retries,
             delay_ms,
-            message,
+            reason: retry_reason(message.as_deref()),
+            step: Some(RetryStep { turn, step }),
+            covered_turn_end: None,
         },
-        HostEventKind::LlmRetryStarted { retry_id, retry } => TimelineFact::RetryStarted {
+        HostEventKind::LlmRetryStarted {
+            retry_id,
+            retry,
+            position: Some((turn, step)),
+        } if !retry_id.is_empty() && retry > 0 => TimelineFact::RetryStarted {
             id: retry_id,
             retry,
+            step: Some(RetryStep { turn, step }),
+            reason: None,
         },
+        HostEventKind::LlmRetry { .. } | HostEventKind::LlmRetryStarted { .. } => {
+            TimelineFact::Audit {
+                namespace: "dsh".into(),
+                kind: "unqualified-retry".into(),
+            }
+        }
         HostEventKind::CommandRun {
             command_id,
             name,

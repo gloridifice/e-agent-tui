@@ -43,6 +43,31 @@ pub enum LifecycleOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryStep {
+    pub turn: u64,
+    pub step: u64,
+}
+
+/// Accept only bounded, single-line display text from a provider's message field.
+pub fn retry_reason(message: Option<&str>) -> Option<String> {
+    let text: String = message?
+        .chars()
+        .take(512)
+        .map(|ch| match ch {
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => ' ',
+            ch if ch.is_control() => ' ',
+            ch => ch,
+        })
+        .collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToolExecutionMetrics {
     pub duration_ms: Option<u64>,
     pub output_lines: Option<usize>,
@@ -137,22 +162,37 @@ pub enum TimelineFact {
         id: String,
         retry: u64,
         max_retries: Option<u64>,
-        delay_ms: u64,
-        message: String,
+        delay_ms: Option<u64>,
+        reason: Option<String>,
+        step: Option<RetryStep>,
+        covered_turn_end: Option<u64>,
     },
     RetryStarted {
         id: String,
         retry: u64,
+        step: Option<RetryStep>,
+        reason: Option<String>,
+    },
+    /// Automatic retries are no longer reported as active, but the outcome is not known.
+    RetryPaused {
+        id: String,
+        reason: Option<String>,
     },
     RetryFinished {
         id: String,
         outcome: LifecycleOutcome,
-        message: String,
+        reason: Option<String>,
+        /// Sequence of a turn error already represented by this retry.
+        covered_turn_end: Option<u64>,
     },
     RetryProgress {
         id: String,
         state: super::tool::ActivityState,
-        message: String,
+        retry: u64,
+        max_retries: u64,
+        remaining_secs: Option<u64>,
+        reason: Option<String>,
+        covered_turn_end: Option<u64>,
     },
     CommandStarted {
         id: String,
@@ -262,6 +302,7 @@ impl TimelineRecord {
                 | TimelineFact::TodoWrite { .. }
                 | TimelineFact::RetryScheduled { .. }
                 | TimelineFact::RetryStarted { .. }
+                | TimelineFact::RetryPaused { .. }
                 | TimelineFact::RetryFinished { .. }
                 | TimelineFact::RetryProgress { .. }
                 | TimelineFact::CommandStarted { .. }

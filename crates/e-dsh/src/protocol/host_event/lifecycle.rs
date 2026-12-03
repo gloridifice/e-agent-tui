@@ -7,6 +7,7 @@ pub(super) fn parse(event_type: &str, data: &Value) -> super::HostEventKind {
         content::{content_text, parse_content},
         HostEventKind,
     };
+    let position = || data.get("turn")?.as_u64().zip(data.get("step")?.as_u64());
     match event_type {
         "turn/start" => HostEventKind::TurnStart,
         "step/start" => HostEventKind::StepStart {
@@ -40,15 +41,13 @@ pub(super) fn parse(event_type: &str, data: &Value) -> super::HostEventKind {
                 .to_owned(),
             retry: data.get("retry").and_then(Value::as_u64).unwrap_or(0),
             max_retries: data.get("maxRetries").and_then(Value::as_u64),
-            delay_ms: data.get("delayMs").and_then(Value::as_u64).unwrap_or(0),
+            delay_ms: data.get("delayMs").and_then(Value::as_u64),
             message: data
                 .get("failure")
                 .and_then(|failure| failure.get("message"))
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .chars()
-                .take(160)
-                .collect(),
+                .map(|message| message.chars().take(512).collect()),
+            position: position(),
         },
         "llm/retry-started" => HostEventKind::LlmRetryStarted {
             retry_id: data
@@ -57,6 +56,7 @@ pub(super) fn parse(event_type: &str, data: &Value) -> super::HostEventKind {
                 .unwrap_or("")
                 .to_owned(),
             retry: data.get("retry").and_then(Value::as_u64).unwrap_or(0),
+            position: position(),
         },
         "command/run" => HostEventKind::CommandRun {
             command_id: data

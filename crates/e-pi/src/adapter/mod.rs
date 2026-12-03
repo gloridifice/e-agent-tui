@@ -8,7 +8,7 @@ use std::{
 use e_runtime::{
     action::AgentRequest,
     agent::{
-        timeline::{LifecycleOutcome, TimelineFact, TimelineRecord},
+        timeline::{TimelineFact, TimelineRecord},
         AgentEvent, AgentStatus, CatalogEvent, CommandDescriptor, InteractionEvent, SessionEvent,
         Skill, TimelineEvent,
     },
@@ -408,7 +408,9 @@ impl PiAdapter {
                 let mut output =
                     tool::finish_preparations(self, e_runtime::agent::ActivityState::Cancelled);
                 output.merge(self.timeline(TimelineFact::RunFinished));
-                output.merge(retry::settled(self, std::time::Instant::now()));
+                let aborted = record.bool("aborted") == Some(true);
+                output.merge(retry::native_settled(self, aborted));
+                output.merge(retry::settled(self, std::time::Instant::now(), aborted));
                 output.merge(session::refresh_stats(self));
                 output.events.push(AgentEvent::Session(SessionEvent::Status(
                     if self.retry.busy() {
@@ -421,21 +423,11 @@ impl PiAdapter {
             }
             "turn_start" => {
                 self.current_turn = self.current_turn.saturating_add(1);
-                self.timeline(TimelineFact::TurnStart)
+                let mut output = self.timeline(TimelineFact::TurnStart);
+                output.merge(retry::turn_started(self));
+                output
             }
-            "turn_end" => self.timeline(TimelineFact::TurnEnd {
-                reason: record
-                    .field("message")
-                    .and_then(|message| message.get("stopReason"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                error_message: record
-                    .field("message")
-                    .and_then(|message| message.get("errorMessage"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                error_code: None,
-            }),
+            "turn_end" => retry::turn_ended(self, &record),
             "message_start"
                 if record.field("message").is_some_and(|message| {
                     message.get("role").and_then(Value::as_str) == Some("assistant")
@@ -529,42 +521,8 @@ impl PiAdapter {
                 output.merge(session::refresh_stats(self));
                 output
             }
-            "auto_retry_start" => self.timeline(TimelineFact::RetryScheduled {
-                id: "pi-auto-retry".into(),
-                retry: record.field("attempt").and_then(Value::as_u64).unwrap_or(1),
-                max_retries: record.field("maxAttempts").and_then(Value::as_u64),
-                delay_ms: record.field("delayMs").and_then(Value::as_u64).unwrap_or(0),
-                message: record
-                    .string("errorMessage")
-                    .unwrap_or("Pi retry")
-                    .to_owned(),
-            }),
-            "auto_retry_end" => {
-                let cancelled = record.string("finalError") == Some("Retry cancelled");
-                let success = record.bool("success") == Some(true);
-                let mut output = self.timeline(TimelineFact::RetryFinished {
-                    id: "pi-auto-retry".into(),
-                    outcome: if cancelled {
-                        LifecycleOutcome::Cancelled
-                    } else if success {
-                        LifecycleOutcome::Success
-                    } else {
-                        LifecycleOutcome::Failure
-                    },
-                    message: record
-                        .string("finalError")
-                        .unwrap_or(if success {
-                            "Pi retry succeeded"
-                        } else {
-                            "Pi retry failed"
-                        })
-                        .into(),
-                });
-                if cancelled {
-                    output.merge(retry::cancel(self, "Retry cancelled"));
-                }
-                output
-            }
+            "auto_retry_start" => retry::native_scheduled(self, &record),
+            "auto_retry_end" => retry::native_finished(self, &record),
             "extension_error" => {
                 // An unrelated extension failing while the catalog steps are
                 // outstanding must not turn the reload into a failure; its own

@@ -4,7 +4,7 @@ use crate::agent::{DelegatedStatus, DelegatedTask};
 
 const CAPACITY: usize = 12;
 const SETTLED_DISPLAY: Duration = Duration::from_secs(2);
-const RETRY_FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
+pub(crate) const RETRY_FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
 
 #[derive(Debug, Default)]
 pub(crate) struct AppTaskStrip {

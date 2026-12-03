@@ -53,6 +53,26 @@ pub struct ActivityContinuation {
     pub summary: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryWait {
+    Until {
+        deadline: std::time::Instant,
+        delay: u64,
+    },
+    Seconds(u64),
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RetryActivity {
+    pub attempt: Option<u64>,
+    pub maximum: Option<u64>,
+    pub wait: Option<RetryWait>,
+    pub step: Option<crate::agent::timeline::RetryStep>,
+    pub covered_turn_end: Option<u64>,
+    pub live: bool,
+    pub paused: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityRow {
     pub id: DisplayId,
@@ -60,6 +80,7 @@ pub struct ActivityRow {
     pub label: String,
     pub summary: String,
     pub continuations: Vec<ActivityContinuation>,
+    pub retry: Option<Box<RetryActivity>>,
     pub state: ActivityState,
     pub start_ms: Option<u64>,
     pub duration_ms: Option<u64>,
@@ -83,6 +104,7 @@ impl ActivityRow {
             label: label.into(),
             summary: String::new(),
             continuations: Vec::new(),
+            retry: None,
             state: ActivityState::Running,
             start_ms: None,
             duration_ms: None,
@@ -93,6 +115,91 @@ impl ActivityRow {
             depth: 0,
             count: 1,
         }
+    }
+
+    pub fn animating(&self) -> bool {
+        self.state.is_active()
+            && self
+                .retry
+                .as_ref()
+                .is_none_or(|retry| retry.live && !retry.paused)
+    }
+
+    pub fn retry_text(
+        &self,
+        language: crate::i18n::Language,
+        now: Option<std::time::Instant>,
+        width: usize,
+    ) -> Option<(Option<String>, String)> {
+        use crate::i18n::{tr, tr_args};
+        use unicode_segmentation::UnicodeSegmentation;
+        use unicode_width::UnicodeWidthStr;
+        let retry = self.retry.as_ref()?;
+        let attempt = retry.attempt.map(|attempt| match retry.maximum {
+            Some(maximum) => format!("{attempt}/{maximum}"),
+            None => attempt.to_string(),
+        });
+        let status = match self.state {
+            ActivityState::Success => Some("retry.succeeded"),
+            ActivityState::Cancelled => Some("retry.cancelled"),
+            ActivityState::Failure => Some("retry.failed"),
+            _ if retry.paused => Some("retry.stopped"),
+            _ if !retry.live => Some("retry.unconfirmed"),
+            _ => None,
+        };
+        let seconds = now
+            .filter(|_| self.animating())
+            .and_then(|now| match retry.wait? {
+                RetryWait::Until { deadline, .. } => {
+                    let left = deadline.saturating_duration_since(now);
+                    Some(left.as_secs() + u64::from(left.subsec_nanos() != 0))
+                }
+                RetryWait::Seconds(seconds) => Some(seconds),
+            });
+        let clock = seconds
+            .filter(|seconds| *seconds > 0)
+            .map(|seconds| format!("{:02}:{:02}", seconds / 60, seconds % 60));
+        let prefix = status.map(|key| tr(language, key)).or_else(|| {
+            Some(tr_args(
+                language,
+                "retry.wait",
+                &[("time", clock.as_ref()?.clone())],
+            ))
+        });
+        let info = if !self.summary.is_empty()
+            && (self.state.is_active() || self.state == ActivityState::Failure)
+        {
+            let width = width.saturating_sub(attempt.as_ref().map_or(0, |part| part.len() + 1));
+            let reason_width = self
+                .summary
+                .graphemes(true)
+                .next()
+                .map_or(0, UnicodeWidthStr::width);
+            let separator = " · ";
+            let fits =
+                |part: &String| part.as_str().width() + separator.width() + reason_width < width;
+            match prefix.filter(fits).or_else(|| clock.filter(fits)) {
+                Some(prefix) => format!("{prefix}{separator}{}", self.summary),
+                None => self.summary.clone(),
+            }
+        } else {
+            prefix.unwrap_or_else(|| tr(language, "retry.reason_unknown"))
+        };
+        Some((attempt, info))
+    }
+
+    pub fn source_text(&self, language: crate::i18n::Language) -> String {
+        if let Some((attempt, info)) = self.retry_text(language, None, usize::MAX) {
+            return match attempt {
+                Some(attempt) => format!("{attempt} {info}"),
+                None => info,
+            };
+        }
+        [self.label.as_str(), self.summary.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     pub fn tool(id: DisplayId, label: impl Into<String>) -> Self {

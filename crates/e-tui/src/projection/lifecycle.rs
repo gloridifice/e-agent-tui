@@ -32,7 +32,9 @@ pub fn project(event: &TimelineRecord, language: Language) -> Option<LifecyclePr
                     &crate::i18n::tr(language, "lifecycle.aborted"),
                     DisplayTone::Dim,
                 )),
-                Some("error") => {
+                Some("error") | Some("failed")
+                    if reason.as_deref() == Some("error") || error_message.is_some() =>
+                {
                     let text = match (error_message, error_code) {
                         (Some(message), Some(code)) => format!("{message} ({code})"),
                         (Some(message), None) => message.clone(),

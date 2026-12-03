@@ -127,12 +127,14 @@ pub enum HostEventKind {
         retry_id: String,
         retry: u64,
         max_retries: Option<u64>,
-        delay_ms: u64,
-        message: String,
+        delay_ms: Option<u64>,
+        message: Option<String>,
+        position: Option<(u64, u64)>,
     },
     LlmRetryStarted {
         retry_id: String,
         retry: u64,
+        position: Option<(u64, u64)>,
     },
     CommandRun {
         command_id: String,

@@ -648,13 +648,9 @@ impl TuiApp {
                         }
                         _ => PreviewContent::PlainText(card.copy_source),
                     },
-                    DisplayItem::Activity(row) => PreviewContent::PlainText(
-                        [row.label, row.summary]
-                            .into_iter()
-                            .filter(|part| !part.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    ),
+                    DisplayItem::Activity(row) => {
+                        PreviewContent::PlainText(row.source_text(self.config.language))
+                    }
                     DisplayItem::Thinking(node) => PreviewContent::Reasoning(node.copy_source),
                     DisplayItem::Composite { detail, .. } => {
                         if detail.role == CardRole::Terminal {

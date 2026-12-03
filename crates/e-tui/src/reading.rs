@@ -149,11 +149,7 @@ impl ReadingDocument {
                 DisplayItem::Activity(row) => {
                     blocks.push(tool_block(
                         row.id.clone(),
-                        [row.label.clone(), row.summary.clone()]
-                            .into_iter()
-                            .filter(|part| !part.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" "),
+                        row.source_text(config.language),
                         timeline,
                     ));
                 }

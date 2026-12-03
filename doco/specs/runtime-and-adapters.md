@@ -65,6 +65,11 @@
 - The coordinator waits for correlated Codex or Antigravity turn settlement, or a settled Pi run, not the interrupt reply, and cleans up the owned process before recording the child outcome. Results are bounded and delimited as untrusted data. The application records delivery before submitting a result and only records consumption after confirmation. Pi uses a native custom follow-up and a matching companion receipt. Codex and Antigravity accept one result at a time on the idle owning binding; they must confirm successful settlement of the turn correlated to that result. Rejected, disconnected, timed-out, or otherwise unconfirmed delivery becomes `Unreconciled` and is not replayed.
 - Child retry progress is live, scoped to the owning worker and prompt, and does not change task settlement, retry policy, or the ledger. Pi supplies native and fallback retry lifecycles; overlapping retries stay active until both settle. Codex uses the owned turn's `willRetry` notification and clears it on resumed model output or terminal state. Antigravity currently supplies no qualified retry signal. An ordinary error without an affirmative retry signal MUST NOT be treated as retrying.
 
+## Interactive model retries
+
+- Pi native and fallback recovery, DSH model retries and Codex automatic retries publish correlated timeline facts for the owning conversation. Attempt, limit, wait and bounded single-line error are distinct from the lifecycle outcome. Missing limits and delays stay unknown. A frontend countdown reaching zero neither dispatches work nor proves recovery.
+- For Codex, only an affirmative `willRetry` on the owned thread and active turn counts as a retry. The adapter counts those notifications from one when the server does not report an attempt index. Resumed model output or tool activity stops the retry animation; the turn's terminal outcome is independent. A stale notification or an ordinary error cannot start a retry. The child task strip retains its separate live signal.
+
 ## Pi fallback recovery
 
 - When enabled, `e-pi` MUST recover any accepted assistant response ending in error, regardless of error category, only after Pi emits settled-run completion. Native retry and automatic compaction recovery MUST remain unchanged and run first.

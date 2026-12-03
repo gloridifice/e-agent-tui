@@ -17,6 +17,7 @@ use crate::{
 use e_runtime::BackendId;
 mod animation;
 mod reduction;
+mod retry;
 mod session;
 
 pub use crate::app::{
@@ -646,9 +647,7 @@ impl RuntimeState {
             .nodes()
             .iter()
             .filter_map(|node| match &node.item {
-                DisplayItem::Activity(row)
-                    if row.state.is_active() && !row.id.0.starts_with("retry-progress:") =>
-                {
+                DisplayItem::Activity(row) if row.state.is_active() && row.retry.is_none() => {
                     Some(row.id.clone())
                 }
                 DisplayItem::Block(block) if block.streaming => Some(block.id.clone()),
@@ -715,9 +714,7 @@ impl RuntimeState {
                             card.done_from = Some(breath_now);
                         }
                     }
-                    Msg::Activity(row)
-                        if row.state.is_active() && !row.id.0.starts_with("retry-progress:") =>
-                    {
+                    Msg::Activity(row) if row.state.is_active() && row.retry.is_none() => {
                         row.state = if cancelled {
                             ActivityState::Cancelled
                         } else {
@@ -757,6 +754,7 @@ impl RuntimeState {
         self.render.activity_transitions.clear();
         self.render.transcript_reveals.clear();
         self.render.activity_frame = 0;
+        self.render.retry_frame = 0;
         self.preview.clear();
         self.clear_reading_layout_anchor();
         self.reading = None;

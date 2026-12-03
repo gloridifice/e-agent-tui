@@ -1427,6 +1427,7 @@ impl Conversation {
             .as_millis()
             .min(u128::from(u64::MAX)) as u64;
         state.settle_turn(now, false);
+        state.stop_retry_activities();
         state.session.active_compaction = None;
         state.session.status = e_tui::SessionStatus::Idle;
     }

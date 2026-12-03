@@ -52,9 +52,22 @@ impl RuntimeState {
                 row.summary = summary;
             }
         }
+        let retry_index = row
+            .retry
+            .as_ref()
+            .and_then(|_| self.transcript.position(&id));
         if let Some(node) = self.transcript.get_mut(&id) {
-            node.item = DisplayItem::Activity(row.clone());
-            self.transcript.touch(&id);
+            let wait_only_changed = match (&mut node.item, &row.retry) {
+                (DisplayItem::Activity(previous), Some(retry)) if previous.retry.is_some() => {
+                    previous.retry.as_mut().expect("retry activity").wait = retry.wait;
+                    previous == &row
+                }
+                _ => false,
+            };
+            if !wait_only_changed {
+                node.item = DisplayItem::Activity(row.clone());
+                self.transcript.touch(&id);
+            }
         } else {
             self.insert_transcript_item(DisplayItem::Activity(row.clone()), None, None);
         }
@@ -69,7 +82,11 @@ impl RuntimeState {
                 self.msgs.push(Msg::Activity(row.clone()));
             }
         }
-        self.render.transcript_cache.invalidate();
+        if let Some(index) = retry_index {
+            self.render.transcript_cache.mark_message_dirty(index);
+        } else {
+            self.render.transcript_cache.invalidate();
+        }
     }
 
     pub(super) fn apply_pending_activity_enrichments(&mut self) {
@@ -218,25 +235,6 @@ impl RuntimeState {
         true
     }
 
-    pub(super) fn settle_retry_activities(&mut self) {
-        let ids = self
-            .transcript
-            .nodes()
-            .iter()
-            .filter_map(|node| match &node.item {
-                DisplayItem::Activity(row)
-                    if row.id.0.starts_with("retry:") && row.state.is_active() =>
-                {
-                    Some(row.id.clone())
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        for id in ids {
-            self.settle_activity_state(&id, ActivityState::Success, None, None);
-        }
-    }
-
     #[cfg(test)]
     pub(super) fn upsert_reasoning(&mut self, text: &str, streaming: bool) {
         if text.is_empty() {
@@ -318,7 +316,6 @@ impl RuntimeState {
                 ..
             } => {
                 self.record_usage(*turn, *step, *usage);
-                self.settle_retry_activities();
                 if !text.is_empty() {
                     self.projector.tool_family.close_group();
                     self.stop_thinking();
@@ -336,7 +333,7 @@ impl RuntimeState {
                     self.projector.tool_family.close_group();
                 }
                 self.stop_thinking();
-                self.settle_retry_activities();
+                self.resolve_step_retry(*turn, *step);
             }
             _ => return,
         }
@@ -1095,28 +1092,18 @@ impl RuntimeState {
     }
 
     pub(super) fn reduce_activity_families(&mut self, event: &TimelineRecord) -> bool {
-        if let Some(projection) = lifecycle::project(event, self.config.language) {
-            self.apply_lifecycle_projection(event, projection);
+        if self.reduce_retry(&event.fact) {
             return true;
         }
-
-        let retry_id = match &event.fact {
-            TimelineFact::RetryScheduled { id, .. } | TimelineFact::RetryStarted { id, .. } => {
-                Some(id.as_str())
-            }
-            _ => None,
-        };
-        let existing_retry_summary = retry_id.and_then(|retry_id| {
-            let id = DisplayId::correlated("retry", retry_id);
-            self.transcript.get(&id).and_then(|node| match &node.item {
-                DisplayItem::Activity(row) => Some(row.summary.clone()),
-                _ => None,
-            })
-        });
-        if let Some((key, mutation)) = retry::project(event, existing_retry_summary) {
-            let id = mutation_id(&mutation);
-            self.projector.retries.insert(key, id);
-            self.apply_activity_mutation(mutation);
+        if let TimelineFact::StepStart {
+            turn: Some(turn),
+            step: Some(step),
+        } = event.fact
+        {
+            self.begin_retry_step(Some(crate::agent::timeline::RetryStep { turn, step }));
+        }
+        if let Some(projection) = lifecycle::project(event, self.config.language) {
+            self.apply_lifecycle_projection(event, projection);
             return true;
         }
 
@@ -1277,6 +1264,7 @@ impl RuntimeState {
     ) {
         match projection {
             LifecycleProjection::TurnStart => {
+                self.begin_retry_step(None);
                 self.start_thinking();
                 self.session
                     .activity_epoch
@@ -1286,8 +1274,9 @@ impl RuntimeState {
                 if !self.replaying {
                     self.fold_shell_output();
                 }
+                let retry_owns_error = self.resolve_step_retry_at_turn_end(&event.fact);
                 self.settle_turn(host_event_time(event), cancelled);
-                if let Some(mut item) = outcome {
+                if let Some(mut item) = outcome.filter(|_| !retry_owns_error) {
                     if let DisplayItem::Block(block) = &mut item {
                         if block.unit.is_none() {
                             block.unit = Some(self.allocate_copy_unit(&block.copy_source));
@@ -1394,12 +1383,26 @@ impl RuntimeState {
             {
                 continue;
             }
-            self.transcript.append(node.item.clone(), node.surface_seq);
+            let mut item = node.item.clone();
+            if let DisplayItem::Activity(newer) = &mut item {
+                if newer.retry.is_some() {
+                    if let Some(older) = self.transcript.get_mut(&newer.id) {
+                        if let DisplayItem::Activity(older_row) = &mut older.item {
+                            retry::merge_history(older_row, newer);
+                            *older_row = newer.clone();
+                            self.transcript.touch(&newer.id);
+                            continue;
+                        }
+                    }
+                }
+            }
+            self.transcript.append(item, node.surface_seq);
         }
         let added = self.transcript.len().saturating_sub(saved_transcript_len);
         self.projector
             .shift_selected_owners(&existing_owners, added);
         self.replay_newer_display_ids.clear();
+        self.reconcile_retry_errors();
         self.apply_pending_activity_enrichments();
         self.render.transcript_cache.invalidate();
         self.render.transcript_cache.tail_dirty = false;
@@ -1408,6 +1411,6 @@ impl RuntimeState {
         #[cfg(test)]
         return legacy_added;
         #[cfg(not(test))]
-        added
+        self.transcript.len().saturating_sub(saved_transcript_len)
     }
 }

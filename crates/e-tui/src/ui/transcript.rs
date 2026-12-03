@@ -665,6 +665,22 @@ fn markdown_block_lines<'a>(
         })
 }
 
+fn centered_notice_lines(text: &str, state: &TuiApp, width: usize) -> Vec<LayoutLine> {
+    let style = state.theme().activity.detail.style();
+    let mut rows = vec![Line::default().into()];
+    for text in text.lines().take(MAX_RENDER_LINES_PER_MSG) {
+        for mut row in LayoutLine::from(Line::styled(text.to_owned(), style)).wrap(width) {
+            let pad = width.saturating_sub(row.line.width()) / 2;
+            if pad != 0 {
+                row.line.spans.insert(0, Span::raw(" ".repeat(pad)));
+                row.indent(pad);
+            }
+            rows.push(row);
+        }
+    }
+    rows
+}
+
 fn display_item_lines(item: &DisplayItem, state: &TuiApp, area_width: usize) -> Vec<LayoutLine> {
     match item {
         DisplayItem::Activity(row) => {
@@ -677,6 +693,9 @@ fn display_item_lines(item: &DisplayItem, state: &TuiApp, area_width: usize) -> 
             markdown_block_lines(block, state, area_width)
                 .map(|(row, _)| row)
                 .collect()
+        }
+        DisplayItem::Block(block) if block.format == TranscriptFormat::CenteredNotice => {
+            centered_notice_lines(&block.content, state, area_width)
         }
         DisplayItem::Block(block) => transcript_block_lines(block, state)
             .into_iter()
@@ -807,28 +826,25 @@ fn cached_node_presentation(cache: &TranscriptRenderCache, index: usize) -> Node
     }
 }
 
-fn next_presented_item_is_activity(
-    nodes: &[TranscriptNode],
-    presentations: &[NodePresentation],
-    index: usize,
+fn transcript_gap_after<'a>(
+    item: &DisplayItem,
+    presentation: NodePresentation,
+    mut following: impl Iterator<Item = (&'a TranscriptNode, NodePresentation)>,
 ) -> bool {
-    nodes
-        .iter()
-        .zip(presentations)
-        .skip(index + 1)
-        .find(|(_, presentation)| **presentation != NodePresentation::Hidden)
-        .is_some_and(|(node, presentation)| presentation_is_activity(&node.item, *presentation))
+    let Some((next, next_presentation)) =
+        following.find(|(_, presentation)| *presentation != NodePresentation::Hidden)
+    else {
+        return true;
+    };
+    // Centered notices already own their leading blank row.
+    if matches!(&next.item, DisplayItem::Block(block) if block.format == TranscriptFormat::CenteredNotice)
+    {
+        return false;
+    }
+    !(presentation_is_activity(item, presentation)
+        && presentation_is_activity(&next.item, next_presentation))
 }
 
-/// Tool cards, Thinking nodes, and read/edit file groups are "activity"
-/// rows: consecutive ones render glued together with no gap row between
-/// them. Whether the next visible message is another activity row. Hidden
-/// messages are transparent to layout adjacency, just as they are to
-/// rendering/copy.
-/// One message rendered to transcript lines, including ruled user blocks and
-/// full-width soft backgrounds on `fill`-flagged code/mermaid rows. Shared
-/// by the full cache rebuild and the incremental tail splice so both produce
-/// identical rows.
 /// Copy/navigation provenance derived from the exact same message layout used
 /// to build the transcript cache. The shared row contract and wrapping rules
 /// live in `transcript_layout`; this renderer supplies message presentation.
@@ -918,8 +934,14 @@ pub fn provenance_layout_rows(state: &TuiApp) -> Vec<ProvenanceLayoutRow> {
                 }
             }
         }
-        let next_is_activity = next_presented_item_is_activity(nodes, &presentations, index);
-        if !(presentation_is_activity(item, presentation) && next_is_activity) {
+        if transcript_gap_after(
+            item,
+            presentation,
+            nodes
+                .iter()
+                .zip(presentations.iter().copied())
+                .skip(index + 1),
+        ) {
             global_row += 1;
         }
     }

@@ -135,6 +135,16 @@ impl RuntimeState {
         self.session.new_conversation.is_some()
     }
 
+    /// Restore an application-owned page without converting local entries to agent events.
+    pub fn restore_local_transcript(&mut self, entries: &[super::LocalTranscriptEntry]) {
+        self.replaying = true;
+        for entry in entries {
+            self.apply_local_transcript_entry(entry);
+        }
+        self.replaying = false;
+        self.session.history_loading = false;
+    }
+
     /// Apply a typed replay window. The client replay budget is generated
     /// from the canonical wire contract and protects the local render cache.
     pub fn apply_snapshot(&mut self, events: &[TimelineRecord], bridge_truncated: bool) {

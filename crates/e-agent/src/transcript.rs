@@ -76,7 +76,7 @@ impl LiveTranscript {
         compatibility: String,
         reuse: Option<BindingId>,
         mut context: Option<ContextReference>,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<(Self, Option<String>)> {
         let native = if let Some(continuation) = continuation {
             anyhow::ensure!(
                 continuation.backend.name() == frontend.label()
@@ -108,10 +108,10 @@ impl LiveTranscript {
         if let Some(context) = &mut context {
             context.prepared = Some(context.prepare(&conversation, &binding).await?);
         }
-        conversation
+        let notice = conversation
             .activate(expected, binding.clone(), RecordId::random()?)
             .await?;
-        Ok(Self {
+        let log = Self {
             conversation,
             binding,
             session: attached.id.clone(),
@@ -122,7 +122,8 @@ impl LiveTranscript {
             pi_run: None,
             outcome: None,
             failed: false,
-        })
+        };
+        Ok((log, notice))
     }
 
     pub(crate) async fn save_native(&self, native: storage::NativeSession) -> storage::Result<()> {

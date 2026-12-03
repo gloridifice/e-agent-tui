@@ -1,4 +1,5 @@
 use super::*;
+use crate::transcript::LiveTranscript;
 use e_agent::storage::{BindingId, NativeSession, Watermark};
 use e_runtime::{agent::AttachedSession, Binding, NativeContinuation};
 use std::path::{Path, PathBuf};
@@ -256,7 +257,7 @@ impl Conversation {
             .active_plan
             .as_ref()
             .context("Missing launch reservation")?;
-        let log = crate::transcript::LiveTranscript::attach(
+        let (log, _) = LiveTranscript::attach(
             self.local().lease.clone(),
             self.frontend,
             attached,
@@ -318,13 +319,13 @@ impl Conversation {
         attached: &AttachedSession,
         continuation: Option<NativeContinuation>,
         context: Option<crate::transcript::ContextReference>,
-    ) -> anyhow::Result<crate::transcript::LiveTranscript> {
+    ) -> anyhow::Result<(LiveTranscript, Option<String>)> {
         let lease = &self.local().lease;
         anyhow::ensure!(
             lease.watermark().await? == plan.watermark && lease.unsettled(None).await?.is_empty(),
             "Source history or delivery changed while preparing the agent; retry when idle"
         );
-        crate::transcript::LiveTranscript::attach(
+        LiveTranscript::attach(
             lease.clone(),
             plan.backend.into(),
             attached,
@@ -625,7 +626,7 @@ impl Conversation {
                 self.candidate = Some(candidate);
                 Ok(false)
             }
-            Ok(Some(log)) => {
+            Ok(Some((log, notice))) => {
                 self.bridge = None;
                 self.delegation.drop_receiver();
                 if let Some(worker) = self.worker.take() {
@@ -637,6 +638,9 @@ impl Conversation {
                 self.ready = false;
                 {
                     let mut state = self.state.lock().unwrap();
+                    if let Some(text) = notice {
+                        state.push_centered_notice(text);
+                    }
                     state.frontend = self.frontend;
                     state.config = state.config.for_backend(self.frontend.label());
                     state.pending_backend =
@@ -675,7 +679,7 @@ impl Conversation {
         candidate: &mut Candidate,
         inbound: Option<Inbound>,
         side_preparing: bool,
-    ) -> anyhow::Result<Option<crate::transcript::LiveTranscript>> {
+    ) -> anyhow::Result<Option<(LiveTranscript, Option<String>)>> {
         use e_runtime::RuntimeEventKind;
         match inbound {
             Some(Inbound::Worker(Some(envelope))) if envelope.session == self.id => {
@@ -732,7 +736,7 @@ impl Conversation {
                 .is_some_and(|plan| plan.binding.epoch == candidate.source_epoch),
             "Source epoch changed before commit"
         );
-        let log = self
+        let committed = self
             .commit_binding(
                 &candidate.plan,
                 attached,
@@ -740,7 +744,7 @@ impl Conversation {
                 context,
             )
             .await?;
-        Ok(Some(log))
+        Ok(Some(committed))
     }
 }
 

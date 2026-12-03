@@ -839,11 +839,14 @@ impl Conversation {
                 .prepare_context(plan)
                 .await
                 .map_err(|error| error.to_string())?;
-            let log = self
+            let (log, notice) = self
                 .commit_binding(plan, attached, self.continuation.clone(), ctx)
                 .await
                 .map_err(|error| error.to_string())?;
             *self.command_port.transcript() = Some(log);
+            if let Some(text) = notice {
+                self.state.lock().unwrap().push_centered_notice(text);
+            }
         }
         for mut event in events {
             self.observe_native_children(&event);

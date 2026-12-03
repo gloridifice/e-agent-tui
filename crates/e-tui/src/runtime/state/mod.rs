@@ -61,6 +61,11 @@ pub enum AppTaskAction {
     Delegate { agent: String, prompt: String },
 }
 
+pub enum LocalTranscriptEntry {
+    Timeline(Box<TimelineRecord>),
+    CenteredNotice(String),
+}
+
 pub struct RuntimeState {
     /// Kernel-neutral application root. Existing field-style callers are
     /// temporarily forwarded through `Deref` while lifecycle owners move.
@@ -393,6 +398,32 @@ impl RuntimeState {
 
     pub fn push_system_message(&mut self, text: impl Into<String>) {
         self.push_local_block(text.into(), DisplayTone::Info, "system");
+    }
+
+    pub fn push_centered_notice(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        let id = DisplayId::correlated("centered-notice", &self.next_local_display_id.to_string());
+        self.next_local_display_id = self.next_local_display_id.wrapping_add(1);
+        self.transcript.append(
+            DisplayItem::Block(TranscriptBlock {
+                id,
+                unit: None,
+                content: text.clone(),
+                format: TranscriptFormat::CenteredNotice,
+                tone: DisplayTone::Dim,
+                copy_source: text,
+                streaming: false,
+            }),
+            None,
+        );
+        self.render.transcript_cache.invalidate();
+    }
+
+    fn apply_local_transcript_entry(&mut self, entry: &LocalTranscriptEntry) {
+        match entry {
+            LocalTranscriptEntry::Timeline(record) => self.apply_host_event(record),
+            LocalTranscriptEntry::CenteredNotice(text) => self.push_centered_notice(text.clone()),
+        }
     }
 
     pub(crate) fn push_dim_message(&mut self, text: String) {

@@ -278,7 +278,7 @@ impl Conversation {
         expected: Option<BindingId>,
         target: BindingId,
         marker: RecordId,
-    ) -> Result<Watermark> {
+    ) -> Result<Option<String>> {
         self.request(move |db, id| db.activate(id, expected, target, marker))
             .await
     }
@@ -331,14 +331,14 @@ impl Conversation {
         .await
     }
 
-    pub async fn recent_records(&self, before: Option<Watermark>) -> Result<RecordPage> {
+    pub async fn recent_records(&self, before: Option<Watermark>) -> Result<LocalRecordPage> {
         self.request(move |db, id| {
             let through = match before {
                 Some(Watermark(seq)) if seq > 0 => Watermark(seq - 1),
                 Some(_) => return Err(Error::Invalid("invalid transcript page cursor")),
                 None => db.watermark(id)?,
             };
-            db.records(id, through, Watermark::default(), true)
+            db.recent_records(id, through)
         })
         .await
     }

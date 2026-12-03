@@ -89,8 +89,14 @@ pub(super) fn rebuild_transcript_cache(state: &mut TuiApp, width: usize) {
             base.push(row.line);
             copy_rows.push(row.copy);
         }
-        let next_is_activity = next_presented_item_is_activity(nodes, &presentations, index);
-        let gap = !(presentation_is_activity(item, presentation) && next_is_activity);
+        let gap = transcript_gap_after(
+            item,
+            presentation,
+            nodes
+                .iter()
+                .zip(presentations.iter().copied())
+                .skip(index + 1),
+        );
         ranges[index] = Some(MessageLineRange {
             start,
             end: start + line_count,
@@ -171,21 +177,20 @@ pub(super) fn refresh_transcript_cache(state: &mut TuiApp, width: usize) {
                 suffix_lines.push(row.line);
                 suffix_copy.push(row.copy);
             }
-            let next_is_activity = nodes
-                .iter()
-                .enumerate()
-                .skip(index + 1)
-                .map(|(position, node)| {
-                    (
-                        node,
-                        cached_node_presentation(&state.render.transcript_cache, position),
-                    )
-                })
-                .find(|(_, presentation)| *presentation != NodePresentation::Hidden)
-                .is_some_and(|(node, presentation)| {
-                    presentation_is_activity(&node.item, presentation)
-                });
-            let gap = !(presentation_is_activity(&node.item, presentation) && next_is_activity);
+            let gap = transcript_gap_after(
+                &node.item,
+                presentation,
+                nodes
+                    .iter()
+                    .enumerate()
+                    .skip(index + 1)
+                    .map(|(position, node)| {
+                        (
+                            node,
+                            cached_node_presentation(&state.render.transcript_cache, position),
+                        )
+                    }),
+            );
             ranges.push((
                 index,
                 Some(MessageLineRange {

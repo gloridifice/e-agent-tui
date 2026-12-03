@@ -169,6 +169,18 @@ pub struct RecordPage {
     pub next_after: Option<Watermark>,
 }
 
+#[derive(Debug)]
+pub enum LocalRecord {
+    Captured(Record),
+    CenteredNotice(String),
+}
+
+#[derive(Debug)]
+pub struct LocalRecordPage {
+    pub entries: Vec<(Watermark, LocalRecord)>,
+    pub next_after: Option<Watermark>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Handoff {

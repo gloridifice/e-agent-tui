@@ -14,7 +14,7 @@ use crate::artifacts::{self, Artifact, ArtifactId, ArtifactKind};
 use super::{model::*, root, Error, Result};
 
 const APPLICATION_ID: i64 = 0x45414754;
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 pub(super) struct Database {
     pub(super) sql: Connection,
@@ -72,6 +72,14 @@ impl Database {
                      ALTER TABLE conversations ADD COLUMN previous_workspace TEXT;
                      ALTER TABLE conversations ADD COLUMN worktree_root TEXT;
                      ALTER TABLE app_tasks ADD COLUMN workspace TEXT;",
+                )?;
+            }
+            if version < 8 {
+                tx.execute_batch(
+                    "ALTER TABLE records ADD COLUMN centered_notice TEXT
+                        CHECK (centered_notice IS NULL OR run IS NULL);
+                     CREATE INDEX binding_activations ON records(conversation, binding, seq)
+                        WHERE run IS NULL;",
                 )?;
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -259,7 +267,7 @@ impl Database {
         expected: Option<BindingId>,
         target: BindingId,
         marker: RecordId,
-    ) -> Result<Watermark> {
+    ) -> Result<Option<String>> {
         let dir = self.artifact_dir(id)?;
         let tx = self.sql.transaction_with_behavior(Immediate)?;
         if tx.execute(
@@ -272,6 +280,7 @@ impl Database {
                 "active binding changed or already selected",
             ));
         }
+        let notice = activation_notice(&tx, id, expected.as_ref(), &target)?;
         let mark = append_record(
             &tx,
             &dir,
@@ -285,8 +294,14 @@ impl Database {
                 attachments: Vec::new(),
             },
         )?;
+        if let Some(text) = &notice {
+            tx.execute(
+                "UPDATE records SET centered_notice = ? WHERE seq = ?",
+                params![text, mark.0],
+            )?;
+        }
         tx.commit()?;
-        Ok(mark)
+        Ok(notice)
     }
 
     pub(super) fn watermark(&self, id: &ConversationId) -> Result<Watermark> {
@@ -348,6 +363,32 @@ impl Database {
         Ok(RecordPage {
             records,
             next_after,
+        })
+    }
+
+    pub(super) fn recent_records(
+        &self,
+        id: &ConversationId,
+        through: Watermark,
+    ) -> Result<LocalRecordPage> {
+        let page = self.records(id, through, Watermark::default(), true)?;
+        let mut notice = self
+            .sql
+            .prepare("SELECT centered_notice FROM records WHERE seq = ?")?;
+        let mut entries = Vec::with_capacity(page.records.len());
+        for (sequence, record) in page.records {
+            let entry = if matches!(record.content, RecordContent::BindingChanged { .. }) {
+                let text = notice.query_row([sequence.0], |row| row.get(0))?;
+                let Some(text) = text else { continue };
+                LocalRecord::CenteredNotice(text)
+            } else {
+                LocalRecord::Captured(record)
+            };
+            entries.push((sequence, entry));
+        }
+        Ok(LocalRecordPage {
+            entries,
+            next_after: page.next_after,
         })
     }
 
@@ -548,6 +589,50 @@ impl Database {
 }
 
 type IndexLinks<'a> = (&'a ArtifactId, &'a HashSet<ArtifactId>);
+
+fn activation_notice(
+    tx: &Transaction<'_>,
+    id: &ConversationId,
+    previous: Option<&BindingId>,
+    target: &BindingId,
+) -> Result<Option<String>> {
+    use e_runtime::BackendId;
+
+    let Some(previous) = previous.filter(|previous| *previous != target) else {
+        return Ok(None);
+    };
+    let backend = |binding| -> Result<Option<BackendId>> {
+        let name: String = tx.query_row(
+            "SELECT agent_instance FROM bindings WHERE conversation = ? AND id = ?",
+            params![id, binding],
+            |row| row.get(0),
+        )?;
+        Ok(BackendId::from_name(&name))
+    };
+    let Some(target) = backend(target)? else {
+        return Ok(None);
+    };
+    if backend(previous)? == Some(target) {
+        return Ok(None);
+    }
+    // Run-less records are committed activations, not merely prepared bindings.
+    let mut query = tx.prepare(
+        "SELECT b.agent_instance, max((
+             SELECT max(r.seq) FROM records r
+             WHERE r.conversation = b.conversation AND r.binding = b.id AND r.run IS NULL
+         )) AS last_used
+         FROM bindings b WHERE b.conversation = ? AND b.agent_instance <> ?
+         GROUP BY b.agent_instance HAVING last_used IS NOT NULL ORDER BY last_used",
+    )?;
+    let sources = query
+        .query_map(params![id, target.name()], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let sources = sources
+        .iter()
+        .filter_map(|name| BackendId::from_name(name).map(BackendId::name))
+        .collect::<Vec<_>>();
+    Ok((!sources.is_empty()).then(|| format!("{} -> {}", sources.join(", "), target.name())))
+}
 
 fn schema_version(sql: &Connection) -> Result<i64> {
     let app: i64 = sql.pragma_query_value(None, "application_id", |row| row.get(0))?;

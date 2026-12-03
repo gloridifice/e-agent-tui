@@ -106,6 +106,7 @@ impl ActivityRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscriptFormat {
     Plain,
+    CenteredNotice,
     Markdown,
     Reasoning,
     UnknownFallback,

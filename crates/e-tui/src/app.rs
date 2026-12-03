@@ -381,7 +381,7 @@ fn is_normal_preview_eligible(item: &DisplayItem) -> bool {
     match item {
         DisplayItem::Block(block) => !matches!(
             block.format,
-            TranscriptFormat::Markdown | TranscriptFormat::Plain
+            TranscriptFormat::Markdown | TranscriptFormat::Plain | TranscriptFormat::CenteredNotice
         ),
         DisplayItem::Card(card) => !matches!(card.role, CardRole::User | CardRole::Attachment),
         DisplayItem::Thinking(node) => !node.content.trim().is_empty(),

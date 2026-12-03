@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use e_agent::storage::{
-    Conversation, ConversationId, GitCheckout, RecordContent, Store, TaskId, Watermark,
+    Conversation, ConversationId, GitCheckout, LocalRecord, RecordContent, Store, TaskId, Watermark,
 };
 
 use crate::worktrees;
@@ -11,7 +11,10 @@ use e_runtime::{
 };
 use e_tui::{
     input::SavedComposer,
-    runtime::{state::AppTaskAction, RuntimeState},
+    runtime::{
+        state::{AppTaskAction, LocalTranscriptEntry},
+        RuntimeState,
+    },
 };
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -41,7 +44,7 @@ pub(crate) struct LocalConversation {
     title: String,
     before: Option<Watermark>,
     draft: Option<SavedComposer>,
-    initial: Vec<TimelineRecord>,
+    initial: Vec<LocalTranscriptEntry>,
 }
 
 impl LocalConversation {
@@ -146,7 +149,7 @@ impl LocalConversation {
         }
         state.session.session_cwd = Some(self.cwd.to_string_lossy().into_owned());
         state.session.session_title = Some(std::mem::take(&mut self.title));
-        state.apply_snapshot(&std::mem::take(&mut self.initial), false);
+        state.restore_local_transcript(&std::mem::take(&mut self.initial));
         state.session.history_exhausted = self.before.is_none();
         if let Some(draft) = self.draft.take() {
             state
@@ -223,7 +226,7 @@ impl LocalConversation {
         match result {
             Ok((records, before)) => {
                 self.before = before;
-                state.prepend_host_events(&records);
+                state.prepend_local_transcript(&records);
                 state.session.history_exhausted = before.is_none();
             }
             Err(error) => {
@@ -317,13 +320,19 @@ impl LocalConversation {
 async fn read_page(
     lease: &Conversation,
     before: Option<Watermark>,
-) -> anyhow::Result<(Vec<TimelineRecord>, Option<Watermark>)> {
+) -> anyhow::Result<(Vec<LocalTranscriptEntry>, Option<Watermark>)> {
     let page = lease.recent_records(before).await?;
     let before = page.next_after;
     let records = page
-        .records
+        .entries
         .into_iter()
-        .filter_map(|(sequence, record)| {
+        .filter_map(|(sequence, entry)| {
+            let record = match entry {
+                LocalRecord::Captured(record) => record,
+                LocalRecord::CenteredNotice(text) => {
+                    return Some(LocalTranscriptEntry::CenteredNotice(text));
+                }
+            };
             let sequence = sequence.sequence() | (1 << 63);
             let fact = match record.content {
                 RecordContent::User { text } => TimelineFact::UserMessage {
@@ -372,13 +381,13 @@ async fn read_page(
                 },
                 RecordContent::BindingChanged { .. } => return None,
             };
-            Some(TimelineRecord {
+            Some(LocalTranscriptEntry::Timeline(Box::new(TimelineRecord {
                 sequence: Some(sequence),
                 time_ms: None,
                 surface: None,
                 source_sequences: Vec::new(),
                 fact,
-            })
+            })))
         })
         .collect();
     Ok((records, before))

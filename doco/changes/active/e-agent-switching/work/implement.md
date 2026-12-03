@@ -22,7 +22,7 @@ Validate barriers both at reservation and commit, including native/app child wor
 
 Prefer supported instruction/handoff channel; otherwise attach a delimited historical block to the next normal prompt. Selection alone must not start model work. Preserve slash-command positioning and original user text. Record instruction version/index revision and pending/injected/inline/uncertain delivery separately from prompt admission. A crash between native acceptance and local acknowledgment is not exactly-once; reconcile or require recovery, never blind replay.
 
-Commit storage transition before visible success, then retire source worker and reject late events. Retain draft/file references, scrolling and other-agent transcript segments. Refresh target catalogs/capabilities. A new-session draft chooses a pending backend without importing previous conversation. In two panes switch only the focused conversation; sibling work continues.
+Commit storage transition before visible success, then retire source worker and reject late events. Retain draft/file references, scrolling and other-agent transcript segments. Compute agent recency from committed activation records; save a centered notice with the new binding marker only when its agent differs from the last committed agent. Read notice text on the local transcript path only, separate from captured/exported record bodies. Refresh target catalogs/capabilities. A new-session draft chooses a pending backend without importing previous conversation. In two panes switch only the focused conversation; sibling work continues.
 
 ## 5. Fixed decisions and discretion
 

@@ -1338,6 +1338,22 @@ impl RuntimeState {
 
     /// Prepend one typed history page while preserving the current viewport anchor.
     pub fn prepend_host_events(&mut self, events: &[TimelineRecord]) -> usize {
+        self.prepend_transcript(|state| {
+            for event in events {
+                state.apply_host_event(event);
+            }
+        })
+    }
+
+    pub fn prepend_local_transcript(&mut self, entries: &[super::LocalTranscriptEntry]) {
+        self.prepend_transcript(|state| {
+            for entry in entries {
+                state.apply_local_transcript_entry(entry);
+            }
+        });
+    }
+
+    fn prepend_transcript(&mut self, replay: impl FnOnce(&mut Self)) -> usize {
         let existing_owners = self.projector.owned_seqs();
         // Token totals should absorb older pages, but replacement bookkeeping
         // must keep pointing at the newest loaded request.
@@ -1353,9 +1369,7 @@ impl RuntimeState {
             .map(|node| node.id().clone())
             .collect();
         self.replaying = true;
-        for event in events {
-            self.apply_host_event(event);
-        }
+        replay(self);
         self.replaying = false;
         if newest_usage_sample.is_some() {
             self.session.last_usage_sample = newest_usage_sample;

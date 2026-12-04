@@ -1339,12 +1339,20 @@ impl Conversation {
                     self.pending_config = Some(config.unscoped());
                 }
                 other => {
-                    crate::composer_artifacts::apply_terminal_result(
-                        other,
-                        &self.state,
-                        &mut self.ports,
-                    );
+                    RuntimeController::apply_effect_result(other, &self.state, self.ports.now());
                 }
+            }
+        }
+        if let Some(action) = RuntimeController::take_clipboard_paste_action(&self.state) {
+            let paste = execute_ui_actions(
+                vec![action],
+                &mut self.command_port,
+                scheduler,
+                &mut self.ports,
+            )
+            .await;
+            for result in paste.completed {
+                RuntimeController::apply_effect_result(result, &self.state, self.ports.now());
             }
         }
         if let Some(error) = execution.fatal {

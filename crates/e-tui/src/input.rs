@@ -15,10 +15,8 @@ use std::ops::Range;
 
 mod completion;
 mod files;
-pub(crate) use files::{paste_preview_text, PastePreview};
-pub use files::{
-    PasteChipId, PastePublication, PasteRef, PasteSubmission, PasteWrite, SavedComposer,
-};
+pub(crate) use files::paste_preview_text;
+pub use files::{PasteChipId, PasteRef, PasteSubmission, SavedComposer};
 pub(crate) mod layout;
 mod macro_completion;
 pub use completion::{match_efforts, match_models, match_new_modes, match_skills};
@@ -63,7 +61,7 @@ pub struct InputState {
     draft_image_blocks: Vec<ImageBlock>,
     files: files::DraftFiles,
     saved_files: files::DraftFiles,
-    pub(crate) paste_write: Option<PasteWrite>,
+    pub(crate) temp_paste: Option<String>,
     /// History search, when active.
     pub search: Option<SearchState>,
     /// Active language for localized stateful suggestions and placeholders.
@@ -267,7 +265,7 @@ impl InputState {
             draft_image_blocks: Vec::new(),
             files: Default::default(),
             saved_files: Default::default(),
-            paste_write: None,
+            temp_paste: None,
             search: None,
             language: config.language,
             paste_placeholder_chars: config.paste_placeholder_chars,
@@ -402,6 +400,14 @@ impl InputState {
     /// paste blocks remain editable, while cursor movement and deletion treat
     /// this range as one unit.
     pub fn paste(&mut self, text: &str) {
+        self.insert_pasted_text(text, true);
+    }
+
+    pub(crate) fn paste_temp_path(&mut self, path: &str) {
+        self.insert_pasted_text(path, false);
+    }
+
+    fn insert_pasted_text(&mut self, text: &str, fold: bool) {
         let count = text.chars().count();
         if count == 0 {
             return;
@@ -410,7 +416,7 @@ impl InputState {
         self.shift_blocks_for_insert(start, count);
         self.buf.insert_str(char_to_byte(&self.buf, start), text);
         self.cursor += count;
-        if count > self.paste_placeholder_chars {
+        if fold && count > self.paste_placeholder_chars {
             self.paste_blocks.push(PasteBlock {
                 start,
                 end: self.cursor,
@@ -456,7 +462,7 @@ impl InputState {
         self.buf = text;
         self.cursor = self.buf.chars().count();
         self.files = Default::default();
-        self.paste_write = None;
+        self.temp_paste = None;
         self.paste_blocks.clear();
         self.image_blocks.clear();
         self.suggest = None;
@@ -466,7 +472,7 @@ impl InputState {
     /// Restore a complete prompt after deferred submission fails.
     pub fn restore_prompt(&mut self, prompt: PromptInput) {
         self.files = Default::default();
-        self.paste_write = None;
+        self.temp_paste = None;
         self.buf.clear();
         self.paste_blocks.clear();
         self.image_blocks.clear();
@@ -852,17 +858,6 @@ impl InputState {
                     let suffix_len = request.buffer.chars().count() - request.token.end;
                     self.buf = s.matches[s.sel].clone();
                     self.cursor = self.buf.chars().count() - suffix_len;
-                    remove_atomic_ranges(
-                        &mut self.files.pastes,
-                        request.token.start,
-                        request.token.end,
-                        request.token.end - request.token.start,
-                    );
-                    shift_atomic_ranges(
-                        &mut self.files.pastes,
-                        request.token.start,
-                        self.cursor - request.token.start,
-                    );
                     self.hist_idx = None;
                     self.path_request = if s.descriptions[s.sel].ends_with('/') {
                         if self.buf.chars().nth(self.cursor - 1) == Some('"') {
@@ -1483,10 +1478,6 @@ impl InputState {
         shift_atomic_ranges(&mut self.paste_blocks, at, count);
         shift_atomic_ranges(&mut self.image_blocks, at, count);
         shift_atomic_ranges(&mut self.files.chips, at, count);
-        self.files
-            .pastes
-            .retain(|span| !(span.start() < at && at < span.end()));
-        shift_atomic_ranges(&mut self.files.pastes, at, count);
     }
 
     fn block_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -1533,7 +1524,6 @@ impl InputState {
         remove_atomic_ranges(&mut self.paste_blocks, start, end, removed);
         remove_atomic_ranges(&mut self.image_blocks, start, end, removed);
         remove_atomic_ranges(&mut self.files.chips, start, end, removed);
-        remove_atomic_ranges(&mut self.files.pastes, start, end, removed);
         self.cursor = start;
         if let Some(completion) = &mut self.command_completion {
             completion.end -= end.min(completion.end).saturating_sub(start);
@@ -1875,7 +1865,7 @@ impl InputState {
 
     fn clear(&mut self) {
         self.files = Default::default();
-        self.paste_write = None;
+        self.temp_paste = None;
         self.buf.clear();
         self.cursor = 0;
         self.suggest = None;

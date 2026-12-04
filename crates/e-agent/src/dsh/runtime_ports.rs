@@ -47,6 +47,9 @@ impl Default for ProductionRuntimePorts {
 }
 
 impl UiActionPorts for ProductionRuntimePorts {
+    async fn save_temp_paste(&mut self, text: String) -> Result<String, String> {
+        crate::composer_artifacts::save_temp_paste(text).await
+    }
     fn start_paste(&mut self, effect: e_tui::action::PasteEffect) -> Option<e_tui::EffectResult> {
         self.paste_files.start(effect)
     }

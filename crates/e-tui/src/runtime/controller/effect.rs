@@ -54,21 +54,18 @@ pub(super) fn apply_effect_result(
     now: Instant,
 ) -> bool {
     match result {
-        EffectResult::PastePublished { chip, publication } => {
+        EffectResult::TempPasteSaved(result) => {
             let mut app = state.lock().unwrap();
-            let failure = match &publication {
-                crate::input::PastePublication::Failed { error, .. } => Some(tr_args(
-                    app.config.language,
-                    "composer.file_write_error",
-                    &[("error", error.clone())],
-                )),
-                _ => None,
-            };
-            if !app.interaction.input.complete_paste(chip, publication) {
-                return false;
-            }
-            if let Some(error) = failure {
-                app.push_error_message(error);
+            match result {
+                Ok(path) => app.interaction.input.paste_temp_path(&path),
+                Err(error) => {
+                    let language = app.config.language;
+                    app.push_error_message(tr_args(
+                        language,
+                        "composer.temp_paste_failed",
+                        &[("error", error)],
+                    ));
+                }
             }
             true
         }
@@ -166,7 +163,7 @@ pub(super) fn apply_effect_result(
                 ClipboardPaste::Text(text) => paste_text(
                     &mut interaction.input,
                     &mut interaction.input_page,
-                    &text,
+                    text,
                     threshold,
                 ),
                 ClipboardPaste::ImagePath(path) => {
@@ -174,7 +171,7 @@ pub(super) fn apply_effect_result(
                     if let Some(page) = &mut interaction.input_page {
                         page.paste(&path)
                     } else {
-                        interaction.input.paste_image_path(&path);
+                        interaction.input.paste(&path);
                         true
                     }
                 }

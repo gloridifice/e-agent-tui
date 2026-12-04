@@ -385,7 +385,7 @@ pub(super) fn apply_terminal_route(
         }
         TerminalRoute::Paste { text } => {
             ui.mouse_selection.clear();
-            paste_text(ui.input, ui.input_page, &text, ui.config.paste_file_bytes);
+            paste_text(ui.input, ui.input_page, text, ui.config.paste_file_bytes);
         }
         TerminalRoute::ReadClipboard => {
             ui.mouse_selection.clear();
@@ -757,41 +757,19 @@ fn preview_paste_file(
     state: &Mutex<RuntimeState>,
     ui: &mut TerminalUiState<'_>,
 ) -> Vec<UiAction> {
-    use crate::{
-        input::PastePreview, PreviewContent, PreviewRef, PreviewRevealIntent, PreviewRevision,
-        PreviewTarget,
-    };
-    let (chip, source, reference) = match ui.input.paste_preview() {
-        Some(PastePreview::Ready(chip, reference)) => (chip, None, Some(reference)),
-        Some(PastePreview::Failed(chip, source)) => (chip, Some(source), None),
-        other => {
-            ui.notice.show(
-                tr(
-                    ui.config.language,
-                    if other.is_some() {
-                        "composer.file_wait"
-                    } else {
-                        "composer.file_no_chip"
-                    },
-                ),
-                now,
-            );
-            return Vec::new();
-        }
+    use crate::{PreviewRef, PreviewRevealIntent, PreviewRevision, PreviewTarget};
+    let Some((chip, reference)) = ui.input.paste_preview() else {
+        ui.notice
+            .show(tr(ui.config.language, "composer.file_no_chip"), now);
+        return Vec::new();
     };
     let mut app = state.lock().unwrap();
     let key = chip.preview_key();
-    let revision = PreviewRevision(0);
     let target = PreviewTarget {
         id: key.0.clone(),
-        reference: if let Some(source) = source {
-            PreviewRef::Inline {
-                key,
-                revision,
-                content: PreviewContent::PlainText(crate::input::paste_preview_text(&source)),
-            }
-        } else {
-            PreviewRef::Deferred { key, revision }
+        reference: PreviewRef::Deferred {
+            key,
+            revision: PreviewRevision(0),
         },
     };
     // Reread and verify on every explicit Preview request.
@@ -812,8 +790,7 @@ fn preview_paste_file(
         app.toggle_preview_fullscreen();
     }
     request
-        .zip(reference)
-        .map(|(request, reference)| {
+        .map(|request| {
             UiAction::PasteFile(crate::action::PasteEffect::Preview {
                 chip,
                 reference,
@@ -869,21 +846,14 @@ pub(super) fn apply_ordinary_key(
             ),
         )
     };
-    match ui
-        .config
-        .key_mapping
-        .resolve(ui.input.key_scope(idle), &key)
+    if ui.input.search.is_none()
+        && ui
+            .config
+            .key_mapping
+            .resolve(ui.input.key_scope(idle), &key)
+            == Some(Action::PreviewPasteFile)
     {
-        Some(Action::ConvertPasteFile) if ui.input.search.is_none() => {
-            if let Err(message) = ui.input.convert_paste_at_cursor() {
-                ui.notice.show(tr(ui.config.language, message), now);
-            }
-            return Vec::new();
-        }
-        Some(Action::PreviewPasteFile) if ui.input.search.is_none() => {
-            return preview_paste_file(size, now, state, ui);
-        }
-        _ => {}
+        return preview_paste_file(size, now, state, ui);
     }
     let defer_send = {
         let app = state.lock().unwrap();

@@ -1,30 +1,40 @@
-use e_agent::storage::{ArtifactId, Conversation, Error, Result};
+use e_agent::storage::{ArtifactId, Conversation, Error, Result as StorageResult};
 use e_tui::{
     action::PasteEffect,
-    input::{PastePublication, PasteRef, PasteSubmission, PasteWrite},
+    input::{PasteRef, PasteSubmission},
     EffectResult,
 };
+use std::io::Write;
 use tokio::task::JoinSet;
 
-pub(crate) fn apply_terminal_result(
-    result: EffectResult,
-    state: &std::sync::Mutex<e_tui::runtime::RuntimeState>,
-    ports: &mut impl e_tui::runtime::UiActionPorts,
-) -> bool {
-    use e_tui::runtime::RuntimeController;
-    let clipboard = matches!(
-        result,
-        EffectResult::ClipboardRead(Ok(e_tui::ClipboardPaste::Text(_)))
-    );
-    let changed = RuntimeController::apply_effect_result(result, state, ports.now());
-    if clipboard && changed {
-        if let Some(effect) = RuntimeController::take_clipboard_paste_effect(state) {
-            if let Some(failure) = ports.start_paste(effect) {
-                RuntimeController::apply_effect_result(failure, state, ports.now());
-            }
-        }
+pub(crate) async fn save_temp_paste(text: String) -> Result<String, String> {
+    const MAX_TEMP_PASTE_BYTES: usize = 8 * 1024 * 1024;
+    if text.len() > MAX_TEMP_PASTE_BYTES {
+        return Err("Paste exceeds 8 MiB".into());
     }
-    changed
+    tokio::task::spawn_blocking(move || {
+        let dir = std::path::absolute(std::env::temp_dir()).map_err(|error| error.to_string())?;
+        let mut file = tempfile::Builder::new()
+            .prefix("e-paste-")
+            .suffix(".txt")
+            .tempfile_in(dir)
+            .map_err(|error| error.to_string())?;
+        let path = file
+            .path()
+            .to_str()
+            .filter(|path| !path.chars().any(char::is_control))
+            .ok_or_else(|| "Temporary file path cannot be represented as text".to_owned())?;
+        // A leading slash in an unquoted Unix path would route to a command.
+        #[cfg(unix)]
+        let path = path.replace('\\', "\\\\");
+        let path = format!("\"{}\"", path.replace('"', "\\\""));
+        file.write_all(text.as_bytes())
+            .map_err(|error| error.to_string())?;
+        file.keep().map_err(|error| error.error.to_string())?;
+        Ok(path)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[derive(Default)]
@@ -50,10 +60,6 @@ impl ComposerArtifacts {
         }
         self.work.spawn(async move {
             match effect {
-                PasteEffect::Publish { write, .. } => EffectResult::PastePublished {
-                    chip: write.chip,
-                    publication: publish(&owner, write).await,
-                },
                 PasteEffect::Preview {
                     chip,
                     reference,
@@ -87,7 +93,7 @@ impl ComposerArtifacts {
     }
 }
 
-fn artifact(owner: &Conversation, reference: &PasteRef) -> Result<ArtifactId> {
+fn artifact(owner: &Conversation, reference: &PasteRef) -> StorageResult<ArtifactId> {
     if owner.id().as_str() != reference.conversation {
         return Err(Error::Conflict(
             "file is not owned by the open conversation",
@@ -96,43 +102,18 @@ fn artifact(owner: &Conversation, reference: &PasteRef) -> Result<ArtifactId> {
     ArtifactId::parse(&reference.artifact)
 }
 
-async fn publish(owner: &Conversation, write: PasteWrite) -> PastePublication {
-    let mut reference = write.retry;
-    let result = async {
-        let id = if let Some(retry) = &reference {
-            artifact(owner, retry)?
-        } else {
-            let id = ArtifactId::random()?;
-            reference = Some(PasteRef {
-                conversation: owner.id().as_str().into(),
-                artifact: id.as_str().into(),
-            });
-            id
-        };
-        owner.create_paste(id, write.text.to_string()).await
-    }
-    .await;
-    match result {
-        Ok(_) => PastePublication::Ready(reference.expect("committed paste has a reference")),
-        Err(error) => PastePublication::Failed {
-            reference,
-            error: error.to_string(),
-        },
-    }
-}
-
-async fn read(owner: &Conversation, reference: PasteRef) -> Result<String> {
+async fn read(owner: &Conversation, reference: PasteRef) -> StorageResult<String> {
     owner.read_artifact(artifact(owner, &reference)?).await
 }
 
-async fn check(owner: &Conversation, submission: &PasteSubmission) -> Result<()> {
+async fn check(owner: &Conversation, submission: &PasteSubmission) -> StorageResult<()> {
     resolve(owner, submission).await.map(|_| ())
 }
 
 pub(crate) async fn resolve(
     owner: &Conversation,
     submission: &PasteSubmission,
-) -> Result<(Vec<ArtifactId>, Vec<String>)> {
+) -> StorageResult<(Vec<ArtifactId>, Vec<String>)> {
     if submission.chips.len() > e_agent::storage::MAX_RECORD_ARTIFACTS {
         return Err(Error::Limit("input has too many paste references"));
     }
@@ -140,7 +121,7 @@ pub(crate) async fn resolve(
         .chips
         .iter()
         .map(|(_, reference)| artifact(owner, reference))
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<StorageResult<Vec<_>>>()?;
     let paths = owner.paste_paths(ids.clone()).await?;
     Ok((ids, paths))
 }

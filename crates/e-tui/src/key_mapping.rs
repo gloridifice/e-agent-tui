@@ -30,7 +30,6 @@ pub enum Action {
     PageDown,
     NewLine,
     Paste,
-    ConvertPasteFile,
     PreviewPasteFile,
     ClearOrQuit,
     CancelOrInterrupt,
@@ -424,6 +423,9 @@ impl KeyMapping {
                 } else {
                     format!("{prefix}.{name}")
                 };
+                if schema.is_some() && path == "message.convert_paste_file" {
+                    continue;
+                }
                 if let Some(table) = value.as_table() {
                     if !Scope::ALL.iter().any(|s| s.name() == path) {
                         return Err(format!("{path}: unknown scope"));

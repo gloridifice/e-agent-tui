@@ -65,14 +65,14 @@ pub enum ControllerAction {
 fn paste_text(
     input: &mut InputState,
     input_page: &mut Option<InputPageSession>,
-    text: &str,
+    text: String,
     threshold: usize,
 ) -> bool {
     if text.is_empty() {
         return false;
     }
     if let Some(page) = input_page {
-        page.paste(&crate::input::normalize_paste_text(text))
+        page.paste(&crate::input::normalize_paste_text(&text))
     } else {
         input.paste_composer(text, threshold);
         true
@@ -213,13 +213,9 @@ impl RuntimeController {
         }) {
             app.preview.select(None);
         }
-        if let Some(write) = ui.input.paste_write.take() {
-            effects.push(UiAction::PasteFile(crate::action::PasteEffect::Publish {
-                write,
-                draft_only: app.is_new_conversation(),
-            }));
-        }
-        if ui.input_page.is_none()
+        if let Some(text) = ui.input.temp_paste.take() {
+            effects.push(UiAction::SaveTempPaste(text));
+        } else if ui.input_page.is_none()
             && ui.approval.is_none()
             && !*ui.help_visible
             && app.reading.is_none()
@@ -298,14 +294,15 @@ impl RuntimeController {
         effect::apply_effect_result(result, state, now)
     }
 
-    pub fn take_clipboard_paste_effect(
-        state: &Mutex<RuntimeState>,
-    ) -> Option<crate::action::PasteEffect> {
-        let mut app = state.lock().unwrap();
-        Some(crate::action::PasteEffect::Publish {
-            write: app.interaction.input.paste_write.take()?,
-            draft_only: app.is_new_conversation(),
-        })
+    pub fn take_clipboard_paste_action(state: &Mutex<RuntimeState>) -> Option<UiAction> {
+        state
+            .lock()
+            .unwrap()
+            .interaction
+            .input
+            .temp_paste
+            .take()
+            .map(UiAction::SaveTempPaste)
     }
 
     pub fn dispatch_next_queued(state: &Mutex<RuntimeState>) -> Vec<UiAction> {

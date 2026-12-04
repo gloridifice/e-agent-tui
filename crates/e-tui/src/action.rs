@@ -6,7 +6,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     i18n::{tr_args, Language},
-    input::{PasteChipId, PastePublication, PasteRef, PasteSubmission, PasteWrite},
+    input::{PasteChipId, PasteRef, PasteSubmission},
     preview::{PreviewContent, PreviewKey, PreviewRequest, PreviewRequestId, PreviewRevision},
     Config, ThemeFile,
 };
@@ -62,10 +62,6 @@ pub fn clipboard_preview(text: &str, limit: usize) -> (String, bool) {
 
 #[derive(Debug, Clone)]
 pub enum PasteEffect {
-    Publish {
-        write: PasteWrite,
-        draft_only: bool,
-    },
     Preview {
         chip: PasteChipId,
         reference: PasteRef,
@@ -77,13 +73,6 @@ pub enum PasteEffect {
 impl PasteEffect {
     pub fn failed(self, error: String) -> EffectResult {
         match self {
-            Self::Publish { write, .. } => EffectResult::PastePublished {
-                chip: write.chip,
-                publication: PastePublication::Failed {
-                    reference: write.retry,
-                    error,
-                },
-            },
             Self::Preview { chip, request, .. } => EffectResult::PastePreviewed {
                 chip,
                 request,
@@ -99,10 +88,7 @@ impl PasteEffect {
 
 #[derive(Debug, Clone)]
 pub enum EffectResult {
-    PastePublished {
-        chip: PasteChipId,
-        publication: PastePublication,
-    },
+    TempPasteSaved(Result<String, String>),
     PastePreviewed {
         chip: PasteChipId,
         request: PreviewRequest,
@@ -158,6 +144,7 @@ pub enum DrawPriority {
 
 #[derive(Debug, Clone)]
 pub enum UiAction {
+    SaveTempPaste(String),
     PasteFile(PasteEffect),
     StartShell(crate::shell::ShellRequest),
     CancelShell(crate::display::DisplayId),

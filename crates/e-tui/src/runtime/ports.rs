@@ -22,6 +22,12 @@ pub trait AgentRequestPort {
 }
 
 pub trait UiActionPorts {
+    fn save_temp_paste(
+        &mut self,
+        _text: String,
+    ) -> impl Future<Output = Result<String, String>> + Send {
+        std::future::ready(Err("Temporary paste storage is unavailable".into()))
+    }
     fn start_paste(&mut self, effect: crate::action::PasteEffect) -> Option<crate::EffectResult> {
         Some(effect.failed("Application paste storage is unavailable".into()))
     }

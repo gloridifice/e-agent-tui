@@ -17,7 +17,6 @@ page_down = "pagedown"
 [message]
 new_line = "shift-enter"
 paste = "osmain-v"
-convert_paste_file = "f7"
 preview_paste_file = "f8"
 clear_or_quit = "ctrl-c"
 cancel_or_interrupt = "esc"

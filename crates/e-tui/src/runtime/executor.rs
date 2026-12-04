@@ -31,6 +31,9 @@ pub async fn execute_ui_actions(
     let mut execution = EffectExecution::default();
     for action in actions {
         match action {
+            UiAction::SaveTempPaste(text) => execution.completed.push(
+                EffectResult::TempPasteSaved(ports.save_temp_paste(text).await),
+            ),
             UiAction::PasteFile(effect) => {
                 execution.completed.extend(ports.start_paste(effect));
             }

@@ -1,9 +1,6 @@
 use std::{
     ops::Range,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use super::{char_to_byte, normalize_paste_text, AtomicBlockRange, InputState, IMAGE_MARKER};
@@ -35,31 +32,6 @@ pub struct PasteRef {
 }
 
 #[derive(Clone)]
-pub struct PasteWrite {
-    pub chip: PasteChipId,
-    pub retry: Option<PasteRef>,
-    pub text: Arc<str>,
-}
-
-impl std::fmt::Debug for PasteWrite {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PasteWrite")
-            .field("chip", &self.chip)
-            .field("bytes", &self.text.len())
-            .finish_non_exhaustive()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum PastePublication {
-    Ready(PasteRef),
-    Failed {
-        reference: Option<PasteRef>,
-        error: String,
-    },
-}
-
-#[derive(Clone)]
 pub(super) struct Span<T> {
     pub(super) range: Range<usize>,
     pub(super) value: T,
@@ -82,33 +54,18 @@ impl<T> AtomicBlockRange for Span<T> {
 pub(super) struct FileChip {
     pub(super) id: PasteChipId,
     bytes: usize,
-    pub(super) state: ChipState,
-}
-
-#[derive(Clone)]
-pub(super) enum ChipState {
-    Pending(Arc<str>),
-    Ready(PasteRef),
-    Failed {
-        source: Arc<str>,
-        reference: Option<PasteRef>,
-        error: String,
-    },
+    reference: PasteRef,
 }
 
 impl FileChip {
     pub(super) fn label(&self, language: Language) -> String {
-        let (key, name) = match &self.state {
-            ChipState::Pending(_) => ("composer.file_pending", "".into()),
-            ChipState::Ready(reference) => {
-                ("composer.file_ready", format!("{}.txt", reference.artifact))
-            }
-            ChipState::Failed { .. } => ("composer.file_failed", "".into()),
-        };
         tr_args(
             language,
-            key,
-            &[("bytes", self.bytes.to_string()), ("name", name)],
+            "composer.file_ready",
+            &[
+                ("bytes", self.bytes.to_string()),
+                ("name", format!("{}.txt", self.reference.artifact)),
+            ],
         )
     }
 }
@@ -116,19 +73,6 @@ impl FileChip {
 #[derive(Clone, Default)]
 pub(super) struct DraftFiles {
     pub(super) chips: Vec<Span<FileChip>>,
-    pub(super) pastes: Vec<Span<PasteOrigin>>,
-}
-
-#[derive(Clone)]
-pub(super) enum PasteOrigin {
-    Text(Option<Arc<str>>),
-    ImagePath,
-}
-
-pub(crate) enum PastePreview {
-    Ready(PasteChipId, PasteRef),
-    Failed(PasteChipId, Arc<str>),
-    Pending,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,9 +121,7 @@ impl InputState {
         }
         let mut files = Vec::new();
         for chip in &self.files.chips {
-            let ChipState::Ready(reference) = &chip.value.state else {
-                return Err("Finish saving or remove pending text files before quitting");
-            };
+            let reference = &chip.value.reference;
             if reference.conversation != owner {
                 return Err("Composer file belongs to another conversation");
             }
@@ -218,10 +160,10 @@ impl InputState {
                 value: FileChip {
                     id: PasteChipId::next(),
                     bytes: file.bytes,
-                    state: ChipState::Ready(PasteRef {
+                    reference: PasteRef {
                         conversation: owner.into(),
                         artifact: file.artifact,
-                    }),
+                    },
                 },
             });
         }
@@ -236,34 +178,19 @@ impl InputState {
         self.files.chips.is_empty() && self.prompt() == *prompt
     }
 
-    pub(crate) fn paste_composer(&mut self, raw: &str, threshold: usize) {
-        let eligible = !raw.is_empty() && self.search.is_none() && self.ordinary_file_draft() && {
-            let at = char_to_byte(&self.buf, self.cursor);
-            ordinary(&format!("{}{raw}{}", &self.buf[..at], &self.buf[at..]))
-        };
-        if eligible && threshold != 0 && raw.len() > threshold {
-            self.insert_file(Arc::from(raw));
+    pub(crate) fn paste_composer(&mut self, raw: String, threshold: usize) {
+        let to_file = threshold != 0
+            && raw.len() > threshold
+            && self.search.is_none()
+            && self.ordinary_file_draft()
+            && {
+                let at = char_to_byte(&self.buf, self.cursor);
+                ordinary(&format!("{}{raw}{}", &self.buf[..at], &self.buf[at..]))
+            };
+        if to_file {
+            self.temp_paste = Some(raw);
         } else {
-            let normalized = normalize_paste_text(raw);
-            let start = self.cursor;
-            self.paste(&normalized);
-            if eligible {
-                self.files.pastes.push(Span {
-                    range: start..self.cursor,
-                    value: PasteOrigin::Text((normalized != raw).then(|| Arc::from(raw))),
-                });
-            }
-        }
-    }
-
-    pub(crate) fn paste_image_path(&mut self, path: &str) {
-        let start = self.cursor;
-        self.paste(path);
-        if start != self.cursor {
-            self.files.pastes.push(Span {
-                range: start..self.cursor,
-                value: PasteOrigin::ImagePath,
-            });
+            self.paste(&normalize_paste_text(&raw));
         }
     }
 
@@ -271,97 +198,8 @@ impl InputState {
         ordinary(&self.buf)
     }
 
-    fn insert_file(&mut self, text: Arc<str>) {
-        let start = self.cursor;
-        self.shift_blocks_for_insert(start, 1);
-        self.buf
-            .insert(char_to_byte(&self.buf, start), IMAGE_MARKER);
-        self.cursor += 1;
-        self.suggest = None;
-        self.command_completion = None;
-        let id = PasteChipId::next();
-        self.files.chips.push(Span {
-            range: start..self.cursor,
-            value: FileChip {
-                id,
-                bytes: text.len(),
-                state: ChipState::Pending(text.clone()),
-            },
-        });
-        self.paste_write = Some(PasteWrite {
-            chip: id,
-            retry: None,
-            text,
-        });
-    }
-
-    pub(crate) fn convert_paste_at_cursor(&mut self) -> Result<(), &'static str> {
-        if !self.ordinary_file_draft() || self.search.is_some() || self.suggest.is_some() {
-            return Err("composer.file_ordinary_only");
-        }
-        let count = self.buf.chars().count();
-        let at = if self.cursor == 0 { 0 } else { self.cursor - 1 };
-        if let Some(chip) = self.files.chips.iter_mut().find(|c| c.range.contains(&at)) {
-            let ChipState::Failed {
-                source, reference, ..
-            } = &chip.value.state
-            else {
-                return Err("composer.file_already_selected");
-            };
-            self.paste_write = Some(PasteWrite {
-                chip: chip.value.id,
-                retry: reference.clone(),
-                text: source.clone(),
-            });
-            chip.value.state = ChipState::Pending(source.clone());
-            return Ok(());
-        }
-        let (range, exact) = if let Some(paste) = self
-            .files
-            .pastes
-            .iter()
-            .find(|span| span.range.contains(&at))
-        {
-            match &paste.value {
-                PasteOrigin::Text(exact) => (paste.range.clone(), exact.clone()),
-                PasteOrigin::ImagePath => return Err("composer.file_no_text"),
-            }
-        } else if let Some((start, end)) = self.block_ranges().find(|(s, e)| (*s..*e).contains(&at))
-        {
-            if self.image_blocks.iter().any(|b| b.start == start) {
-                return Err("composer.file_no_text");
-            }
-            (start..end, None)
-        } else {
-            let mut range = 0..count;
-            let spans = self
-                .block_ranges()
-                .chain(self.files.pastes.iter().map(|p| (p.start(), p.end())));
-            for (start, end) in spans {
-                if end <= at {
-                    range.start = range.start.max(end);
-                }
-                if start > at {
-                    range.end = range.end.min(start);
-                }
-            }
-            (range, None)
-        };
-        let text = exact.unwrap_or_else(|| {
-            Arc::from(
-                &self.buf[char_to_byte(&self.buf, range.start)..char_to_byte(&self.buf, range.end)],
-            )
-        });
-        if text.trim().is_empty() {
-            return Err("composer.file_no_text");
-        }
-        self.remove_range(range.start, range.end);
-        self.insert_file(text);
-        Ok(())
-    }
-
-    pub(crate) fn paste_preview(&self) -> Option<PastePreview> {
-        let (range, chip) = self
+    pub(crate) fn paste_preview(&self) -> Option<(PasteChipId, PasteRef)> {
+        let span = self
             .files
             .chips
             .iter()
@@ -371,35 +209,8 @@ impl InputState {
                     .chips
                     .iter()
                     .find(|span| span.start() == self.cursor)
-            })
-            .map(|span| (&span.range, &span.value))?;
-        debug_assert_eq!(range.len(), 1);
-        Some(match &chip.state {
-            ChipState::Ready(reference) => PastePreview::Ready(chip.id, reference.clone()),
-            ChipState::Failed { source, .. } => PastePreview::Failed(chip.id, source.clone()),
-            ChipState::Pending(_) => PastePreview::Pending,
-        })
-    }
-
-    /// Pending publication can still refer to a just-detached conversation.
-    pub fn paste_conversation_ids(&self) -> Option<Vec<String>> {
-        let mut conversations = Vec::new();
-        for chip in self.files.chips.iter().chain(&self.saved_files.chips) {
-            match &chip.value.state {
-                ChipState::Pending(_) => return None,
-                ChipState::Ready(reference)
-                | ChipState::Failed {
-                    reference: Some(reference),
-                    ..
-                } => {
-                    conversations.push(reference.conversation.clone());
-                }
-                ChipState::Failed {
-                    reference: None, ..
-                } => {}
-            }
-        }
-        Some(conversations)
+            })?;
+        Some((span.value.id, span.value.reference.clone()))
     }
 
     pub(crate) fn has_paste_chip(&self, id: PasteChipId) -> bool {
@@ -443,55 +254,25 @@ impl InputState {
     }
 
     pub(crate) fn owns_paste_submission(&self, submission: &PasteSubmission) -> bool {
-        self.ordinary_file_draft() && submission.chips.len() == self.files.chips.len()
-            && submission.chips.iter().all(|(id, reference)| self.files.chips.iter().any(|span| {
-                span.value.id == *id && matches!(&span.value.state, ChipState::Ready(current) if current == reference)
-            }))
-    }
-
-    pub(crate) fn complete_paste(
-        &mut self,
-        id: PasteChipId,
-        publication: PastePublication,
-    ) -> bool {
-        self.files
-            .chips
-            .iter_mut()
-            .chain(&mut self.saved_files.chips)
-            .find(|span| span.value.id == id)
-            .is_some_and(|span| {
-                let ChipState::Pending(source) = &span.value.state else {
-                    return false;
-                };
-                span.value.state = match publication {
-                    PastePublication::Ready(reference) => ChipState::Ready(reference),
-                    PastePublication::Failed { reference, error } => ChipState::Failed {
-                        source: source.clone(),
-                        reference,
-                        error,
-                    },
-                };
-                true
+        self.ordinary_file_draft()
+            && submission.chips.len() == self.files.chips.len()
+            && submission.chips.iter().all(|(id, reference)| {
+                self.files
+                    .chips
+                    .iter()
+                    .any(|span| span.value.id == *id && span.value.reference == *reference)
             })
     }
 
     pub(super) fn file_submission(&self) -> super::InputAction {
-        let mut spans: Vec<_> = self.files.chips.iter().collect();
-        spans.sort_by_key(|span| span.start());
-        let chips = spans
-            .into_iter()
-            .map(|span| match &span.value.state {
-                ChipState::Ready(reference) => Ok((span.value.id, reference.clone())),
-                ChipState::Pending(_) => Err(crate::i18n::tr(self.language, "composer.file_wait")),
-                ChipState::Failed { error, .. } => Err(tr_args(
-                    self.language,
-                    "composer.file_write_error",
-                    &[("error", error.clone())],
-                )),
-            })
-            .collect::<Result<Vec<_>, _>>();
         super::InputAction::FileDraft(if self.ordinary_file_draft() {
-            chips.map(|chips| PasteSubmission { chips })
+            let mut spans: Vec<_> = self.files.chips.iter().collect();
+            spans.sort_by_key(|span| span.start());
+            let chips = spans
+                .into_iter()
+                .map(|span| (span.value.id, span.value.reference.clone()))
+                .collect();
+            Ok(PasteSubmission { chips })
         } else {
             Err(crate::i18n::tr(
                 self.language,

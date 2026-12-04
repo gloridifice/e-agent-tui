@@ -20,10 +20,10 @@ tracy = ["e-tui/tracy"]
 [dependencies]
 e-runtime.workspace = true
 e-tui.workspace = true
-e-pi = { version = "=0.1.4", path = "../e-pi" }
-e-dsh = { version = "=0.1.4", path = "../e-dsh" }
-e-codex = { version = "=0.1.4", path = "../e-codex" }
-e-antigravity = { version = "=0.1.4", path = "../e-antigravity" }
+e-pi = { version = "=2.0.0", path = "../e-pi" }
+e-dsh = { version = "=2.0.0", path = "../e-dsh" }
+e-codex = { version = "=2.0.0", path = "../e-codex" }
+e-antigravity = { version = "=2.0.0", path = "../e-antigravity" }
 anyhow = "1"
 arboard = "3"
 chrono = { version = "0.4", default-features = false, features = ["std"] }

@@ -1002,7 +1002,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "e-agent"
-version = "0.1.4"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1033,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "e-antigravity"
-version = "0.1.4"
+version = "2.0.0"
 dependencies = [
  "base64",
  "e-runtime",
@@ -1046,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "e-codex"
-version = "0.1.4"
+version = "2.0.0"
 dependencies = [
  "e-runtime",
  "libc",
@@ -1058,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "e-dsh"
-version = "0.1.4"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1077,7 +1077,7 @@ dependencies = [
 
 [[package]]
 name = "e-pi"
-version = "0.1.4"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1092,7 +1092,7 @@ dependencies = [
 
 [[package]]
 name = "e-runtime"
-version = "0.1.4"
+version = "2.0.0"
 dependencies = [
  "pulldown-cmark",
  "serde",
@@ -1101,7 +1101,7 @@ dependencies = [
 
 [[package]]
 name = "e-tui"
-version = "0.1.4"
+version = "2.0.0"
 dependencies = [
  "crossterm",
  "dprint-plugin-typescript",

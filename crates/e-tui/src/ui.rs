@@ -189,6 +189,11 @@ pub fn render_with_cursor(
     .cursor
 }
 
+/// Exclude graphics from a region covered by an application-composed overlay.
+pub fn suppress_math_graphics(area: ratatui::layout::Rect) {
+    crate::math_graphics::suppress(area);
+}
+
 /// Ephemeral artifacts produced by one render attempt. The runner publishes
 /// `presentation` only after terminal submission succeeds.
 pub struct RenderOutput {
@@ -213,6 +218,8 @@ pub fn render_with_cursor_and_selection(
             .is_some_and(|view| view.resize_percent.is_some());
     let help_visible = overlays.help_visible;
     let review_open = overlays.approval.is_some_and(|card| card.review.is_some());
+    let suppress_images =
+        resizing || help_visible || review_open || state.mcp.is_some() || selection.is_dragging();
     let context = selection_context(
         state,
         overlays.input_page.as_deref(),
@@ -221,6 +228,7 @@ pub fn render_with_cursor_and_selection(
     );
     if !resizing && !review_open {
         if let Some(cursor) = committed.replay(frame.buffer_mut(), selection, context) {
+            suppress_math_graphics(frame.area());
             return RenderOutput {
                 cursor,
                 presentation: committed.clone(),
@@ -238,6 +246,9 @@ pub fn render_with_cursor_and_selection(
             .and_then(|view| view.main.or(view.preview))
             .unwrap_or(frame.area());
         overlay::render_toast(frame, area, toast, theme);
+    }
+    if suppress_images {
+        suppress_math_graphics(frame.area());
     }
     let pane_separator = if help_visible || review_open {
         None

@@ -101,6 +101,7 @@ pub(super) fn record_selection(
         let line = crate::wrap::LayoutLine {
             line: Line::from(layout.chunks[index].text.clone()),
             copy: layout.copy_rows[index].clone(),
+            math_image: None,
         };
         selection.push(inner.x, inner.y + row as u16, &line);
     }

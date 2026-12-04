@@ -38,6 +38,8 @@ thinking_display = "compact"
 thinking_lines = 2
 show_timestamps = false
 mermaid_enabled = true
+# Optional outer cell height/width for Herdr's Kitty fallback metrics (1.0..=4.0; 0.0 disables).
+herdr_fallback_cell_aspect = 0.0
 # Maximum visible Unicode graphemes per second in assistant messages.
 message_chars_per_second = 600
 # Maximum wrapped Preview display rows per second.

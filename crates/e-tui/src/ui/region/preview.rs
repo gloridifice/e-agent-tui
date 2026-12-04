@@ -91,7 +91,7 @@ pub fn render(
                 } else {
                     content_layout(content, theme, inner_width, config.language)
                 };
-                preview.store_copy_rows(layout.copy_rows);
+                preview.store_row_metadata(layout.copy_rows, layout.math_images);
                 preview.store_preview_layout(layout_key, layout.layout.clone());
                 layout.layout
             };
@@ -168,7 +168,7 @@ pub fn render(
         };
         visible_lines.extend(lines.into_iter().enumerate().skip(start).take(visible));
     }
-    let visible_lines = visible_lines
+    let mut visible_lines = visible_lines
         .into_iter()
         .map(|(source_index, line)| {
             let mut line = if nowrap_from.is_some_and(|start| source_index >= start) {
@@ -212,7 +212,11 @@ pub fn render(
     }
     let mut centered = Vec::with_capacity(usize::from(area.height));
     centered.extend(std::iter::repeat_n(Line::raw(""), top_padding));
-    centered.extend(visible_lines.into_iter().map(|(_, line)| line));
+    centered.extend(
+        visible_lines
+            .iter_mut()
+            .map(|(_, line)| std::mem::take(line)),
+    );
     frame.render_widget(
         Paragraph::new(centered).block(Block::default().padding(Padding::new(
             left_padding,
@@ -222,6 +226,40 @@ pub fn render(
         ))),
         area,
     );
+    if crate::math_graphics::enabled()
+        && matches!(preview.state, PreviewState::Ready(_))
+        && preview
+            .reveal
+            .as_ref()
+            .is_none_or(LineRevealTrack::is_complete)
+        && area.width > left_padding.saturating_add(right_padding)
+    {
+        let body = Rect::new(
+            area.x + left_padding,
+            area.y,
+            inner_width as u16,
+            area.height,
+        );
+        if let Some((first, _)) = visible_lines.first() {
+            let start = preview
+                .math_images()
+                .partition_point(|(row, _)| row < first);
+            for (source, image) in &preview.math_images()[start..] {
+                let Ok(index) = visible_lines.binary_search_by_key(source, |(row, _)| *row) else {
+                    break;
+                };
+                let last = usize::from(image.height) - 1;
+                if visible_lines
+                    .get(index + last)
+                    .is_some_and(|(row, _)| *row == source + last)
+                {
+                    if let Some(rect) = image.area(body, top_padding + index) {
+                        crate::math_graphics::offer(image, rect, frame.buffer_mut());
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn hash_value(value: &impl Hash) -> u64 {
@@ -253,6 +291,7 @@ fn preview_layout_key(
 struct ContentLayout {
     layout: PreviewLayout,
     copy_rows: Vec<CopyRow>,
+    math_images: Vec<(usize, crate::math_graphics::MathImage)>,
 }
 
 impl std::ops::Deref for ContentLayout {
@@ -285,10 +324,17 @@ fn content_layout(
             .map(Into::into)
             .collect(),
     };
+    let mut math_images = Vec::new();
     let (lines, copy_rows) = rows
         .into_iter()
         .flat_map(|row| row.wrap(width))
-        .map(|row| (row.line, row.copy))
+        .enumerate()
+        .map(|(index, row)| {
+            if let Some(image) = row.math_image {
+                math_images.push((index, image));
+            }
+            (row.line, row.copy)
+        })
         .unzip();
     ContentLayout {
         layout: PreviewLayout {
@@ -297,6 +343,7 @@ fn content_layout(
             nowrap_from: None,
         },
         copy_rows,
+        math_images,
     }
 }
 
@@ -327,6 +374,7 @@ fn sections_layout(
                 nowrap_from: Some(pinned_rows),
             },
             copy_rows,
+            math_images: Vec::new(),
         }
     } else {
         ContentLayout {
@@ -336,6 +384,7 @@ fn sections_layout(
                 nowrap_from: None,
             },
             copy_rows,
+            math_images: Vec::new(),
         }
     }
 }

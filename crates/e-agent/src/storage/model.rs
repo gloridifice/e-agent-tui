@@ -68,6 +68,7 @@ pub const MAX_SUMMARY_BYTES: usize = 16 * 1024;
 pub const MAX_RECORD_ARTIFACTS: usize = 32;
 pub const MAX_BINDINGS: usize = 64;
 pub const PAGE_SIZE: usize = 32;
+pub const DEFAULT_CONVERSATION_TITLE: &str = "Conversation";
 
 #[derive(Debug, Serialize)]
 pub struct ResumeSummary {
@@ -75,6 +76,13 @@ pub struct ResumeSummary {
     pub title: String,
     pub workspace: String,
     pub last_bound_agent: Option<String>,
+    pub activity_unix_ms: Option<i64>,
+}
+
+pub struct ResumePickerEntry {
+    pub id: ConversationId,
+    pub title: String,
+    pub workspace: String,
     pub activity_unix_ms: Option<i64>,
 }
 

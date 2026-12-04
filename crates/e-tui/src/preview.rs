@@ -321,6 +321,7 @@ struct PreviewLayoutCache {
     key: Option<PreviewLayoutKey>,
     layout: PreviewLayout,
     copy_rows: Vec<crate::wrap::CopyRow>,
+    math_images: Vec<(usize, crate::math_graphics::MathImage)>,
 }
 
 #[derive(Debug, Default)]
@@ -562,8 +563,17 @@ impl PreviewPaneState {
         &self.layout.copy_rows
     }
 
-    pub(crate) fn store_copy_rows(&mut self, rows: Vec<crate::wrap::CopyRow>) {
+    pub(crate) fn math_images(&self) -> &[(usize, crate::math_graphics::MathImage)] {
+        &self.layout.math_images
+    }
+
+    pub(crate) fn store_row_metadata(
+        &mut self,
+        rows: Vec<crate::wrap::CopyRow>,
+        images: Vec<(usize, crate::math_graphics::MathImage)>,
+    ) {
         self.layout.copy_rows = rows;
+        self.layout.math_images = images;
     }
 
     pub fn invalidate_layout(&mut self) {

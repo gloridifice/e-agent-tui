@@ -10,20 +10,30 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::runtime::ports::TerminalEventPort;
 
-#[cfg(not(windows))]
+use super::graphics::GraphicsProbe;
+
+#[cfg(not(any(unix, windows)))]
 use crossterm::event::EventStream;
-#[cfg(not(windows))]
+#[cfg(not(any(unix, windows)))]
 use futures_util::StreamExt;
 
 #[cfg(windows)]
 use {
-    super::vt::{NativeMods, Pending, VtInputParser, ESCAPE_TIMEOUT, SEQUENCE_TIMEOUT},
+    super::{
+        graphics::request_cell_pixels,
+        vt::{NativeMods, Pending, VtInputParser},
+    },
+    ratatui_image::FontSize,
     std::{io::Read, time::Duration},
-    tokio::time::Instant,
+    tokio::{sync::watch, time::Instant},
 };
 
 #[cfg(windows)]
 const RESIZE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+#[cfg(windows)]
+const CELL_QUERY_DEBOUNCE: Duration = Duration::from_millis(75);
+#[cfg(windows)]
+const CELL_REPLY_WINDOW: Duration = Duration::from_millis(250);
 #[cfg(windows)]
 const PASTE_SHORTCUT_POLL_INTERVAL: Duration = Duration::from_millis(8);
 #[cfg(windows)]
@@ -32,7 +42,9 @@ const PASTE_SHORTCUT_FALLBACK_DELAY: Duration = Duration::from_millis(75);
 const PASTE_SHORTCUT_DEDUP_WINDOW: Duration = Duration::from_millis(250);
 
 pub struct ProductionTerminalEvents {
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    unix: super::unix_probe::UnixEvents,
+    #[cfg(not(any(unix, windows)))]
     stream: EventStream,
     #[cfg(windows)]
     raw: WindowsRawInput,
@@ -42,8 +54,31 @@ impl ProductionTerminalEvents {
     #[cfg(not(windows))]
     pub fn new() -> Self {
         Self {
+            #[cfg(unix)]
+            unix: Default::default(),
+            #[cfg(not(any(unix, windows)))]
             stream: EventStream::new(),
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) async fn probe_graphics(&mut self) -> Option<GraphicsProbe> {
+        use super::graphics::BUDGET;
+        #[cfg(unix)]
+        if !self.unix.can_probe() {
+            return None;
+        }
+        let deadline = std::time::Instant::now() + BUDGET;
+        let probe = GraphicsProbe::start()?;
+        #[cfg(unix)]
+        return Some(self.unix.probe(probe, deadline));
+        #[cfg(windows)]
+        Some(self.raw.probe(probe, deadline.into()).await)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub(crate) async fn probe_graphics(&mut self) -> Option<GraphicsProbe> {
+        None
     }
 
     #[cfg(windows)]
@@ -51,6 +86,17 @@ impl ProductionTerminalEvents {
         Self {
             raw: WindowsRawInput::new(native_mods),
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn watch_cell_pixels(&mut self, font: FontSize) -> watch::Receiver<FontSize> {
+        let (tx, rx) = watch::channel(font);
+        self.raw.cell_pixels = Some(CellPixelRefresh {
+            tx,
+            refresh_at: None,
+            sent_at: None,
+        });
+        rx
     }
 }
 
@@ -70,7 +116,14 @@ impl TerminalEventPort for ProductionTerminalEvents {
             {
                 self.raw.next_event().await
             }
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            {
+                self.unix
+                    .next()
+                    .await
+                    .map(|result| result.map_err(|error| error.to_string()))
+            }
+            #[cfg(not(any(unix, windows)))]
             {
                 self.stream
                     .next()
@@ -144,13 +197,52 @@ impl PasteShortcutFallback {
 }
 
 #[cfg(windows)]
+struct CellPixelRefresh {
+    tx: watch::Sender<FontSize>,
+    refresh_at: Option<Instant>,
+    sent_at: Option<Instant>,
+}
+
+#[cfg(windows)]
+impl CellPixelRefresh {
+    fn resized(&mut self) {
+        self.refresh_at = Some(Instant::now() + CELL_QUERY_DEBOUNCE);
+    }
+
+    fn query_at(&self) -> Option<Instant> {
+        self.refresh_at.map(|at| {
+            self.sent_at
+                .map_or(at, |sent| at.max(sent + CELL_REPLY_WINDOW))
+        })
+    }
+
+    fn query(&mut self) {
+        // No retry on timeout: only a subsequent resize can schedule a query.
+        self.refresh_at = None;
+        let sent = Instant::now();
+        self.sent_at = request_cell_pixels().ok().map(|()| sent);
+    }
+
+    fn reply(&mut self, font: FontSize, received: Instant) {
+        if self
+            .sent_at
+            .is_some_and(|sent| (sent..=sent + CELL_REPLY_WINDOW).contains(&received))
+        {
+            self.sent_at = None;
+            let _ = self.tx.send(font);
+        }
+    }
+}
+
+#[cfg(windows)]
 struct WindowsRawInput {
-    rx: tokio::sync::mpsc::UnboundedReceiver<InputChunk>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<(InputChunk, Instant)>,
     resize_rx: tokio::sync::watch::Receiver<(u16, u16)>,
     paste_shortcut_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
     parser: VtInputParser,
     pending_deadline: Option<(Pending, Instant)>,
     paste_fallback: PasteShortcutFallback,
+    cell_pixels: Option<CellPixelRefresh>,
 }
 
 #[cfg(windows)]
@@ -226,11 +318,12 @@ impl WindowsRawInput {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        let received = Instant::now();
                         let chunk = InputChunk {
                             bytes: buf[..n].to_vec(),
                             mods: native_mods(),
                         };
-                        if tx.send(chunk).is_err() {
+                        if tx.send((chunk, received)).is_err() {
                             break;
                         }
                     }
@@ -244,6 +337,7 @@ impl WindowsRawInput {
             parser: VtInputParser::new(Box::new(native_mods)),
             pending_deadline: None,
             paste_fallback: PasteShortcutFallback::new(),
+            cell_pixels: None,
         }
     }
 
@@ -257,14 +351,35 @@ impl WindowsRawInput {
             .pending_deadline
             .is_none_or(|(armed, _)| armed != pending)
         {
-            let delay = match pending {
-                Pending::Escape => ESCAPE_TIMEOUT,
-                Pending::Sequence => SEQUENCE_TIMEOUT,
-                Pending::None => unreachable!("handled above"),
-            };
+            let delay = pending.timeout().expect("nonempty pending sequence");
             self.pending_deadline = Some((pending, Instant::now() + delay));
         }
         self.pending_deadline.map(|(_, deadline)| deadline)
+    }
+
+    async fn probe(&mut self, probe: GraphicsProbe, deadline: Instant) -> GraphicsProbe {
+        self.parser.begin_probe(probe);
+        let mut bytes = 0;
+        while Instant::now() < deadline
+            && bytes < super::graphics::MAX_PROBE_BYTES
+            && self.parser.collecting_probe()
+        {
+            let wait_until = self.pending_timeout().map_or(deadline, |d| d.min(deadline));
+            match tokio::time::timeout_at(wait_until, self.rx.recv()).await {
+                Ok(Some((chunk, _))) => {
+                    bytes += chunk.bytes.len();
+                    self.pending_deadline = None;
+                    self.paste_fallback.raw_input(&chunk, Instant::now());
+                    self.parser.feed_with_native_mods(&chunk.bytes, chunk.mods);
+                }
+                Err(_) if wait_until < deadline => {
+                    self.pending_deadline = None;
+                    self.parser.flush_timeout();
+                }
+                _ => break,
+            }
+        }
+        self.parser.finish_probe()
     }
 
     async fn next_event(&mut self) -> Option<Result<Event, String>> {
@@ -275,13 +390,26 @@ impl WindowsRawInput {
             }
             let deadline = self.pending_timeout();
             let paste_deadline = self.paste_fallback.pending_deadline;
+            let query_at = self
+                .cell_pixels
+                .as_ref()
+                .filter(|_| self.parser.between_sequences())
+                .and_then(CellPixelRefresh::query_at);
             tokio::select! {
                 chunk = self.rx.recv() => {
                     match chunk {
-                        Some(chunk) => {
+                        Some((chunk, received)) => {
                             self.pending_deadline = None;
-                            self.paste_fallback.raw_input(&chunk, Instant::now());
                             self.parser.feed_with_native_mods(&chunk.bytes, chunk.mods);
+                            // A metrics report is not evidence of a terminal-delivered paste.
+                            if self.cell_pixels.is_none() || self.parser.has_user_input() {
+                                self.paste_fallback.raw_input(&chunk, Instant::now());
+                            }
+                            if let (Some(font), Some(refresh)) =
+                                (self.parser.take_cell_pixels(), &mut self.cell_pixels)
+                            {
+                                refresh.reply(font, received);
+                            }
                         }
                         None => return None,
                     }
@@ -296,7 +424,13 @@ impl WindowsRawInput {
                         return None;
                     }
                     let (columns, rows) = *self.resize_rx.borrow_and_update();
+                    if let Some(refresh) = &mut self.cell_pixels {
+                        refresh.resized();
+                    }
                     return Some(Ok(Event::Resize(columns, rows)));
+                }
+                _ = tokio::time::sleep_until(query_at.unwrap_or_else(Instant::now)), if query_at.is_some() => {
+                    self.cell_pixels.as_mut().expect("scheduled cell query").query();
                 }
                 _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
                     self.pending_deadline = None;

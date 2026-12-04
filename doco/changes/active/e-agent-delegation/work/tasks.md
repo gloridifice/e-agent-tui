@@ -41,6 +41,10 @@ Other parent/target pairs, model or effort overrides, scoped artifact references
 
 ## Composer task strip
 
+- [x] 5.3 Remove routine application-task notices from the conversation.
+  - Acceptance: preserve the [status strip and interaction contract](../../../../specs/presentation.md#screen-and-copy), explicit task inspection, and parent result delivery.
+  - Verification: reviewed manual and bridge launch, interaction, settlement and receipt paths; `cargo check --offline --locked -p e-agent --bin eagent` passed. Not exercised with a live provider.
+
 - [x] 5.1 Show named application tasks in the owning pane.
   - Acceptance: [status strip contract](../../../../specs/presentation.md#screen-and-copy).
   - Verification: Windows ConPTY smoke with existing scripted workers showed concurrent <code>/delegate --label</code> entries and their automatic expiry after settlement. Existing delegation guidance tests, Pi companion syntax, the locked offline build, and workspace formatting and Clippy passed. Managed tool calls were checked at the schema and source level, not through a live model.

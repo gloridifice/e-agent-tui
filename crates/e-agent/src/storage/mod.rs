@@ -86,6 +86,10 @@ impl Store {
         self.request(|db| db.recent()).await
     }
 
+    pub async fn recent_for_picker(&self) -> Result<Vec<ResumePickerEntry>> {
+        self.request(|db| db.recent_for_picker()).await
+    }
+
     pub async fn list(&self, after: Option<ConversationId>) -> Result<Vec<ConversationInfo>> {
         self.request(move |db| db.conversations(after)).await
     }

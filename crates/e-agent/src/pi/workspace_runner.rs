@@ -1300,7 +1300,8 @@ impl Conversation {
         };
         if let Some(action) = task_action.filter(|_| self.local.is_some()) {
             match self.app_task_command(action, options, config).await {
-                Ok(message) => self.state.lock().unwrap().push_system_message(message),
+                Ok(Some(message)) => self.state.lock().unwrap().push_system_message(message),
+                Ok(None) => {}
                 Err(error) => self.error(error.to_string()),
             }
         }
@@ -1638,8 +1639,8 @@ pub(super) async fn run_frontend(
     mut config: Config,
     state_dir: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let mut phases =
-        e_tui::profile::PhaseTimers::new(std::env::var("DSH_TUI_TIMING").as_deref() == Ok("1"));
+    let timing_enabled = std::env::var("DSH_TUI_TIMING").as_deref() == Ok("1");
+    let mut phases = e_tui::profile::PhaseTimers::new(timing_enabled);
     #[allow(unused_variables)]
     let _tracy = e_tui::profile::start_tracy(std::env::var("DSH_TUI_TRACY").as_deref() == Ok("1"));
     let mut themes = crate::pi::effects::load_themes(&crate::pi::config::themes_dir());
@@ -1675,6 +1676,11 @@ pub(super) async fn run_frontend(
     #[cfg(not(windows))]
     let mut events = ProductionTerminalEvents::new();
     phases.mark("terminal setup");
+    terminal
+        .negotiate_math_graphics(&mut events, timing_enabled)
+        .await;
+    terminal.set_herdr_fallback_cell_aspect(config.herdr_fallback_cell_aspect);
+    phases.mark("math graphics negotiation");
 
     let mut frame_metrics = e_tui::profile::FrameMetrics::new(
         std::env::var("DSHE_FRAME_TIMING").as_deref() == Ok("1"),
@@ -1855,6 +1861,8 @@ pub(super) async fn run_frontend(
                     None => break 'running,
                 };
                 if let Event::Resize(width, height) = &event {
+                    #[cfg(unix)]
+                    terminal.refresh_math_cell_pixels(*width, *height);
                     area = Rect::new(0, 0, *width, *height);
                     size = TerminalSize { width: *width, height: *height };
                 }
@@ -1929,6 +1937,9 @@ pub(super) async fn run_frontend(
                 }
                 scheduler.request(DirtyReason::Interactive, Instant::now());
             }
+            _ = terminal.wait_for_math_metric_change() => {
+                scheduler.request(DirtyReason::Interactive, Instant::now());
+            }
             _ = wait_for_deadline(deadline) => {
                 update_started = Some(Instant::now());
                 let now = Instant::now();
@@ -1965,6 +1976,9 @@ pub(super) async fn run_frontend(
             }
         }
         if config_changed {
+            if terminal.set_herdr_fallback_cell_aspect(config.herdr_fallback_cell_aspect) {
+                scheduler.request(DirtyReason::Interactive, Instant::now());
+            }
             for slot in &mut conversations {
                 if let Some(aliases) = &mut slot.model_aliases {
                     if let Err(error) = aliases
@@ -2370,6 +2384,7 @@ pub(super) async fn run_frontend(
                 let area = frame.area();
                 allocate(&mut workspace, &mut conversations, area, &config);
                 let mut cursor = None;
+                let mut selecting = false;
                 let focused_modal = conversations
                     .iter()
                     .find(|slot| slot.id == workspace.focused())
@@ -2393,6 +2408,7 @@ pub(super) async fn run_frontend(
                             continue;
                         }
                         let mut interaction = std::mem::take(&mut state.interaction);
+                        selecting |= interaction.mouse_selection.is_dragging();
                         let background_mcp = if focused { None } else { state.mcp.take() };
                         if focused_modal {
                             state.viewport = None;
@@ -2437,6 +2453,9 @@ pub(super) async fn run_frontend(
                         sample.preview_materialized_rows += work.materialized_rows;
                     }
                 }
+                if selecting {
+                    e_tui::ui::suppress_math_graphics(area);
+                }
                 if confirming.is_some() {
                     use ratatui::widgets::{Block, Borders, Clear, Paragraph};
                     let rect = Rect::new(
@@ -2445,6 +2464,7 @@ pub(super) async fn run_frontend(
                         area.width.min(58),
                         3.min(area.height),
                     );
+                    e_tui::ui::suppress_math_graphics(rect);
                     frame.render_widget(Clear, rect);
                     frame.render_widget(
                         Paragraph::new("Stop and close this busy conversation? [y/N]")

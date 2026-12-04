@@ -123,6 +123,7 @@ pub(super) fn render_transcript_impl(
     scroll.offset = start;
     let end = start.saturating_add(available).min(len);
     let (mut base_index, _) = state.render.transcript_cache.layout.locate(start);
+    let first_base = base_index;
     let mut display: Vec<Line<'static>> = Vec::with_capacity(available);
     let visual_row_offset = usize::from(show_hint);
     let mut reading_rail_rows = Vec::new();
@@ -197,6 +198,23 @@ pub(super) fn render_transcript_impl(
     display.truncate(content_height);
     let paragraph = Paragraph::new(Text::from(display)).style(Style::default().fg(theme.fg));
     frame.render_widget(paragraph, area);
+    if crate::math_graphics::enabled() && first_base < base_index {
+        let body = ratatui::layout::Rect::new(area.x, area.y, area.width, content_height as u16);
+        let cache = &state.render.transcript_cache;
+        for (&base, image) in cache.math_images.range(first_base..base_index) {
+            let first = cache.layout.prefix[base];
+            let height = usize::from(image.height);
+            if first < start
+                || first + height > end
+                || cache.layout.prefix.get(base + height) != Some(&(first + height))
+            {
+                continue;
+            }
+            if let Some(rect) = image.area(body, first - start + visual_row_offset) {
+                crate::math_graphics::offer(image, rect, frame.buffer_mut());
+            }
+        }
+    }
     if let Some(line) = attached.filter(|_| bottom_y > 0) {
         frame.render_widget(
             Paragraph::new(line.line),

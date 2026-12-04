@@ -1,4 +1,4 @@
-//! Bounded, fallible LaTeX parsing with character-grid layout only.
+//! Bounded LaTeX parsing and shared character-grid geometry.
 
 use pulldown_latex::{
     event::{
@@ -38,11 +38,39 @@ pub(super) fn render_display(
         super::SoftBreak::NewLine,
         &options.link_tags,
     );
-    let mut lines = Vec::new();
+    let render_row = |line, copy, math_image| super::RenderLine {
+        line,
+        unit,
+        raw_line: None,
+        atomic: true,
+        fill: false,
+        code_body: false,
+        copy,
+        math_image,
+    };
     for (event, range) in source.events() {
         if let MdEvent::DisplayMath(formula) = event {
-            lines.extend(builder.take_lines());
-            let rendered = render(&formula, true).map(|block| block.to_string());
+            out.extend(
+                builder
+                    .take_lines()
+                    .into_iter()
+                    .map(|line| render_row(line, None, None)),
+            );
+            let block = render(&formula, true);
+            let mut margin = 0;
+            let mut image = None;
+            if let Some((block, width)) = block.as_ref().zip(options.content_width) {
+                if block.width() <= width {
+                    margin = crate::math_graphics::left_margin(width, block.width());
+                    image = Some(crate::math_graphics::MathImage {
+                        source: std::sync::Arc::from(formula.as_ref()),
+                        width: block.width() as u16,
+                        height: block.height() as u16,
+                        foreground: theme.markdown.text.fg,
+                    });
+                }
+            }
+            let rendered = block.map(|block| block.to_string());
             let text = rendered.as_deref().unwrap_or(&raw[range]);
             for row in text.lines() {
                 let mut line = Line::from(Span::styled(
@@ -59,22 +87,25 @@ pub(super) fn render_display(
                         line = crate::wrap::clip_line(line, width);
                     }
                 }
-                lines.push(line);
+                let copy = (margin != 0).then(|| crate::wrap::CopyRow {
+                    content: margin..margin + line.width(),
+                    join_before: None,
+                });
+                if margin != 0 {
+                    line.spans.insert(0, Span::raw(" ".repeat(margin)));
+                }
+                out.push(render_row(line, copy, image.take()));
             }
         } else if !matches!(event, MdEvent::SoftBreak | MdEvent::HardBreak) || !builder.is_empty() {
             builder.push_event(&event, &raw[range]);
         }
     }
-    lines.extend(builder.take_lines());
-    out.extend(lines.into_iter().map(|line| super::RenderLine {
-        line,
-        unit,
-        raw_line: None,
-        atomic: true,
-        fill: false,
-        code_body: false,
-        copy: None,
-    }));
+    out.extend(
+        builder
+            .take_lines()
+            .into_iter()
+            .map(|line| render_row(line, None, None)),
+    );
     true
 }
 

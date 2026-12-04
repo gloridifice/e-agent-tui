@@ -114,44 +114,30 @@ impl Conversation {
         action: AppTaskAction,
         options: &LaunchOptions,
         config: &Config,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<Option<String>> {
         match action {
             AppTaskAction::Delegate { agent, prompt } => {
                 let parent = self.task_parent(None)?;
                 let id = TaskId::random()?;
                 let (target, prompt) = TargetOptions::from_command(&prompt)?;
-                let (result, _) = self
-                    .start_task(
-                        options,
-                        config,
-                        &parent,
-                        id.clone(),
-                        (&agent, target),
-                        prompt.into(),
-                    )
-                    .await?;
-                Ok(format!(
-                    "{} Started in {}",
-                    delegation::label(&id, &agent),
-                    result["workspace"].as_str().unwrap_or_default()
-                ))
+                self.start_task(
+                    options,
+                    config,
+                    &parent,
+                    id,
+                    (&agent, target),
+                    prompt.into(),
+                )
+                .await?;
+                Ok(None)
             }
             AppTaskAction::Cancel(id) => {
                 let lease = self.local().lease.clone();
                 let task = delegation::lookup(&lease, &id).await?;
-                let result = self.delegation.cancel(&lease, &task).await?;
-                let state = result["status"].as_str().unwrap_or_default();
-                let state = if state == "cancellation_requested" {
-                    "Cancellation requested; waiting for child settlement"
-                } else {
-                    state
-                };
-                Ok(format!(
-                    "{} {state}",
-                    delegation::label(&task.id, &task.target_agent)
-                ))
+                self.delegation.cancel(&lease, &task).await?;
+                Ok(None)
             }
-            action => self.local().task_command(action).await,
+            action => self.local().task_command(action).await.map(Some),
         }
     }
 
@@ -163,7 +149,7 @@ impl Conversation {
         id: TaskId,
         (agent, target): (&str, TargetOptions),
         prompt: String,
-    ) -> anyhow::Result<(Value, bool)> {
+    ) -> anyhow::Result<Value> {
         let label = match target.label {
             Some(label) => {
                 anyhow::ensure!(
@@ -241,7 +227,7 @@ impl Conversation {
                 .session
                 .start_app_task(id.as_str().into(), label);
         }
-        Ok((result, started))
+        Ok(result)
     }
 
     pub(super) async fn bridge_request(
@@ -351,20 +337,9 @@ impl Conversation {
                     model,
                     reasoning_effort,
                 };
-                let (result, started) = self
-                    .start_task(
-                        options,
-                        config,
-                        parent,
-                        id.clone(),
-                        (&agent, target),
-                        prompt,
-                    )
-                    .await?;
-                if started {
-                    self.task_notice(&id, &agent, "Started");
-                }
-                return Ok(result);
+                return self
+                    .start_task(options, config, parent, id, (&agent, target), prompt)
+                    .await;
             }
             Action::Status { ref task_id }
             | Action::Cancel { ref task_id }
@@ -382,7 +357,6 @@ impl Conversation {
             Action::Cancel { .. } => self.delegation.cancel(&lease, &task).await,
             Action::Receipt { receipt, .. } => {
                 self.delegation.receipt(&lease, &task, &receipt).await?;
-                self.task_notice(&task.id, &task.target_agent, "Result received by Pi");
                 if let Err(error) = self.delegation.offer(&lease, parent).await {
                     self.error(format!("Application task delivery failed: {error}"));
                 }
@@ -406,7 +380,12 @@ impl Conversation {
                                     | TaskChildState::Failed
                                     | TaskChildState::Cancelled
                             );
-                        self.task_notice(&id, agent.name(), state.as_str());
+                        if state == TaskChildState::Uncertain {
+                            self.error(format!(
+                                "{} Child settlement could not be confirmed. Inspect /tasks.",
+                                delegation::label(&id, agent.name())
+                            ));
+                        }
                     }
                     Err(error) => self.error(format!(
                         "{} Child outcome could not be saved: {error}",
@@ -420,14 +399,7 @@ impl Conversation {
                 }
                 self.error(format!("Application task worker stopped: {error}. Reopen the conversation to reconcile its ledger."));
             }
-            Progress::Interaction(event) => {
-                if let Some((id, message)) = self.delegation.interact(*event) {
-                    self.state
-                        .lock()
-                        .unwrap()
-                        .push_system_message(format!("[App Task {}] {message}", &id.as_str()[..8]));
-                }
-            }
+            Progress::Interaction(event) => self.delegation.interact(*event),
             Progress::RetryChanged => {
                 self.delegation
                     .sync_retry_status(&mut self.state.lock().unwrap());
@@ -571,27 +543,14 @@ impl Conversation {
         if let Err(error) = self
             .local()
             .lease
-            .transition_task_delivery(delivery.id.clone(), TaskDeliveryState::Delivered, state)
+            .transition_task_delivery(delivery.id, TaskDeliveryState::Delivered, state)
             .await
         {
             self.error(format!(
                 "Could not reconcile application task delivery: {error}"
             ));
-        } else if consumed {
-            self.state.lock().unwrap().push_system_message(format!(
-                "[App Task {}] Result received by {}",
-                &delivery.id.as_str()[..8],
-                self.frontend.label()
-            ));
-        } else {
+        } else if !consumed {
             self.error("The parent did not confirm an application task result. Inspect /tasks; results are not replayed.");
         }
-    }
-
-    fn task_notice(&self, id: &TaskId, agent: &str, message: &str) {
-        self.state
-            .lock()
-            .unwrap()
-            .push_system_message(format!("{} {message}", delegation::label(id, agent)));
     }
 }

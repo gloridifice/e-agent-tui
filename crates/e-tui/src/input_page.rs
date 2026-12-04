@@ -44,7 +44,7 @@ pub struct ThemePage {
 
 #[path = "input_page/catalog.rs"]
 mod catalog_pages;
-pub use catalog_pages::{EffortPage, ModelPage, ResumePage};
+pub use catalog_pages::{ApplicationResumeRow, EffortPage, ModelPage, ResumePage};
 #[path = "input_page/picker.rs"]
 pub(crate) mod picker;
 pub use picker::ModelPicker;

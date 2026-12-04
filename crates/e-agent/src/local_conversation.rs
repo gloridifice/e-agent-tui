@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use e_agent::storage::{
-    Conversation, ConversationId, GitCheckout, LocalRecord, RecordContent, Store, TaskId, Watermark,
+    Conversation, ConversationId, GitCheckout, LocalRecord, RecordContent, Store, TaskId,
+    Watermark, DEFAULT_CONVERSATION_TITLE,
 };
 
 use crate::worktrees;
@@ -69,7 +70,7 @@ impl LocalConversation {
                     .create_in_project(
                         ConversationId::random()?,
                         cwd,
-                        "Conversation".into(),
+                        DEFAULT_CONVERSATION_TITLE.into(),
                         checkout,
                     )
                     .await?

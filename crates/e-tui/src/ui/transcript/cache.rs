@@ -73,6 +73,7 @@ pub(super) fn rebuild_transcript_cache(state: &mut TuiApp, width: usize) {
     let _zone = crate::tracy_zone!("transcript rebuild");
     let mut base = Vec::new();
     let mut copy_rows = Vec::new();
+    let mut math_images = std::collections::BTreeMap::new();
     let mut ranges = vec![None; state.transcript.len()];
     let nodes = state.transcript.nodes();
     let presentations = transcript_presentations(state);
@@ -86,6 +87,9 @@ pub(super) fn rebuild_transcript_cache(state: &mut TuiApp, width: usize) {
         let lines = presentation_lines(item, presentation, state, width);
         let line_count = lines.len();
         for row in lines {
+            if let Some(image) = row.math_image {
+                math_images.insert(base.len(), image);
+            }
             base.push(row.line);
             copy_rows.push(row.copy);
         }
@@ -117,6 +121,7 @@ pub(super) fn rebuild_transcript_cache(state: &mut TuiApp, width: usize) {
     let cache = &mut state.render.transcript_cache;
     cache.lines = base;
     cache.copy_rows = copy_rows;
+    cache.math_images = math_images;
     cache.message_ranges = ranges;
     cache.activity_fold_hidden_counts = fold_hidden_counts;
     cache.valid = true;
@@ -163,6 +168,7 @@ pub(super) fn refresh_transcript_cache(state: &mut TuiApp, width: usize) {
         let nodes = state.transcript.nodes();
         let mut suffix_lines = Vec::new();
         let mut suffix_copy = Vec::new();
+        let mut suffix_images = Vec::new();
         let mut ranges = Vec::new();
         for (index, node) in nodes.iter().enumerate().skip(suffix_index) {
             let presentation = cached_node_presentation(&state.render.transcript_cache, index);
@@ -174,6 +180,9 @@ pub(super) fn refresh_transcript_cache(state: &mut TuiApp, width: usize) {
             let lines = presentation_lines(&node.item, presentation, state, width);
             let line_count = lines.len();
             for row in lines {
+                if let Some(image) = row.math_image {
+                    suffix_images.push((keep + suffix_lines.len(), image));
+                }
                 suffix_lines.push(row.line);
                 suffix_copy.push(row.copy);
             }
@@ -210,6 +219,8 @@ pub(super) fn refresh_transcript_cache(state: &mut TuiApp, width: usize) {
         cache.lines.extend(suffix_lines);
         cache.copy_rows.truncate(keep);
         cache.copy_rows.extend(suffix_copy);
+        cache.math_images.split_off(&keep);
+        cache.math_images.extend(suffix_images);
         cache.message_ranges.resize(transcript_len, None);
         for (index, range) in ranges {
             cache.message_ranges[index] = range;
@@ -268,7 +279,13 @@ pub(super) fn refresh_transcript_cache(state: &mut TuiApp, width: usize) {
             let cache = &mut state.render.transcript_cache;
             for (offset, row) in lines.into_iter().enumerate() {
                 cache.lines[range.start + offset] = row.line;
-                cache.copy_rows[range.start + offset] = row.copy;
+                let index = range.start + offset;
+                cache.copy_rows[index] = row.copy;
+                if let Some(image) = row.math_image {
+                    cache.math_images.insert(index, image);
+                } else {
+                    cache.math_images.remove(&index);
+                }
             }
             applied += 1;
         }

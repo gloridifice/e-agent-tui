@@ -23,6 +23,8 @@ use std::{collections::VecDeque, time::Duration};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
+use super::graphics::{ControlReply, GraphicsProbe};
+
 /// Native terminal context sampled by the Windows raw-input source.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NativeMods {
@@ -67,8 +69,23 @@ enum EscapeOutcome {
     Dropped,
 }
 
+impl Pending {
+    pub(super) fn timeout(self) -> Option<Duration> {
+        match self {
+            Self::None => None,
+            Self::Escape => Some(ESCAPE_TIMEOUT),
+            Self::Sequence => Some(SEQUENCE_TIMEOUT),
+        }
+    }
+}
+
 pub struct VtInputParser {
     buf: Vec<u8>,
+    probe: Option<GraphicsProbe>,
+    #[cfg(windows)]
+    cell_pixels: Option<ratatui_image::FontSize>,
+    filter_probe_replies: bool,
+    reply: Option<(ControlReply, bool)>,
     in_paste: bool,
     out: VecDeque<Event>,
     native_mods: Box<dyn Fn() -> NativeMods + Send>,
@@ -82,11 +99,29 @@ impl VtInputParser {
     pub fn new(native_mods: Box<dyn Fn() -> NativeMods + Send>) -> Self {
         Self {
             buf: Vec::new(),
+            probe: None,
+            #[cfg(windows)]
+            cell_pixels: None,
+            filter_probe_replies: false,
+            reply: None,
             in_paste: false,
             out: VecDeque::new(),
             native_mods,
             feed_mods: None,
         }
+    }
+
+    pub(super) fn begin_probe(&mut self, probe: GraphicsProbe) {
+        self.probe = Some(probe);
+        self.filter_probe_replies = true;
+    }
+
+    pub(super) fn collecting_probe(&self) -> bool {
+        self.probe.is_some_and(|probe| !probe.done())
+    }
+
+    pub(super) fn finish_probe(&mut self) -> GraphicsProbe {
+        self.probe.take().expect("active graphics probe")
     }
 
     /// Feed a raw byte chunk; reads may split sequences anywhere.
@@ -131,6 +166,9 @@ impl VtInputParser {
         if self.in_paste {
             return Pending::None;
         }
+        if self.reply.is_some() {
+            return Pending::Sequence;
+        }
         if self.buf == b"\x1b" {
             return Pending::Escape;
         }
@@ -138,6 +176,21 @@ impl VtInputParser {
             return Pending::Sequence;
         }
         Pending::None
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(super) fn between_sequences(&self) -> bool {
+        self.buf.is_empty() && self.reply.is_none() && !self.in_paste
+    }
+
+    #[cfg(windows)]
+    pub(super) fn has_user_input(&self) -> bool {
+        self.in_paste || !self.out.is_empty()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn take_cell_pixels(&mut self) -> Option<ratatui_image::FontSize> {
+        self.cell_pixels.take()
     }
 
     /// Apply the timeout decision: a lone `ESC` becomes Escape; an incomplete
@@ -149,13 +202,35 @@ impl VtInputParser {
                 self.out
                     .push_back(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
             }
-            Pending::Sequence => self.buf.clear(),
+            Pending::Sequence => {
+                if self.reply.take().is_none()
+                    && self.filter_probe_replies
+                    && self
+                        .buf
+                        .get(1)
+                        .copied()
+                        .and_then(ControlReply::from_introducer)
+                        .is_some()
+                {
+                    self.emit_alt(self.buf[1]);
+                    self.buf.drain(..2);
+                    self.drain();
+                    return;
+                }
+                self.buf.clear();
+            }
             Pending::None => {}
         }
     }
 
     fn drain(&mut self) {
         loop {
+            if let Some((kind, overflowed)) = self.reply {
+                if !self.consume_probe_reply(kind, overflowed) {
+                    return;
+                }
+                continue;
+            }
             if self.in_paste {
                 if let Some(index) = find_subslice(&self.buf, b"\x1b[201~") {
                     let content = self.buf[..index].to_vec();
@@ -320,7 +395,31 @@ impl VtInputParser {
         if self.buf.len() == 1 {
             return EscapeOutcome::Pending;
         }
+        if self.filter_probe_replies {
+            if let Some(kind) = ControlReply::from_introducer(self.buf[1]) {
+                let prefix = kind.prefix();
+                if self.buf.starts_with(prefix) {
+                    self.buf.drain(..prefix.len());
+                    self.reply = Some((kind, false));
+                    return EscapeOutcome::Dropped;
+                }
+                if prefix.starts_with(&self.buf) {
+                    return EscapeOutcome::Pending;
+                }
+            }
+        }
         match self.buf[1] {
+            b'\x1b'
+                if self.filter_probe_replies
+                    && self
+                        .buf
+                        .get(2)
+                        .is_some_and(|b| matches!(b, b'[' | b'_' | b']')) =>
+            {
+                self.buf.remove(0);
+                self.push_key(KeyCode::Esc, KeyModifiers::NONE);
+                EscapeOutcome::Emitted
+            }
             b'[' => self.try_csi(),
             b'O' => self.try_ss3(),
             other => {
@@ -330,6 +429,36 @@ impl VtInputParser {
                 EscapeOutcome::Emitted
             }
         }
+    }
+
+    fn consume_probe_reply(&mut self, kind: ControlReply, overflowed: bool) -> bool {
+        let control = self
+            .buf
+            .iter()
+            .position(|&byte| byte == 0x1b || (kind == ControlReply::Background && byte == 0x07));
+        let end = control.unwrap_or(self.buf.len());
+        let overflowed = overflowed || end > kind.max_body();
+        let terminator = match self.buf.get(end) {
+            Some(0x07) => Some(1),
+            Some(0x1b) => self.buf.get(end + 1).map(|&b| usize::from(b == b'\\') * 2),
+            _ => None,
+        };
+        if let Some(len) = terminator {
+            if len != 0 && !overflowed {
+                if let Some(probe) = &mut self.probe {
+                    probe.reply(kind, &self.buf[..end]);
+                }
+            }
+            // A new escape sequence cancels a malformed report without consuming that sequence.
+            self.buf.drain(..end + len);
+            self.reply = None;
+            return true;
+        }
+        if overflowed {
+            self.buf.drain(..end);
+            self.reply = Some((kind, true));
+        }
+        false
     }
 
     fn try_csi(&mut self) -> EscapeOutcome {
@@ -350,6 +479,15 @@ impl VtInputParser {
 
     fn consume_csi(&mut self, params: &[u8], final_byte: u8) -> bool {
         let params = std::str::from_utf8(params).unwrap_or_default();
+        if let Some(probe) = &mut self.probe {
+            probe.csi(params, final_byte);
+        } else if self.filter_probe_replies && final_byte == b't' {
+            #[cfg(windows)]
+            if self.cell_pixels.is_none() {
+                self.cell_pixels = super::graphics::parse_cell_pixels(params);
+            }
+            return false;
+        }
         match final_byte {
             b'A' | b'B' | b'C' | b'D' => {
                 let code = match final_byte {

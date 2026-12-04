@@ -1,6 +1,9 @@
 //! Terminal event normalization and provider-independent VT parsing.
 
+pub(super) mod graphics;
 pub mod source;
+#[cfg(unix)]
+mod unix_probe;
 pub mod vt;
 
 pub use source::ProductionTerminalEvents;

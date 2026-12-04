@@ -70,6 +70,67 @@ fn resolve(override_path: Option<PathBuf>, create: bool) -> Result<PathBuf> {
     Ok(path)
 }
 
+pub(super) fn create_scratch(root: &Path) -> Result<PathBuf> {
+    let parent = root.join("workspace");
+    ensure_directory(&parent)?;
+    let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
+    let prefix = format!("{}-", now.format("%Y%m%d-%H%M%S"));
+    let path = tempfile::Builder::new()
+        .prefix(&prefix)
+        .rand_bytes(6)
+        .tempdir_in(parent)?
+        .keep();
+    sync_parent(&path)?;
+    Ok(path)
+}
+
+pub(super) fn is_scratch(root: &Path, path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|parent| parent == root.join("workspace"))
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                let bytes = name.as_bytes();
+                bytes.len() == 22
+                    && bytes[8] == b'-'
+                    && bytes[15] == b'-'
+                    && bytes[..8]
+                        .iter()
+                        .chain(&bytes[9..15])
+                        .all(u8::is_ascii_digit)
+                    && bytes[16..].iter().all(u8::is_ascii_alphanumeric)
+            })
+}
+
+pub(super) fn remove_empty_scratch(root: &Path, path: &Path) -> Result<()> {
+    if !is_scratch(root, path) {
+        return Err(Error::UnsafePath(path.to_owned()));
+    }
+    if !check_if_exists(&root.join("workspace"), true)? || !check_if_exists(path, true)? {
+        return Ok(());
+    }
+    match fs::remove_dir(path) {
+        Ok(()) => sync_parent(path),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound
+            ) =>
+        {
+            Ok(())
+        }
+        #[cfg(windows)]
+        Err(error)
+            if error.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(crate) fn ensure_directory(path: &Path) -> Result<()> {
     match fs::create_dir(path) {
         Ok(()) => sync_parent(path)?,

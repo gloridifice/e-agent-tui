@@ -20,6 +20,7 @@ const HELP: &str = "e [--state-dir <path>] [--agent pi|dsh|codex|antigravity] [n
     Codex:       --cwd <dir>, --executable <absolute path>\n\
     Antigravity: --cwd <dir>, --executable <absolute path> (requires installed agy; live ACP unverified)\n\n\
     --state-dir <absolute path>  Override the private application storage root\n\n\
+    Scratch workspace: e [--state-dir <path>] new [--agent <backend>] [native options except --cwd]\n\n\
     Recent conversations: e [--state-dir <path>] resume\n\
     Open an e conversation: e [--state-dir <path>] resume <e-id>\n\
                             e [--state-dir <path>] --resume|-r <e-id>\n\n\
@@ -73,7 +74,7 @@ async fn run() -> anyhow::Result<()> {
             None,
             Vec::new(),
             state_dir,
-            Some(ConversationId::parse(&id)?),
+            pi::Launch::Resume(ConversationId::parse(&id)?),
         )
         .await;
     }
@@ -119,6 +120,10 @@ async fn run() -> anyhow::Result<()> {
         }
         return dsh::entry(vec![command]);
     }
+    let scratch = args.peek().is_some_and(|arg| arg == "new");
+    if scratch {
+        args.next();
+    }
     let mut agent = None;
     let mut native = Vec::new();
     while let Some(arg) = args.next() {
@@ -149,5 +154,13 @@ async fn run() -> anyhow::Result<()> {
         }
         _ => {}
     }
-    pi::entry(backend, native, state_dir, None).await
+    let launch = if scratch {
+        if native.iter().any(|arg| arg == "--cwd") {
+            bail!("e new chooses its own workspace; --cwd cannot be supplied");
+        }
+        pi::Launch::Scratch
+    } else {
+        pi::Launch::Workspace
+    };
+    pi::entry(backend, native, state_dir, launch).await
 }

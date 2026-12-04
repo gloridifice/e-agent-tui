@@ -21,7 +21,7 @@ impl Conversation {
                     session: SessionSummary {
                         id: row.id.as_str().into(),
                         title: row.title,
-                        live: &row.id == self.local().lease.id(),
+                        live: &row.id == self.local().id(),
                         created_at: 0,
                         modified_at: row.activity_unix_ms.and_then(|ms| {
                             let elapsed = Duration::from_millis(ms.try_into().ok()?);
@@ -48,7 +48,7 @@ impl Conversation {
         side_pending: bool,
     ) -> anyhow::Result<Option<Self>> {
         let id = ConversationId::parse(target)?;
-        if &id == self.local().lease.id() {
+        if &id == self.local().id() {
             return Ok(None);
         }
         {
@@ -76,10 +76,9 @@ impl Conversation {
         if self.worker.is_some() && !self.failed {
             self.idle_source_barrier(side_pending)?;
         } else {
-            anyhow::ensure!(
-                self.local().lease.unsettled(None).await?.is_empty(),
-                "Unsettled native delivery blocks reopening; inspect `e history pending <e-id>` after closing"
-            );
+            self.local().ensure_no_unsettled_input(
+                "Unsettled native delivery blocks reopening; inspect `e history pending <e-id>` after closing",
+            ).await?;
         }
         let local =
             LocalConversation::open(store, Some(id), Default::default(), BackendId::Pi).await?;

@@ -34,7 +34,9 @@ struct DraftRoute {
 }
 
 pub(crate) struct LocalConversation {
-    pub lease: Conversation,
+    id: ConversationId,
+    store: Store,
+    pub lease: Option<Conversation>,
     pub cwd: PathBuf,
     pub checkout: Option<GitCheckout>,
     pub previous_workspace: Option<PathBuf>,
@@ -55,29 +57,35 @@ impl LocalConversation {
         cwd: PathBuf,
         agent: BackendId,
     ) -> anyhow::Result<Self> {
-        let id_is_resume = id.is_some();
-        let lease = match id {
-            Some(id) => {
-                let lease = store.acquire(id).await?;
-                lease.recover_tasks().await?;
-                lease
-            }
-            None => {
-                let cwd = std::path::absolute(&cwd)?;
-                anyhow::ensure!(cwd.is_dir(), "workspace is not a directory");
-                let checkout = worktrees::discover(&cwd).await?;
-                store
-                    .create_in_project(
-                        ConversationId::random()?,
-                        cwd,
-                        DEFAULT_CONVERSATION_TITLE.into(),
-                        checkout,
-                    )
-                    .await?
-            }
+        let Some(id) = id else {
+            let cwd = std::path::absolute(&cwd)?;
+            anyhow::ensure!(cwd.is_dir(), "workspace is not a directory");
+            let checkout = if store.is_scratch_workspace(cwd.clone()).await? {
+                None
+            } else {
+                worktrees::discover(&cwd).await?
+            };
+            return Ok(Self {
+                id: ConversationId::random()?,
+                store: store.clone(),
+                lease: None,
+                cwd,
+                checkout,
+                previous_workspace: None,
+                workspace_available: true,
+                agent,
+                pending_route: None,
+                resolve_startup_effort: false,
+                title: DEFAULT_CONVERSATION_TITLE.into(),
+                before: None,
+                draft: None,
+                initial: Vec::new(),
+            });
         };
+        let lease = store.acquire(id.clone()).await?;
+        lease.recover_tasks().await?;
         let mut info = lease.info().await?;
-        if id_is_resume && info.checkout.is_none() {
+        if info.checkout.is_none() && !store.is_scratch_workspace(info.workspace.clone()).await? {
             if let Some(checkout) = worktrees::discover(&info.workspace).await? {
                 lease.remember_project(&checkout).await?;
                 info.checkout = Some(checkout);
@@ -104,7 +112,9 @@ impl LocalConversation {
             .unwrap_or(agent);
         let (initial, before) = read_page(&lease, None).await?;
         Ok(Self {
-            lease,
+            id,
+            store: store.clone(),
+            lease: Some(lease),
             cwd: info.workspace,
             checkout: info.checkout,
             previous_workspace: info.previous_workspace,
@@ -124,6 +134,46 @@ impl LocalConversation {
             draft: draft.map(|draft| draft.composer),
             initial,
         })
+    }
+
+    pub fn id(&self) -> &ConversationId {
+        &self.id
+    }
+
+    pub fn lease(&self) -> &Conversation {
+        self.lease
+            .as_ref()
+            .expect("conversation has started activation")
+    }
+
+    pub async fn materialize(&mut self) -> anyhow::Result<()> {
+        if self.lease.is_none() {
+            self.lease = Some(
+                self.store
+                    .create_provisional(
+                        self.id.clone(),
+                        self.cwd.clone(),
+                        self.checkout.clone(),
+                        self.previous_workspace.as_deref(),
+                    )
+                    .await?,
+            );
+        }
+        Ok(())
+    }
+
+    pub async fn is_recoverable(&self) -> anyhow::Result<bool> {
+        match &self.lease {
+            Some(lease) => Ok(lease.is_recoverable().await?),
+            None => Ok(false),
+        }
+    }
+
+    pub async fn ensure_no_unsettled_input(&self, message: &str) -> anyhow::Result<()> {
+        if let Some(lease) = &self.lease {
+            anyhow::ensure!(lease.unsettled(None).await?.is_empty(), "{message}");
+        }
+        Ok(())
     }
 
     pub fn set_startup_model(&mut self, model: e_agent::storage::UsedModel) {
@@ -156,7 +206,7 @@ impl LocalConversation {
             state
                 .interaction
                 .input
-                .restore_composer(draft, self.lease.id().as_str())
+                .restore_composer(draft, self.id.as_str())
                 .map_err(anyhow::Error::msg)?;
         }
         state.workspace_unavailable = !self.workspace_available;
@@ -210,7 +260,9 @@ impl LocalConversation {
     }
 
     pub async fn switch_workspace(&mut self, target: PathBuf) -> anyhow::Result<()> {
-        self.lease.switch_workspace(&self.cwd, &target).await?;
+        if let Some(lease) = &self.lease {
+            lease.switch_workspace(&self.cwd, &target).await?;
+        }
         self.checkout.as_mut().expect("saved project").root = target.clone();
         self.previous_workspace = Some(std::mem::replace(&mut self.cwd, target));
         self.workspace_available = true;
@@ -219,7 +271,7 @@ impl LocalConversation {
 
     pub async fn page(&mut self, state: &std::sync::Mutex<RuntimeState>) {
         let result = match self.before {
-            Some(before) => read_page(&self.lease, Some(before)).await,
+            Some(before) => read_page(self.lease(), Some(before)).await,
             None => Ok((Vec::new(), None)),
         };
         let mut state = state.lock().unwrap();
@@ -239,7 +291,10 @@ impl LocalConversation {
     pub async fn task_command(&self, action: AppTaskAction) -> anyhow::Result<String> {
         match action {
             AppTaskAction::List => {
-                let tasks = self.lease.tasks().await?;
+                let tasks = match &self.lease {
+                    Some(lease) => lease.tasks().await?,
+                    None => Vec::new(),
+                };
                 if tasks.is_empty() {
                     return Ok("No application tasks (native Pi tasks are separate).".into());
                 }
@@ -268,7 +323,11 @@ impl LocalConversation {
             }
             AppTaskAction::Dismiss(raw) => {
                 let task = TaskId::parse(&raw)?;
-                self.lease.dismiss_task(task).await?;
+                self.lease
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("No saved application tasks"))?
+                    .dismiss_task(task)
+                    .await?;
                 Ok(format!("Application task {raw} dismissed, not consumed."))
             }
             AppTaskAction::Delegate { .. } | AppTaskAction::Cancel(_) => {
@@ -278,6 +337,13 @@ impl LocalConversation {
     }
 
     pub async fn checkpoint(&self, state: &std::sync::Mutex<RuntimeState>) -> anyhow::Result<()> {
+        if self.is_recoverable().await? {
+            self.save_draft(state).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn save_draft(&self, state: &std::sync::Mutex<RuntimeState>) -> anyhow::Result<()> {
         let draft = {
             let state = state.lock().unwrap();
             Draft {
@@ -290,11 +356,11 @@ impl LocalConversation {
                 composer: state
                     .interaction
                     .input
-                    .saved_composer(self.lease.id().as_str())
+                    .saved_composer(self.id.as_str())
                     .map_err(anyhow::Error::msg)?,
             }
         };
-        self.lease
+        self.lease()
             .save_draft(serde_json::to_string(&draft)?)
             .await?;
         Ok(())

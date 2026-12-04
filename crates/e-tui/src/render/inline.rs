@@ -33,6 +33,7 @@ pub(super) struct InlineBuilder<'a> {
     base: Style,
     soft_break: SoftBreak,
     lines: Vec<Line<'static>>,
+    code_rows: Vec<usize>,
     style: Style,
     stack: Vec<Style>,
     /// Pending link/image: (url, span index on the current line at start).
@@ -52,6 +53,7 @@ impl<'a> InlineBuilder<'a> {
             base,
             soft_break,
             lines: vec![Line::default()],
+            code_rows: Vec::new(),
             style: base,
             stack: Vec::new(),
             pending: None,
@@ -182,6 +184,19 @@ impl<'a> InlineBuilder<'a> {
         self.lines.last_mut().unwrap().push_span(span);
     }
 
+    pub(super) fn push_code_lines(&mut self, lines: Vec<Line<'static>>) {
+        if lines.is_empty() {
+            return;
+        }
+        if self.lines.last().is_some_and(|line| line.spans.is_empty()) {
+            self.lines.pop();
+        }
+        let start = self.lines.len();
+        self.code_rows.extend(start..start + lines.len());
+        self.lines.extend(lines);
+        self.break_line();
+    }
+
     /// Start a new logical row (hard break, or a loose list item's next
     /// paragraph).
     pub(super) fn break_line(&mut self) {
@@ -194,21 +209,26 @@ impl<'a> InlineBuilder<'a> {
 
     /// True while nothing but empty rows has been collected.
     pub(super) fn is_empty(&self) -> bool {
-        self.lines.iter().all(|line| line.width() == 0)
+        self.code_rows.is_empty() && self.lines.iter().all(|line| line.width() == 0)
     }
 
     pub(super) fn take_lines(&mut self) -> Vec<Line<'static>> {
         let mut lines = std::mem::replace(&mut self.lines, vec![Line::default()]);
-        for line in lines.iter_mut() {
-            trim_line_end(line);
+        let code_rows = std::mem::take(&mut self.code_rows);
+        let mut code = code_rows.iter().copied().peekable();
+        for (index, line) in lines.iter_mut().enumerate() {
+            if code.next_if_eq(&index).is_none() {
+                trim_line_end(line);
+            }
             crate::link_copy::annotate(
                 line,
                 self.link_tags,
                 Style::default().fg(self.theme.activity.label.fg),
             );
         }
-        // Drop trailing empty line artifacts.
-        while lines.last().is_some_and(|line| line.width() == 0) {
+        // Drop trailing empty line artifacts, not literal code rows.
+        let keep = code_rows.last().map_or(0, |row| row + 1);
+        while lines.len() > keep && lines.last().is_some_and(|line| line.width() == 0) {
             lines.pop();
         }
         lines

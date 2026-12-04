@@ -4,7 +4,15 @@
 //! bounded code into Ratatui spans; Markdown and diff renderers retain
 //! ownership of backgrounds, gutters, provenance, wrapping, and clipping.
 
-use std::{path::Path, str::FromStr, sync::OnceLock};
+use std::{
+    cell::RefCell,
+    path::Path,
+    str::FromStr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
+};
 
 use ratatui::{
     style::Color,
@@ -36,6 +44,39 @@ pub enum SyntaxHint<'a> {
 
 static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
 
+#[cfg(feature = "gpu-syntax")]
+mod gpu;
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingHighlight(Arc<AtomicBool>);
+
+impl PendingHighlight {
+    pub(crate) fn completed(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SyntaxRequests(RefCell<Vec<PendingHighlight>>);
+
+impl SyntaxRequests {
+    pub(crate) fn into_pending(self) -> Vec<PendingHighlight> {
+        self.0.into_inner()
+    }
+}
+
+pub fn start_gpu_worker() {
+    #[cfg(feature = "gpu-syntax")]
+    gpu::start();
+}
+
+pub async fn gpu_highlights_changed() {
+    #[cfg(feature = "gpu-syntax")]
+    gpu::changed().await;
+    #[cfg(not(feature = "gpu-syntax"))]
+    std::future::pending::<()>().await;
+}
+
 fn syntaxes() -> &'static SyntaxSet {
     SYNTAXES.get_or_init(|| {
         let _zone = crate::tracy_zone!("syntax assets init");
@@ -56,21 +97,102 @@ pub fn highlight_lines(
     hint: SyntaxHint<'_>,
     code: &CodeTheme,
 ) -> Vec<Line<'static>> {
+    highlight_code(lines, hint, code, None)
+}
+
+pub(crate) fn highlight_code(
+    lines: &[&str],
+    hint: SyntaxHint<'_>,
+    code: &CodeTheme,
+    requests: Option<&SyntaxRequests>,
+) -> Vec<Line<'static>> {
     let fallback = || plain_lines(lines, code.text);
-    if exceeds_limits(lines) {
+    if lines.is_empty() || exceeds_limits(lines) {
         return fallback();
     }
     let syntax_set = syntaxes();
-    let Some(syntax) = resolve_syntax(syntax_set, hint) else {
-        return fallback();
-    };
-
-    let _zone = crate::tracy_zone!("syntax highlight");
-    let highlighter = Highlighter::new(syntect_theme(code)).line_numbers(false);
-    match highlighter.highlight_lines(lines.iter().copied(), syntax, syntax_set) {
-        Ok(text) if text.lines.len() == lines.len() => text.lines,
-        _ => fallback(),
+    if let Some(syntax) = resolve_syntax(syntax_set, hint) {
+        let _zone = crate::tracy_zone!("syntax highlight");
+        let highlighter = Highlighter::new(syntect_theme(code)).line_numbers(false);
+        return match highlighter.highlight_lines(lines.iter().copied(), syntax, syntax_set) {
+            Ok(text) if text.lines.len() == lines.len() => text.lines,
+            _ => fallback(),
+        };
     }
+    #[cfg(feature = "gpu-syntax")]
+    if let Some(requests) = requests {
+        if !literal_or_special(hint) && lines.iter().any(|line| !line.trim().is_empty()) {
+            let source = lines.join("\n");
+            // The GPU allocates per source part, not per rendered row.
+            if source.len() <= 64 * 1024 {
+                if let Some(tokens) = gpu::lookup(&source, &mut requests.0.borrow_mut()) {
+                    return color_gpu_lines(lines, &tokens, code);
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "gpu-syntax"))]
+    let _ = requests;
+    fallback()
+}
+
+#[cfg(feature = "gpu-syntax")]
+fn literal_or_special(hint: SyntaxHint<'_>) -> bool {
+    match hint {
+        SyntaxHint::Token(token) => matches!(
+            normalize_token(token).to_ascii_lowercase().as_str(),
+            "txt" | "plain" | "diff" | "patch" | "mermaid"
+        ),
+        SyntaxHint::Path(path) => Path::new(path)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("txt")),
+    }
+}
+
+#[cfg(feature = "gpu-syntax")]
+fn color_gpu_lines(
+    lines: &[&str],
+    tokens: &[gpu_lexer_ratatui::TokenSpan],
+    code: &CodeTheme,
+) -> Vec<Line<'static>> {
+    use gpu_lexer_ratatui::SyntaxClass;
+    use unicode_segmentation::UnicodeSegmentation;
+
+    let mut base = 0;
+    let mut tokens = tokens.iter().peekable();
+    lines
+        .iter()
+        .map(|&line| {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            for (offset, grapheme) in line.grapheme_indices(true) {
+                let offset = base + offset;
+                while tokens.peek().is_some_and(|token| token.range.end <= offset) {
+                    tokens.next();
+                }
+                let class = tokens
+                    .peek()
+                    .map_or(SyntaxClass::Plain, |token| token.class);
+                let style = match class {
+                    SyntaxClass::Plain | SyntaxClass::Operator => code.text,
+                    SyntaxClass::Comment => code.comment,
+                    SyntaxClass::Keyword => code.keyword,
+                    SyntaxClass::Type => code.r#type,
+                    SyntaxClass::Function => code.function,
+                    SyntaxClass::String => code.string,
+                    SyntaxClass::Number | SyntaxClass::Constant => code.constant,
+                }
+                .style();
+                if let Some(span) = spans.last_mut().filter(|span| span.style == style) {
+                    span.content.to_mut().push_str(grapheme);
+                } else {
+                    spans.push(Span::styled(grapheme.to_owned(), style));
+                }
+            }
+            base += line.len() + 1;
+            Line::from(spans)
+        })
+        .collect()
 }
 
 /// Convenience for a complete source string. This follows `str::lines`, which

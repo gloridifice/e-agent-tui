@@ -28,7 +28,7 @@ homepage = "https://github.com/gloridifice/e"
 
 [workspace.dependencies]
 e-runtime = { version = "=2.0.0", path = "crates/e-runtime" }
-e-tui = { version = "=2.0.0", path = "crates/e-tui" }
+e-tui = { version = "=2.0.0", path = "crates/e-tui", default-features = false }
 
 [workspace.metadata.release]
 allow-branch = ["master"]

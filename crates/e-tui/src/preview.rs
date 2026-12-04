@@ -322,6 +322,7 @@ struct PreviewLayoutCache {
     layout: PreviewLayout,
     copy_rows: Vec<crate::wrap::CopyRow>,
     math_images: Vec<(usize, crate::math_graphics::MathImage)>,
+    pending_syntax: Vec<crate::syntax::PendingHighlight>,
 }
 
 #[derive(Debug, Default)]
@@ -538,7 +539,13 @@ impl PreviewPaneState {
     }
 
     pub(crate) fn cached_layout(&self, key: &PreviewLayoutKey) -> Option<PreviewLayout> {
-        (self.layout.key.as_ref() == Some(key)).then(|| self.layout.layout.clone())
+        (self.layout.key.as_ref() == Some(key)
+            && !self
+                .layout
+                .pending_syntax
+                .iter()
+                .any(crate::syntax::PendingHighlight::completed))
+        .then(|| self.layout.layout.clone())
     }
 
     #[cfg(test)]
@@ -557,6 +564,10 @@ impl PreviewPaneState {
         self.layout.key = Some(key);
         self.layout.layout = layout;
         self.work.layout_rebuilds = self.work.layout_rebuilds.saturating_add(1);
+    }
+
+    pub(crate) fn track_syntax(&mut self, requests: crate::syntax::SyntaxRequests) {
+        self.layout.pending_syntax = requests.into_pending();
     }
 
     pub(crate) fn copy_rows(&self) -> &[crate::wrap::CopyRow] {

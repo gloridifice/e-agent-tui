@@ -11,7 +11,8 @@ use ratatui::text::Line;
 use crate::{
     config::Theme,
     display::{CardRole, ContentCard, DisplayId},
-    render::{render_markdown, RenderLine, RenderOptions},
+    render::{render_markdown_with_syntax, RenderLine, RenderOptions},
+    syntax::{PendingHighlight, SyntaxRequests},
 };
 
 #[derive(Debug, Clone)]
@@ -21,6 +22,7 @@ struct MarkdownLayoutEntry {
     link_tags: Vec<crate::display::TaggedLink>,
     unit_start: u64,
     lines: Vec<RenderLine>,
+    pending_syntax: Vec<PendingHighlight>,
 }
 
 /// Render-only Markdown state keyed by stable display identity. Transcript
@@ -52,7 +54,15 @@ impl MarkdownLayoutRegistry {
                 .get(id)
                 .map_or(*next_unit, |entry| entry.unit_start);
             let mut local_next = unit_start;
-            let lines = render_markdown(source, theme, &mut local_next, options, units);
+            let syntax = SyntaxRequests::default();
+            let lines = render_markdown_with_syntax(
+                source,
+                theme,
+                &mut local_next,
+                options,
+                units,
+                Some(&syntax),
+            );
             *next_unit = (*next_unit).max(local_next);
             self.entries.insert(
                 id.clone(),
@@ -62,6 +72,7 @@ impl MarkdownLayoutRegistry {
                     link_tags: options.link_tags.clone(),
                     unit_start,
                     lines,
+                    pending_syntax: syntax.into_pending(),
                 },
             );
         }
@@ -79,6 +90,7 @@ impl MarkdownLayoutRegistry {
             entry.source == card.content
                 && entry.content_width == options.content_width
                 && entry.unit_start == unit
+                && !entry.pending_syntax.iter().any(PendingHighlight::completed)
         }) {
             return;
         }
@@ -88,12 +100,14 @@ impl MarkdownLayoutRegistry {
         } else {
             theme.card.attachment
         };
-        let mut lines = render_markdown(
+        let syntax = SyntaxRequests::default();
+        let mut lines = render_markdown_with_syntax(
             &card.content,
             &card_theme,
             &mut 0,
             options,
             &mut HashMap::new(),
+            Some(&syntax),
         );
         for line in &mut lines {
             line.unit = unit;
@@ -108,6 +122,7 @@ impl MarkdownLayoutRegistry {
                 link_tags: Vec::new(),
                 unit_start: unit,
                 lines,
+                pending_syntax: syntax.into_pending(),
             },
         );
     }
@@ -128,6 +143,18 @@ impl MarkdownLayoutRegistry {
                 .any(|line| line.unit == unit)
                 .then_some(id)
         })
+    }
+
+    pub(crate) fn take_syntax_updates(&mut self) -> Vec<DisplayId> {
+        let mut updated = Vec::new();
+        for (id, entry) in &mut self.entries {
+            if entry.pending_syntax.iter().any(PendingHighlight::completed) {
+                entry.pending_syntax.clear();
+                entry.source.clear();
+                updated.push(id.clone());
+            }
+        }
+        updated
     }
 
     pub fn invalidate(&mut self, id: &DisplayId) {

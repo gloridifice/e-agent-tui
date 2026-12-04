@@ -12,12 +12,12 @@ use crate::{
     i18n::{tr, tr_args, Language},
     preview::{
         LineSelection, PreviewContent, PreviewLayout, PreviewLayoutKey, PreviewPaneState,
-        PreviewRevealIntent, PreviewState, ToolMetrics, ToolPreview, ToolPreviewPrimary,
-        ToolPreviewSecondary,
+        PreviewRef, PreviewRevealIntent, PreviewState, ToolMetrics, ToolPreview,
+        ToolPreviewPrimary, ToolPreviewSecondary,
     },
-    render::{render_markdown, MarkdownStrength, RenderOptions},
+    render::{render_markdown_with_syntax, MarkdownStrength, RenderOptions},
     reveal::{apply_line_reveal, LineRevealMode, LineRevealTrack},
-    syntax::{self, SyntaxHint},
+    syntax::{self, SyntaxHint, SyntaxRequests},
     theme::Theme,
     ui::component::{ansi, command, diff},
     wrap::{CopyRow, LayoutLine},
@@ -86,13 +86,30 @@ pub fn render(
                         .get(source)
                         .map(|script| (source, script))
                 });
+                let syntax = SyntaxRequests::default();
                 let layout = if let Some((source, script)) = script {
                     script_layout(content, source, script, theme, inner_width, config.language)
                 } else {
-                    content_layout(content, theme, inner_width, config.language)
+                    let file_path =
+                        preview
+                            .target
+                            .as_ref()
+                            .and_then(|target| match &target.reference {
+                                PreviewRef::Deferred { key, .. } => key.0.strip_prefix("file:"),
+                                PreviewRef::Inline { .. } => None,
+                            });
+                    selected_content_layout(
+                        content,
+                        file_path,
+                        theme,
+                        inner_width,
+                        config.language,
+                        &syntax,
+                    )
                 };
                 preview.store_row_metadata(layout.copy_rows, layout.math_images);
                 preview.store_preview_layout(layout_key, layout.layout.clone());
+                preview.track_syntax(syntax);
                 layout.layout
             };
             let pinned_rows = layout.pinned_rows;
@@ -302,6 +319,38 @@ impl std::ops::Deref for ContentLayout {
     }
 }
 
+fn selected_content_layout(
+    content: &PreviewContent,
+    file_path: Option<&str>,
+    theme: &Theme,
+    width: usize,
+    language: crate::Language,
+    requests: &SyntaxRequests,
+) -> ContentLayout {
+    let rows = match (content, file_path) {
+        (
+            PreviewContent::Markdown(source)
+            | PreviewContent::Reasoning(source)
+            | PreviewContent::MutedMarkdown(source),
+            _,
+        ) => {
+            return layout_content_rows(
+                weak_markdown_layout(source, theme, width, language, Some(requests)),
+                width,
+            );
+        }
+        (PreviewContent::Lines { path, start, lines }, _) => {
+            file_lines(path, *start, lines, theme, Some(requests))
+        }
+        (PreviewContent::PlainText(source), Some(path)) => {
+            let lines = source.lines().collect::<Vec<_>>();
+            syntax::highlight_code(&lines, SyntaxHint::Path(path), &theme.code, Some(requests))
+        }
+        _ => return content_layout(content, theme, width, language),
+    };
+    layout_content_rows(rows.into_iter().map(Into::into), width)
+}
+
 fn content_layout(
     content: &PreviewContent,
     theme: &Theme,
@@ -317,13 +366,17 @@ fn content_layout(
         PreviewContent::Markdown(source)
         | PreviewContent::Reasoning(source)
         | PreviewContent::MutedMarkdown(source) => {
-            weak_markdown_layout(source, theme, width, language)
+            weak_markdown_layout(source, theme, width, language, None)
         }
         _ => content_lines(content, theme, width, language)
             .into_iter()
             .map(Into::into)
             .collect(),
     };
+    layout_content_rows(rows, width)
+}
+
+fn layout_content_rows(rows: impl IntoIterator<Item = LayoutLine>, width: usize) -> ContentLayout {
     let mut math_images = Vec::new();
     let (lines, copy_rows) = rows
         .into_iter()
@@ -461,14 +514,7 @@ fn content_lines(
             diff::unified(source, path.as_deref(), theme, width)
         }
         PreviewContent::Lines { path, start, lines } => {
-            std::iter::once(Line::styled(path.clone(), theme.code.meta.style()))
-                .chain(lines.iter().enumerate().map(|(index, line)| {
-                    Line::from(vec![
-                        Span::styled(format!("{:>4} ", start + index), theme.code.meta.style()),
-                        Span::styled(line.clone(), theme.code.text.style()),
-                    ])
-                }))
-                .collect()
+            file_lines(path, *start, lines, theme, None)
         }
         PreviewContent::SearchResult { query, matches } => std::iter::once(Line::styled(
             tr_args(language, "preview.search", &[("query", query.clone())]),
@@ -513,6 +559,32 @@ fn content_lines(
     }
 }
 
+fn file_lines(
+    path: &str,
+    start: usize,
+    lines: &[String],
+    theme: &Theme,
+    requests: Option<&SyntaxRequests>,
+) -> Vec<Line<'static>> {
+    let source = lines.iter().map(String::as_str).collect::<Vec<_>>();
+    let highlighted =
+        syntax::highlight_code(&source, SyntaxHint::Path(path), &theme.code, requests);
+    std::iter::once(Line::styled(path.to_owned(), theme.code.meta.style()))
+        .chain(
+            highlighted
+                .into_iter()
+                .enumerate()
+                .map(|(index, mut line)| {
+                    line.spans.insert(
+                        0,
+                        Span::styled(format!("{:>4} ", start + index), theme.code.meta.style()),
+                    );
+                    line
+                }),
+        )
+        .collect()
+}
+
 /// Complete Preview Markdown rendered directly through the weak semantic
 /// group. Reasoning and injected context retain distinct semantic content
 /// kinds but share this presentation palette.
@@ -522,7 +594,7 @@ fn weak_markdown_lines(
     width: usize,
     language: crate::Language,
 ) -> Vec<Line<'static>> {
-    weak_markdown_layout(source, theme, width, language)
+    weak_markdown_layout(source, theme, width, language, None)
         .into_iter()
         .map(|row| row.line)
         .collect()
@@ -533,6 +605,7 @@ fn weak_markdown_layout(
     theme: &Theme,
     width: usize,
     language: crate::Language,
+    requests: Option<&SyntaxRequests>,
 ) -> Vec<LayoutLine> {
     let mut next_unit = 0u64;
     let mut units = std::collections::HashMap::new();
@@ -543,16 +616,23 @@ fn weak_markdown_layout(
         content_width: Some(width),
         ..Default::default()
     };
-    render_markdown(source, theme, &mut next_unit, &options, &mut units)
-        .into_iter()
-        .flat_map(|render_line| {
-            let mut line = render_line.line.clone();
-            if render_line.fill {
-                line = line.patch_style(theme.markdown_weak.code_block_bg.style());
-            }
-            crate::render::RenderLine::layout_rows(Some(&render_line), line, width)
-        })
-        .collect()
+    render_markdown_with_syntax(
+        source,
+        theme,
+        &mut next_unit,
+        &options,
+        &mut units,
+        requests,
+    )
+    .into_iter()
+    .flat_map(|render_line| {
+        let mut line = render_line.line.clone();
+        if render_line.fill {
+            line = line.patch_style(theme.markdown_weak.code_block_bg.style());
+        }
+        crate::render::RenderLine::layout_rows(Some(&render_line), line, width)
+    })
+    .collect()
 }
 
 fn command_lines(source: &str, theme: &Theme) -> Vec<Line<'static>> {

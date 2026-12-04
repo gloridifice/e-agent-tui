@@ -11,6 +11,11 @@ fn options(state: &TuiApp) -> RenderOptions {
 }
 
 pub fn materialize_transcript(state: &mut TuiApp) {
+    for id in state.render.markdown_layout.take_syntax_updates() {
+        if let Some(index) = state.transcript.position(&id) {
+            state.render.transcript_cache.mark_message_dirty(index);
+        }
+    }
     let blocks = state
         .transcript
         .nodes()

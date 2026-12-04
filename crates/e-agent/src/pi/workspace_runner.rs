@@ -1648,6 +1648,7 @@ pub(super) async fn run_frontend(
     let mut theme = config.theme();
     phases.mark("config load");
     e_tui::syntax::warm_up();
+    e_tui::syntax::start_gpu_worker();
     phases.mark("syntax warm-up");
     let mut workspace = SessionWorkspace::new(());
     let mut discovered = Vec::<(BackendId, e_tui::model_picker::ModelDiscovery)>::new();
@@ -1939,6 +1940,9 @@ pub(super) async fn run_frontend(
             }
             _ = terminal.wait_for_math_metric_change() => {
                 scheduler.request(DirtyReason::Interactive, Instant::now());
+            }
+            _ = e_tui::syntax::gpu_highlights_changed() => {
+                scheduler.request(DirtyReason::Content, Instant::now());
             }
             _ = wait_for_deadline(deadline) => {
                 update_started = Some(Instant::now());

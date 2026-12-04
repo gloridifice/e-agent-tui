@@ -86,7 +86,7 @@ jobs:
           mkdir -p staging dist
           cp "target/$TARGET/release/eagent$EXE_EXTENSION" staging/
           cp crates/e-agent/README.md LICENSE-MIT LICENSE-APACHE staging/
-          cp crates/e-tui/assets/licenses/KaTeX-OFL.txt staging/
+          cp crates/e-tui/assets/licenses/KaTeX-OFL.txt crates/e-tui/assets/licenses/gpu-lexer-MIT.txt staging/
       - name: Package Linux archive
         if: runner.os == 'Linux'
         run: tar -czf "dist/e-$RELEASE_TAG-$TARGET.tar.gz" -C staging .

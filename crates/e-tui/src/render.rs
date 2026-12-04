@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use pulldown_cmark::{Event, Options, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Tag, TagEnd};
 use ratatui::{
     style::Style,
     text::{Line, Span},
@@ -18,6 +18,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     config::{Config, Theme},
     i18n::Language,
+    syntax::SyntaxRequests,
 };
 
 /// One rendered screen line plus its provenance.
@@ -139,6 +140,19 @@ pub(crate) fn transcript_options(config: &Config, content_width: usize) -> Rende
     }
 }
 
+struct MarkdownContext<'a> {
+    options: &'a RenderOptions,
+    syntax: Option<&'a SyntaxRequests>,
+}
+
+impl std::ops::Deref for MarkdownContext<'_> {
+    type Target = RenderOptions;
+
+    fn deref(&self) -> &Self::Target {
+        self.options
+    }
+}
+
 /// Render markdown into styled lines with source mapping.
 /// `next_unit` is an id allocator shared per app state; `units` receives the
 /// raw markdown source of every rendered unit (keyed by id) for copy mode.
@@ -149,6 +163,18 @@ pub fn render_markdown(
     options: &RenderOptions,
     units: &mut HashMap<u64, String>,
 ) -> Vec<RenderLine> {
+    render_markdown_with_syntax(text, theme, next_unit, options, units, None)
+}
+
+pub(crate) fn render_markdown_with_syntax(
+    text: &str,
+    theme: &Theme,
+    next_unit: &mut u64,
+    options: &RenderOptions,
+    units: &mut HashMap<u64, String>,
+    syntax: Option<&SyntaxRequests>,
+) -> Vec<RenderLine> {
+    let options = &MarkdownContext { options, syntax };
     // Keep the renderer's existing single `theme.markdown` access path while
     // selecting the surface-specific semantic group once per materialization.
     let mut selected_theme = *theme;
@@ -252,7 +278,7 @@ fn emit_block(
     raw: &str,
     unit: u64,
     theme: &Theme,
-    options: &RenderOptions,
+    options: &MarkdownContext<'_>,
     out: &mut Vec<RenderLine>,
 ) {
     let mut block_out = Vec::new();
@@ -325,16 +351,16 @@ fn top_level_kind(event: &Event) -> Option<BlockKind> {
         Event::Start(Tag::Heading { .. }) => Some(BlockKind::Heading),
         Event::Start(Tag::CodeBlock(kind)) => Some(BlockKind::CodeBlock {
             lang: match kind {
-                pulldown_cmark::CodeBlockKind::Fenced(lang) => {
+                CodeBlockKind::Fenced(lang) => {
                     if lang.is_empty() {
                         None
                     } else {
                         Some(lang.to_string())
                     }
                 }
-                pulldown_cmark::CodeBlockKind::Indented => None,
+                CodeBlockKind::Indented => None,
             },
-            fenced: matches!(kind, pulldown_cmark::CodeBlockKind::Fenced(_)),
+            fenced: matches!(kind, CodeBlockKind::Fenced(_)),
         }),
         Event::Start(Tag::Table(_)) => Some(BlockKind::Table),
         Event::Start(Tag::List(_)) => Some(BlockKind::List),
@@ -391,7 +417,7 @@ fn render_block(
     raw: &str,
     unit: u64,
     theme: &Theme,
-    options: &RenderOptions,
+    options: &MarkdownContext<'_>,
     out: &mut Vec<RenderLine>,
 ) {
     match kind {
@@ -540,9 +566,10 @@ fn render_quote(
     raw: &str,
     unit: u64,
     theme: &Theme,
-    options: &RenderOptions,
+    options: &MarkdownContext<'_>,
     out: &mut Vec<RenderLine>,
 ) {
+    let mut code_rows = code::quoted_code_rows(raw, theme, options.syntax);
     for (index, raw_line) in raw.lines().enumerate() {
         let (depth, content) = quote_depth(raw_line);
         // One `│ ` pair per level (glamour indent_token).
@@ -552,12 +579,21 @@ fn render_quote(
             .content_width
             .map(|width| width.saturating_sub(gutter))
             .filter(|width| *width > 0);
-        let inlines = collect_inlines(
-            theme,
-            content,
-            theme.markdown.text.style(),
-            &options.link_tags,
-        );
+        let inlines = if let Some(mut line) = code_rows.remove(&index) {
+            crate::link_copy::annotate(
+                &mut line,
+                &options.link_tags,
+                Style::default().fg(theme.activity.label.fg),
+            );
+            vec![line]
+        } else {
+            collect_inlines(
+                theme,
+                content,
+                theme.markdown.text.style(),
+                &options.link_tags,
+            )
+        };
         for line in inlines {
             let row = crate::wrap::LayoutLine::from(line);
             let rows = match body_width {
@@ -672,7 +708,7 @@ fn render_list(
     raw: &str,
     unit: u64,
     theme: &Theme,
-    options: &RenderOptions,
+    options: &MarkdownContext<'_>,
     out: &mut Vec<RenderLine>,
 ) {
     let md_options =
@@ -680,6 +716,7 @@ fn render_list(
     let source = math_source::MathSource::new(raw, md_options);
     let mut levels: Vec<ListLevel> = Vec::new();
     let mut item_stack: Vec<ItemBuf> = Vec::new();
+    let mut pending_code = None::<code::NestedFence<'_>>;
     let mut list = ListRenderer {
         theme,
         unit,
@@ -689,6 +726,19 @@ fn render_list(
 
     for (event, range) in source.events() {
         match &event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(language))) => {
+                pending_code = Some(code::NestedFence::new(language.clone(), range.start));
+            }
+            Event::Text(text) if pending_code.is_some() => {
+                pending_code.as_mut().unwrap().push(text, range.end);
+            }
+            Event::End(TagEnd::CodeBlock) if pending_code.is_some() => {
+                let fence = pending_code.take().unwrap();
+                if let Some(item) = item_stack.last_mut() {
+                    let lines = fence.highlight(raw, range, theme, options.syntax);
+                    item.inline.push_code_lines(lines);
+                }
+            }
             Event::Start(Tag::List(start)) => levels.push(ListLevel { next: *start }),
             Event::End(TagEnd::List(_)) => {
                 levels.pop();

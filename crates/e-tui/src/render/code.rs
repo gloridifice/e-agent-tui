@@ -1,6 +1,8 @@
 //! Fenced code, diff, syntax highlighting, and Mermaid block presentation.
 
-use pulldown_cmark::{Event, Parser};
+use std::{collections::BTreeMap, ops::Range};
+
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, Parser, Tag, TagEnd};
 use ratatui::{
     style::Style,
     text::{Line, Span},
@@ -8,7 +10,8 @@ use ratatui::{
 
 use crate::{
     i18n::tr_args,
-    render::{RenderLine, RenderOptions},
+    render::{MarkdownContext, RenderLine, RenderOptions},
+    syntax::{self, SyntaxHint, SyntaxRequests},
     theme::Theme,
     ui::component::diff,
     wrap::{LayoutLine, NON_COPYABLE_MODIFIER},
@@ -16,44 +19,101 @@ use crate::{
 
 const CODE_INSET: &str = "  ";
 
-// ---------------------------------------------------------------------------
-// Mermaid (D9): grok-mermaid WASM -> styled box art; trap falls back to the
-// fenced source. The block stays atomic: copy mode yields the raw mermaid.
-// ---------------------------------------------------------------------------
-
-fn fenced_content<'a>(raw_lines: &'a [&'a str]) -> (&'a [&'a str], usize) {
-    let Some(opening) = raw_lines.first().map(|line| line.trim_start()) else {
-        return (&[], 0);
+fn closes_fence(opening: &str, closing: &str) -> bool {
+    let Some(marker) = opening.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+        return false;
     };
-    let Some(marker) = opening
-        .chars()
-        .next()
-        .filter(|marker| matches!(marker, '`' | '~'))
-    else {
-        return (raw_lines, 0);
-    };
-    let fence_len = opening
-        .chars()
-        .take_while(|character| *character == marker)
-        .count();
-    if fence_len < 3 {
-        return (raw_lines, 0);
-    }
-    let has_closing_fence = raw_lines.last().is_some_and(|line| {
-        let closing = line.trim();
-        closing
-            .chars()
-            .take_while(|character| *character == marker)
-            .count()
-            >= fence_len
-            && closing.trim_start_matches(marker).trim().is_empty()
-    });
-    let end = raw_lines
-        .len()
-        .saturating_sub(usize::from(has_closing_fence));
-    (&raw_lines[1.min(end)..end], 1)
+    let fence_len = opening.chars().take_while(|&c| c == marker).count();
+    let tail = closing.trim_start_matches(marker);
+    fence_len >= 3
+        && closing.len() - tail.len() >= fence_len
+        && tail.trim_end_matches([' ', '\t']).is_empty()
 }
 
+fn fenced_content<'a>(raw_lines: &'a [&'a str]) -> (&'a [&'a str], usize, bool) {
+    let Some((opening, body)) = raw_lines.split_first() else {
+        return (&[], 0, false);
+    };
+    let closed = body.last().is_some_and(|line| {
+        let closing = line.trim_start_matches(' ');
+        line.len() - closing.len() <= 3 && closes_fence(opening.trim_start(), closing)
+    });
+    (&body[..body.len() - usize::from(closed)], 1, closed)
+}
+
+pub(super) struct NestedFence<'a> {
+    language: CowStr<'a>,
+    body: String,
+    last_text_end: usize,
+}
+
+impl<'a> NestedFence<'a> {
+    pub(super) fn new(language: CowStr<'a>, start: usize) -> Self {
+        Self {
+            language,
+            body: String::new(),
+            last_text_end: start,
+        }
+    }
+
+    pub(super) fn push(&mut self, text: &str, end: usize) {
+        self.body.push_str(text);
+        self.last_text_end = end;
+    }
+
+    pub(super) fn highlight(
+        self,
+        raw: &str,
+        range: Range<usize>,
+        theme: &Theme,
+        syntax: Option<&SyntaxRequests>,
+    ) -> Vec<Line<'static>> {
+        let mut tail = raw[self.last_text_end.min(range.end)..range.end].trim_start();
+        while let Some(rest) = tail.strip_prefix('>') {
+            tail = rest.trim_start();
+        }
+        let closed = self.last_text_end > range.start && closes_fence(&raw[range], tail);
+        let rows = self.body.lines().collect::<Vec<_>>();
+        syntax::highlight_code(
+            &rows,
+            SyntaxHint::Token(&self.language),
+            &theme.code,
+            syntax.filter(|_| closed),
+        )
+    }
+}
+
+pub(super) fn quoted_code_rows(
+    raw: &str,
+    theme: &Theme,
+    syntax: Option<&SyntaxRequests>,
+) -> BTreeMap<usize, Line<'static>> {
+    if !raw.contains("```") && !raw.contains("~~~") {
+        return BTreeMap::new();
+    }
+    let mut rows = BTreeMap::new();
+    let mut fence = None;
+    let newlines: Vec<_> = raw.match_indices('\n').map(|(offset, _)| offset).collect();
+    for (event, range) in Parser::new(raw).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(language))) => {
+                fence = Some(NestedFence::new(language, range.start));
+            }
+            Event::Text(text) if fence.is_some() => {
+                fence.as_mut().unwrap().push(&text, range.end);
+            }
+            Event::End(TagEnd::CodeBlock) if fence.is_some() => {
+                let body_row = 1 + newlines.partition_point(|&offset| offset < range.start);
+                let lines = fence.take().unwrap().highlight(raw, range, theme, syntax);
+                rows.extend((body_row..).zip(lines));
+            }
+            _ => {}
+        }
+    }
+    rows
+}
+
+// Mermaid blocks remain atomic; copy always yields the original fence.
 pub(super) fn render_mermaid_block(
     raw: &str,
     unit: u64,
@@ -62,7 +122,7 @@ pub(super) fn render_mermaid_block(
     out: &mut Vec<RenderLine>,
 ) {
     let raw_lines: Vec<&str> = raw.lines().collect();
-    let (content, _) = fenced_content(&raw_lines);
+    let (content, _, _) = fenced_content(&raw_lines);
     let source = content.join("\n");
     let dim = theme.code.meta.style();
     let source_lines = source.lines().count();
@@ -230,21 +290,22 @@ pub(super) fn render_code_block(
     fenced: bool,
     unit: u64,
     theme: &Theme,
-    options: &RenderOptions,
+    options: &MarkdownContext<'_>,
     out: &mut Vec<RenderLine>,
 ) {
     let raw_lines: Vec<&str> = raw.lines().collect();
-    let (content, fence_offset) = if fenced {
+    let (content, fence_offset, closed) = if fenced {
         fenced_content(&raw_lines)
     } else {
-        (raw_lines.as_slice(), 0)
+        (raw_lines.as_slice(), 0, false)
     };
     block_header(lang, content.len(), unit, theme, options, out);
     let dim = theme.code.meta.style();
-    let highlighted = crate::syntax::highlight_lines(
+    let highlighted = syntax::highlight_code(
         content,
-        crate::syntax::SyntaxHint::Token(lang.unwrap_or_default()),
+        SyntaxHint::Token(lang.unwrap_or_default()),
         &theme.code,
+        options.syntax.filter(|_| closed),
     );
     for (i, line) in highlighted.into_iter().enumerate() {
         let mut spans = vec![Span::styled(CODE_INSET, dim)];

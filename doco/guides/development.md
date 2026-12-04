@@ -24,8 +24,10 @@ The Pi runtime must expose `queue_update`, `clear_queue`, and prompt admission a
 
 ## Install from a checkout
 
+From the repository root, `cargo dev` installs `eagent` locally. It is an alias for `cargo install --path crates/e-agent --locked`.
+
 ```powershell
-cargo install --path crates/e-agent --locked   # or: cargo devagent
+cargo dev
 eagent
 eagent dsh setup
 eagent --agent dsh

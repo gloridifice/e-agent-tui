@@ -1,2 +1,2 @@
 [alias]
-"devagent" = "install --path ./crates/e-agent --locked"
+dev = "install --path crates/e-agent --locked"

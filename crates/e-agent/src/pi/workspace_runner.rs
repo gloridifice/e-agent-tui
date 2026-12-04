@@ -9,6 +9,7 @@ use e_tui::runtime::sessions::{
 use e_tui::runtime::AgentRequestPort;
 use e_tui::viewport::{ConversationSplit, ConversationViewport};
 use ratatui::layout::Rect;
+use std::path::Path;
 
 #[path = "switching.rs"]
 mod switching;
@@ -1611,11 +1612,31 @@ fn allocate(
     resize_area
 }
 
+fn resume_command_prefix(state_dir: Option<&Path>) -> String {
+    let Some(path) = state_dir else {
+        return "eagent -r".into();
+    };
+    let path = path.to_string_lossy();
+    #[cfg(windows)]
+    let path = path
+        // Windows PowerShell can misquote trailing backslashes in native arguments.
+        .trim_end_matches(['\\', '/'])
+        .replace('\'', "''")
+        .replace('\u{2018}', "\u{2018}\u{2018}")
+        .replace('\u{2019}', "\u{2019}\u{2019}")
+        .replace('\u{201a}', "\u{201a}\u{201a}")
+        .replace('\u{201b}', "\u{201b}\u{201b}");
+    #[cfg(not(windows))]
+    let path = path.replace('\'', "'\\''");
+    format!("eagent --state-dir '{path}' -r")
+}
+
 pub(super) async fn run_frontend(
     options: LaunchOptions,
     local: LocalConversation,
     store: e_agent::storage::Store,
     mut config: Config,
+    state_dir: Option<&Path>,
 ) -> anyhow::Result<()> {
     let mut phases =
         e_tui::profile::PhaseTimers::new(std::env::var("DSH_TUI_TIMING").as_deref() == Ok("1"));
@@ -2492,8 +2513,9 @@ pub(super) async fn run_frontend(
         }
     }
     terminal.restore_terminal().ok();
+    let resume = resume_command_prefix(state_dir);
     for id in history_ids {
-        println!("Application history ID: {}", id.as_str());
+        println!("Resume with: {resume} {}", id.as_str());
     }
     if let Some(Some(herdr)) = herdr {
         herdr.shutdown().await;

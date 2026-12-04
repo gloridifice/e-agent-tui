@@ -276,7 +276,7 @@ pub(crate) async fn entry(
             }
         }
     }
-    let store = e_agent::storage::Store::open(state_dir).await?;
+    let store = e_agent::storage::Store::open(state_dir.clone()).await?;
     let config = config::load();
     let preferred = if resume.is_none() {
         startup_model::choose(&store, &config, required_backend).await?
@@ -294,7 +294,7 @@ pub(crate) async fn entry(
         local.set_startup_model(preferred);
     }
     options.pi.cwd = local.cwd.clone();
-    run_frontend(options, local, store, config).await
+    run_frontend(options, local, store, config, state_dir.as_deref()).await
 }
 
 #[cfg(test)]

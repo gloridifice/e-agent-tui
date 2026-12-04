@@ -76,8 +76,8 @@ pub fn definitions() -> Vec<TipDefinition> {
         ),
         TipDefinition::bilingual(
             "pie.resume-cli",
-            "退出 eagent 后，终端会显示当前会话的`恢复命令`。",
-            "Exiting eagent prints a `resume command` for the current session.",
+            "退出 e 后，终端会显示当前会话的`恢复命令`。",
+            "Exiting e prints a `resume command` for the current session.",
             &[],
             vec![R::Capability("saved-session".into())],
         ),

@@ -27,7 +27,7 @@ fn command_line(adapter: &mut PiAdapter, line: String, record_id: Option<u64>) -
     let skill = line.starts_with("/skill:");
     if line.trim() == "/reload" {
         if !adapter.reload_available {
-            return adapter.unsupported("Pi resource reload companion unavailable; restart eagent");
+            return adapter.unsupported("Pi resource reload companion unavailable; restart `e`");
         }
         if adapter.is_streaming {
             return adapter.unsupported("Wait for Pi to become idle before /reload");

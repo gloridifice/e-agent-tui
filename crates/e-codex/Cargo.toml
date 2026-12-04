@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Headless Codex app-server adapter for eagent"
+description = "Headless Codex app-server adapter for the e terminal application"
 autobins = false
 
 [[test]]

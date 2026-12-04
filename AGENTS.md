@@ -7,7 +7,7 @@ Project guidance for coding agents. Human-facing documentation starts at [README
 ## Project map
 
 - `bridge/` — Node.js DSH host-composition plugin.
-- `crates/e-agent/` — application composition, storage, and sole product executable `eagent`.
+- `crates/e-agent/` — application composition, storage, and sole product executable `e`.
 - `crates/e-runtime/` — headless runtime contracts and worker infrastructure.
 - `crates/e-dsh/`, `crates/e-pi/`, `crates/e-codex/`, `crates/e-antigravity/` — library-only native adapters.
 - `crates/e-tui/` — runtime-neutral TUI frontend.

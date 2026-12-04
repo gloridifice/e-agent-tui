@@ -28,7 +28,7 @@ use crate::protocol::{
 
 fn protocol_mismatch_fatal(detail: &str) -> String {
     format!(
-        "bridge protocol mismatch: {detail}. Update the client and bridge from the same checkout: remount with `tools\\mount-bridge.ps1 -Profile {profile}`, run `dsh plugin --profile {profile} install`, rebuild/reinstall `eagent`, and restart DSH",
+        "bridge protocol mismatch: {detail}. Update the client and bridge from the same checkout: remount with `tools\\mount-bridge.ps1 -Profile {profile}`, run `dsh plugin --profile {profile} install`, rebuild/reinstall `e`, and restart DSH",
         profile = crate::dsh_env::PROFILE_NAME,
     )
 }
@@ -1411,7 +1411,7 @@ mod tests {
             AgentEvent::Interaction(InteractionEvent::Error { code, message })
                 if code == "fatal"
                     && message.contains("bridge protocol mismatch")
-                    && message.contains("rebuild/reinstall `eagent`")
+                    && message.contains("rebuild/reinstall `e`")
         ));
     }
 }

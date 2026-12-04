@@ -5,7 +5,7 @@ This document records implemented ownership and data flow. Exact behavior belong
 ## System
 
 ```text
- eagent -> e-tui ---------> e-runtime
+ e -----> e-tui ---------> e-runtime
    |                           ^
    +-----> native adapters ---+
    +--------------------------+
@@ -19,13 +19,13 @@ Antigravity ACP <----- JSONL stdio <-> e-antigravity
 ## Rust workspace
 
 - `e-runtime` owns headless requests, semantic events, capability descriptions, binding and operation envelopes, and bounded worker channels. It has no workspace dependency.
-- `e-tui` owns event projection, frontend state, interaction, rendering, and terminal scheduling. The `eagent` workspace runner starts display-math graphics negotiation after terminal setup; the frontend input owner handles replies, and the terminal owner keeps the raster cache and composes overlays after text-only presentation capture. Preview effects and presentation deadlines are frontend events, not backend facts. A frontend syntax worker classifies eligible code on demand without blocking terminal rendering. Completion wakes the frame scheduler; live layouts use results only for matching source.
+- `e-tui` owns event projection, frontend state, interaction, rendering, and terminal scheduling. The `e` workspace runner starts display-math graphics negotiation after terminal setup; the frontend input owner handles replies, and the terminal owner keeps the raster cache and composes overlays after text-only presentation capture. Preview effects and presentation deadlines are frontend events, not backend facts. A frontend syntax worker classifies eligible code on demand without blocking terminal rendering. Completion wakes the frame scheduler; live layouts use results only for matching source.
 - `e-agent` owns the workspace runner, local conversation leases, backend activation, frontend config, clipboard, local shell, Preview file resolution, and execution-history recording. A conversation opens detached from its backend, including after a focused-pane reopen from the application's recent-conversation picker. The first eligible send can attach a ready worker without changing the conversation ID or clearing its durable transcript. Pi supports two independently owned panes; slot identities and creation reservations are separate from both local and native session identities. The runner independently probes adapter model directories without starting a conversation; the shared model picker returns an agent-qualified selection. Selecting a pending route is local. To switch among attached Pi, Codex, and Antigravity conversations, the runner reserves an idle source, prepares a separate candidate, commits the binding, and retires the source. Antigravity always attaches a fresh session on this path. Binding epochs separate native event ownership from the durable conversation and its transcript. For Git workspaces, the application keeps project identity separate from execution location; a worktree switch retires the binding without replacing the conversation.
 - `e-pi` owns Pi RPC DTOs, bounded JSONL framing, native worker and process lifecycle, native metadata discovery, fork/clone, authentication, and fallback recovery. Its companion and SDK helper leave Pi as the credential, OAuth, resource reload, MCP, and native tool authority. Side questions use a separate tool-free request.
 - `e-dsh` owns DSH wire conversion, WebSocket transport, service acquisition and release, bridge setup and cleanup. The application consumes semantic events instead of bridge DTOs.
 - `e-codex` owns app-server threads, streamed turns, interrupt settlement, approval conversion, and bounded native history export. Its headless factory checks workspace scope on resume and verifies constrained child launch policy. `e-antigravity` owns ACP negotiation, catalog and prompt conversion, permission decisions, and the distinction between a prompt response and unsettled background work.
 - The workspace runner relays binding-scoped approval decisions. It can reopen compatible Pi sessions and Codex threads and owns application history handoff; the native adapters still own native persistence and policy.
-- Adapter crates are library-only and do not depend on each other or the TUI in production. The sole product executable is `eagent`.
+- Adapter crates are library-only and do not depend on each other or the TUI in production. The sole product executable is `e`.
 - Runners release frontend state guards before external effects. Bounded workers progress native requests, events, and deadlines separately from terminal input and rendering. Local shell output remains frontend-ephemeral and never enters native prompts or history.
 
 See [runtime and adapter contracts](specs/runtime-and-adapters.md), [interaction and session contracts](specs/interaction-and-sessions.md), and [presentation contracts](specs/presentation.md).

@@ -32,7 +32,7 @@ impl NativeLaunch {
             let target = match arg.as_str() {
                 "--cwd" => &mut cwd,
                 "--executable" => &mut executable,
-                _ => bail!("unsupported backend option `{arg}`; see eagent --help"),
+                _ => bail!("unsupported backend option `{arg}`; see e --help"),
             };
             if target.is_some() {
                 bail!("{arg} may only be supplied once");

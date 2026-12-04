@@ -12,7 +12,7 @@ English | [简体中文](readme/README.zh-CN.md) | [日本語](readme/README.ja-
 
 </div>
 
-`e` is a terminal UI for coding agents: `dshe` connects to [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness), and `pie` runs Pi through its official RPC interface, without replacing either agent runtime.
+`e` is a terminal UI for coding agents such as Pi and [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness). It uses their native runtimes.
 
 > Early-stage software. Windows and PowerShell are the primary supported environment; prebuilt binaries are also available for Linux x64.
 
@@ -22,34 +22,20 @@ https://github.com/user-attachments/assets/45a75c55-7e3b-4af3-b1e2-1c6306b80358
 
 ### Install
 
-Choose the frontend for your agent. The commands below require [Node.js and npm](https://nodejs.org/) and [Rust with Cargo](https://rustup.rs/). DSH also requires [Git](https://git-scm.com/) and pnpm.
+Install the runtime you want to use:
 
-**DeepSeek Harness — `dshe`**
+- **Pi (default):** `npm install --global @earendil-works/pi-coding-agent`
+- **DeepSeek Harness:** Install [Git](https://git-scm.com/), then run `npm install --global pnpm @deepseek-ai/dsh`.
 
-```bash
-npm install --global pnpm @deepseek-ai/dsh
-cargo install e-dsh --locked
-dshe setup
-```
+Download the Windows x64 ZIP or Linux x64 tarball for `e` from [GitHub Releases](https://github.com/gloridifice/e/releases), verify it against `SHA256SUMS`, and extract `e.exe` or `e` into a directory on `PATH`. To install from a checkout with Rust and Cargo, run `cargo install --path crates/e-agent --locked` from the repository root.
 
-**Pi — `pie`**
+Run `e` in your project directory to use Pi. For DSH, run `e dsh setup` first, then `e --agent dsh` in your project directory.
 
-```bash
-npm install --global @earendil-works/pi-coding-agent
-cargo install e-pi --locked
-```
-
-Prefer not to install Rust? Download a Windows x64 ZIP or Linux x64 tarball from [GitHub Releases](https://github.com/gloridifice/e/releases), verify it against `SHA256SUMS`, and extract the executables into a directory on `PATH`. Each archive includes both frontends. Install your chosen agent's npm dependencies above; DSH still needs Git and `dshe setup`.
-
-Run `dshe` or `pie` in your project directory, then use `/login` to configure access to your provider. `dshe` starts its dedicated DSH service automatically; `pie` reuses Pi's native credentials, models, extensions, and session files.
-
-Use `/help` inside either frontend for keyboard controls, and `pie --help` for Pi launch options. See [DSH setup and upgrades](doco/guides/dsh-integration.md) and [Pi runtime requirements](doco/guides/development.md#prerequisites) for compatibility details.
+Run `e --help` for launch options or use `/help` in the app for keyboard controls. See [DSH setup and upgrades](doco/guides/dsh-integration.md) and [runtime requirements](doco/guides/development.md#prerequisites).
 
 ### Update
 
-Re-run the npm and Cargo install commands above for your chosen frontend. For prebuilt installs, replace the executables with those from the latest release.
-
-After updating DSH or `dshe`, run `dshe setup` again and restart any running DSH service so it loads the updated bridge. `/reload` does not replace that restart.
+Replace the installed binary with the new release or rerun the Cargo install command from an updated checkout. After updating DSH or `e`, run `e dsh setup` again if you use DSH, then restart any running DSH service so it loads the new bridge.
 
 ## Features
 
@@ -81,10 +67,10 @@ Requires Git and Rust/Cargo. The runtime prerequisites above still apply.
 ```bash
 git clone https://github.com/gloridifice/e.git
 cd e
-cargo build --release --locked -p e-dsh -p e-pi --bins
+cargo build --release --locked -p e-agent --bin e
 ```
 
-The executables are in `target/release/`. For checkout installs, bridge changes, and profiling builds, see the [development guide](doco/guides/development.md).
+The binary is `target/release/e` (`target/release/e.exe` on Windows). For checkout installs, bridge changes, and profiling builds, see the [development guide](doco/guides/development.md).
 
 ## License
 

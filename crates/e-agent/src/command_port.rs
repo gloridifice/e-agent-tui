@@ -99,7 +99,7 @@ impl CommandPort {
             request.unwrapped(),
             AgentRequest::ListSessions | AgentRequest::Attach { .. }
         ) {
-            return Err("Native session selection is not available; use eagent resume <e-id>");
+            return Err("Native session selection is not available; use e resume <e-id>");
         }
         if self.sender.is_none() {
             return Err("Send an ordinary message before using native controls");

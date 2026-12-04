@@ -47,7 +47,7 @@ fn parse_cli_from(mut args: impl Iterator<Item = String>) -> anyhow::Result<PiLa
             "--approve" => launch.trust = ProjectTrust::Approve,
             "--no-approve" => launch.trust = ProjectTrust::Reject,
             "--pi" => launch.executable = args.next().context("--pi requires an executable")?,
-            other => bail!("unsupported Pi argument `{other}`; see eagent --help"),
+            other => bail!("unsupported Pi argument `{other}`; see e --help"),
         }
     }
     Ok(launch)

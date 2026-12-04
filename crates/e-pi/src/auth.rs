@@ -291,7 +291,7 @@ impl AuthManager {
                     vec![AuthAction::Event(catalog_error(
                         provider_ref,
                         logout,
-                        "Pi native authentication is unavailable; restart eagent or use native pi /login",
+                        "Pi native authentication is unavailable; restart `e` or use native pi /login",
                     ))]
                 }
             }
@@ -487,7 +487,7 @@ impl AuthManager {
                     (
                         AuthOutcomeKind::Failed,
                         format!(
-                            "Credential changed, but the running Pi model registry could not refresh: {}; restart eagent to retry synchronization without signing in again",
+                            "Credential changed, but the running Pi model registry could not refresh: {}; restart `e` to retry synchronization without signing in again",
                             error.unwrap_or_else(|| "unknown refresh error".into())
                         ),
                     )
@@ -523,7 +523,7 @@ impl AuthManager {
                 actions.push(AuthAction::Event(finished(
                     &pending.flow_id,
                     AuthOutcomeKind::Failed,
-                    "Credential changed, but the running Pi model registry refresh timed out; restart eagent to retry synchronization without signing in again",
+                    "Credential changed, but the running Pi model registry refresh timed out; restart `e` to retry synchronization without signing in again",
                 )));
             }
         }
@@ -1273,7 +1273,7 @@ mod tests {
                     message,
                     ..
                 }
-            ))] if message.contains("restart eagent to retry synchronization")
+            ))] if message.contains("restart `e` to retry synchronization")
         ));
     }
 

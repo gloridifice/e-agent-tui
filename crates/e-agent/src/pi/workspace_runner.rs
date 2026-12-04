@@ -722,7 +722,7 @@ impl Conversation {
                     {
                         state.interaction.input = input;
                     } else {
-                        state.push_error_message("File input rejected; the newer draft was kept. Recover the files with `eagent history paste`.");
+                        state.push_error_message("File input rejected; the newer draft was kept. Recover the files with `e history paste`.");
                     }
                 } else if self.first_admission.is_some() {
                     self.complete_first_admission(true);
@@ -1615,7 +1615,7 @@ fn allocate(
 
 fn resume_command_prefix(state_dir: Option<&Path>) -> String {
     let Some(path) = state_dir else {
-        return "eagent -r".into();
+        return "e -r".into();
     };
     let path = path.to_string_lossy();
     #[cfg(windows)]
@@ -1629,7 +1629,7 @@ fn resume_command_prefix(state_dir: Option<&Path>) -> String {
         .replace('\u{201b}', "\u{201b}\u{201b}");
     #[cfg(not(windows))]
     let path = path.replace('\'', "'\\''");
-    format!("eagent --state-dir '{path}' -r")
+    format!("e --state-dir '{path}' -r")
 }
 
 pub(super) async fn run_frontend(

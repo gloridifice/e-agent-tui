@@ -22,14 +22,14 @@ enum Maintenance {
 fn parse_maintenance(mut args: impl Iterator<Item = String>) -> anyhow::Result<Maintenance> {
     let command = args
         .next()
-        .context("expected `eagent dsh setup` or `eagent dsh clean`")?;
+        .context("expected `e dsh setup` or `e dsh clean`")?;
     let action = match command.as_str() {
         "setup" => Maintenance::Setup,
         "clean" => Maintenance::Clean,
-        _ => bail!("Unknown maintenance command `{command}`. Use `eagent dsh setup` or `eagent dsh clean`."),
+        _ => bail!("Unknown maintenance command `{command}`. Use `e dsh setup` or `e dsh clean`."),
     };
     if args.next().is_some() {
-        bail!("`eagent dsh {command}` takes no arguments");
+        bail!("`e dsh {command}` takes no arguments");
     }
     Ok(action)
 }
@@ -151,19 +151,19 @@ mod tests {
         let install = parse_maintenance(args(&["install"]))
             .unwrap_err()
             .to_string();
-        assert!(install.contains("`eagent dsh setup`"), "{install}");
+        assert!(install.contains("`e dsh setup`"), "{install}");
         assert!(install.contains("install"));
 
         let extra = parse_maintenance(args(&["setup", "extra"]))
             .unwrap_err()
             .to_string();
-        assert!(extra.contains("`eagent dsh setup`"));
+        assert!(extra.contains("`e dsh setup`"));
         assert!(extra.contains("no arguments"));
 
         let extra = parse_maintenance(args(&["clean", "extra"]))
             .unwrap_err()
             .to_string();
-        assert!(extra.contains("`eagent dsh clean`"));
+        assert!(extra.contains("`e dsh clean`"));
         assert!(extra.contains("no arguments"));
     }
 

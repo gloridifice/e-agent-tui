@@ -67,7 +67,7 @@ impl LaunchPlan {
         use sha2::{Digest, Sha256};
         slot.local().ensure_workspace().await?;
         let lease = &slot.local().lease;
-        anyhow::ensure!(lease.unsettled(None).await?.is_empty(), "Unsettled native delivery. Inspect `eagent history pending <e-id>` after closing; do not replay uncertain input");
+        anyhow::ensure!(lease.unsettled(None).await?.is_empty(), "Unsettled native delivery. Inspect `e history pending <e-id>` after closing; do not replay uncertain input");
         let watermark = lease.watermark().await?;
         anyhow::ensure!(
             backend != BackendId::Dsh || watermark == Watermark::default(),
@@ -395,7 +395,7 @@ impl Conversation {
             && self.first_admission.is_none()
             && !state.session.delegation.as_ref().is_some_and(|delegation| delegation.entries.iter().any(|task| task.status == e_runtime::agent::DelegatedStatus::Running)),
             "Wait for current work, queues, approvals, shell and child tasks to settle before switching");
-        anyhow::ensure!(self.command_port.transcript().as_ref().is_some_and(|log| log.switch_ready()), "Native delivery is unsettled; close and inspect `eagent history pending <e-id>` if acceptance is uncertain");
+        anyhow::ensure!(self.command_port.transcript().as_ref().is_some_and(|log| log.switch_ready()), "Native delivery is unsettled; close and inspect `e history pending <e-id>` if acceptance is uncertain");
         Ok(())
     }
 
@@ -466,7 +466,7 @@ impl Conversation {
         }
         self.task_switch_barrier().await?;
         anyhow::ensure!(self.local().lease.unsettled(None).await?.is_empty(),
-            "Unsettled native delivery blocks switching worktrees; inspect `eagent history pending <e-id>` after closing");
+            "Unsettled native delivery blocks switching worktrees; inspect `e history pending <e-id>` after closing");
 
         let old = self.local().cwd.clone();
         self.local_mut().switch_workspace(target.clone()).await?;
@@ -558,7 +558,7 @@ impl Conversation {
         if pending {
             self.task_switch_barrier().await?;
             anyhow::ensure!(self.local().lease.unsettled(None).await?.is_empty(),
-                "Unsettled native delivery. Inspect `eagent history pending <e-id>` after closing; do not replay uncertain input");
+                "Unsettled native delivery. Inspect `e history pending <e-id>` after closing; do not replay uncertain input");
             if self.failed {
                 anyhow::ensure!(
                     !self.ready

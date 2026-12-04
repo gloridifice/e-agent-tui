@@ -11,7 +11,7 @@ readme = "README.md"
 autobins = false
 
 [[bin]]
-name = "eagent"
+name = "e"
 path = "src/main.rs"
 
 [features]

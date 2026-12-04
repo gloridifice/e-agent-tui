@@ -12,7 +12,7 @@
 
 </div>
 
-`e` est une interface de terminal pour les agents de programmation : `dshe` se connecte à [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) et `pie` exécute Pi via son interface RPC officielle, sans remplacer leur environnement d’exécution.
+`e` est une interface de terminal pour les agents de programmation comme Pi et [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness). Elle utilise leur environnement d’exécution natif.
 
 > Le projet est encore à un stade précoce. Windows et PowerShell constituent l’environnement principalement pris en charge ; des binaires précompilés sont aussi disponibles pour Linux x64.
 
@@ -22,34 +22,20 @@ https://github.com/user-attachments/assets/45a75c55-7e3b-4af3-b1e2-1c6306b80358
 
 ### Installation
 
-Choisissez l’interface adaptée à votre agent. Les commandes ci-dessous nécessitent [Node.js et npm](https://nodejs.org/), ainsi que [Rust et Cargo](https://rustup.rs/). DSH nécessite également [Git](https://git-scm.com/) et pnpm.
+Installez l’environnement d’exécution de l’agent que vous souhaitez utiliser :
 
-**DeepSeek Harness — `dshe`**
+- **Pi (par défaut) :** `npm install --global @earendil-works/pi-coding-agent`
+- **DeepSeek Harness :** installez [Git](https://git-scm.com/), puis lancez `npm install --global pnpm @deepseek-ai/dsh`.
 
-```bash
-npm install --global pnpm @deepseek-ai/dsh
-cargo install e-dsh --locked
-dshe setup
-```
+Téléchargez l’archive de `e` (ZIP pour Windows x64 ou tarball pour Linux x64) depuis [GitHub Releases](https://github.com/gloridifice/e/releases). Vérifiez-la avec `SHA256SUMS`, puis extrayez `e.exe` ou `e` dans un répertoire du `PATH`. Pour installer `e` depuis les sources avec Rust et Cargo, exécutez `cargo install --path crates/e-agent --locked` à la racine du dépôt.
 
-**Pi — `pie`**
+Lancez `e` dans le répertoire de votre projet pour utiliser Pi. Pour DSH, lancez d’abord `e dsh setup`, puis `e --agent dsh` dans le répertoire de votre projet.
 
-```bash
-npm install --global @earendil-works/pi-coding-agent
-cargo install e-pi --locked
-```
-
-Vous préférez éviter l’installation de Rust ? Téléchargez l’archive ZIP Windows x64 ou tarball Linux x64 depuis [GitHub Releases](https://github.com/gloridifice/e/releases), vérifiez-la avec `SHA256SUMS`, puis extrayez les exécutables dans un répertoire du `PATH`. Chaque archive contient les deux interfaces. Installez les dépendances npm de l’agent choisi avec les commandes ci-dessus ; DSH nécessite toujours Git et l’exécution de `dshe setup`.
-
-Lancez `dshe` ou `pie` dans le répertoire de votre projet, puis utilisez `/login` pour configurer l’accès à votre fournisseur. `dshe` démarre automatiquement son service DSH dédié ; `pie` réutilise les identifiants, modèles, extensions et fichiers de session natifs de Pi.
-
-Utilisez `/help` dans l’une ou l’autre interface pour consulter les commandes au clavier, et `pie --help` pour les options de lancement de Pi. Consultez le [guide d’installation et de mise à jour de DSH](../doco/guides/dsh-integration.md) et les [prérequis du runtime Pi](../doco/guides/development.md#prerequisites) pour les détails de compatibilité.
+Consultez `e --help` pour les options de lancement et `/help` dans l’application pour les raccourcis clavier. Voir aussi le [guide d’installation et de mise à jour de DSH](../doco/guides/dsh-integration.md) et les [prérequis d’exécution](../doco/guides/development.md#prerequisites).
 
 ### Mise à jour
 
-Relancez les commandes d’installation npm et Cargo correspondant à l’interface choisie. Si vous utilisez les binaires précompilés, remplacez les exécutables par ceux de la dernière version.
-
-Après une mise à jour de DSH ou de `dshe`, relancez `dshe setup`, puis redémarrez tout service DSH actif pour charger le nouveau bridge. `/reload` ne remplace pas ce redémarrage.
+Remplacez l’exécutable installé par celui de la nouvelle version, ou mettez à jour votre copie du dépôt et relancez la commande d’installation Cargo. Si vous utilisez DSH, relancez `e dsh setup` après une mise à jour de DSH ou de `e`, puis redémarrez tout service DSH actif pour charger le nouveau bridge.
 
 ## Fonctionnalités
 
@@ -64,7 +50,7 @@ Après une mise à jour de DSH ou de `dshe`, relancez `dshe setup`, puis redéma
 
 ## Configuration
 
-Utilisez `/settings` pour les préférences courantes ou `/econfig` pour localiser la configuration commune aux deux interfaces :
+Utilisez `/settings` pour les préférences courantes ou `/econfig` pour localiser le répertoire de configuration :
 
 - Windows : `%APPDATA%\e`
 - Linux : `$XDG_CONFIG_HOME/e` (par défaut `~/.config/e`)
@@ -81,10 +67,10 @@ Git et Rust/Cargo sont nécessaires. Les prérequis d’exécution indiqués plu
 ```bash
 git clone https://github.com/gloridifice/e.git
 cd e
-cargo build --release --locked -p e-dsh -p e-pi --bins
+cargo build --release --locked -p e-agent --bin e
 ```
 
-Les exécutables se trouvent dans `target/release/`. Pour l’installation depuis une copie du dépôt, les modifications du bridge et les builds de profilage, consultez le [guide de développement](../doco/guides/development.md).
+L’exécutable est `target/release/e` (`target/release/e.exe` sous Windows). Pour l’installation depuis une copie du dépôt, les modifications du bridge et les builds de profilage, consultez le [guide de développement](../doco/guides/development.md).
 
 ## Licence
 

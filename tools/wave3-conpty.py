@@ -1,4 +1,4 @@
-"""Windows only. Build eagent first: cargo build --offline --locked -p e-agent --bin eagent."""
+"""Windows only. Build e first: cargo build --offline --locked -p e-agent --bin e."""
 import json
 import os
 from pathlib import Path
@@ -11,7 +11,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 DEBUG = ROOT / "target" / "debug"
-EXE = DEBUG / "eagent.exe"
+EXE = DEBUG / "e.exe"
 
 
 def run(*args, **kwargs):

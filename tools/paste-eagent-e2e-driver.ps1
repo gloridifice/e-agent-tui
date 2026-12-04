@@ -1,8 +1,8 @@
-# Run a debug eagent in Pi mode in Windows Terminal and inject Ctrl+V.
+# Run a debug build of e in Pi mode in Windows Terminal and inject Ctrl+V.
 # Uses a fresh application state directory; run in a disposable Windows profile
 # because this changes the clipboard and frontend configuration is user-scoped.
 param(
-    [string]$Eagent = (Join-Path $PSScriptRoot '..\target\debug\eagent.exe'),
+    [string]$Eagent = (Join-Path $PSScriptRoot '..\target\debug\e.exe'),
     [int]$HoldMs = 300
 )
 
@@ -29,7 +29,7 @@ function Assert-Foreground([IntPtr]$hwnd) {
         [void][NativeKeys4]::SetForegroundWindow($hwnd)
         Start-Sleep -Milliseconds 200
     }
-    throw "could not focus the eagent window"
+    throw "could not focus the application window"
 }
 
 $Eagent = (Resolve-Path -LiteralPath $Eagent).Path
@@ -67,8 +67,8 @@ try {
         }
         Start-Sleep -Milliseconds 250
     }
-    if ($hwnd -eq [IntPtr]::Zero) { throw "eagent window never appeared" }
-    "eagent window: pid=$($target.Id) title='$($target.MainWindowTitle)'"
+    if ($hwnd -eq [IntPtr]::Zero) { throw "application window never appeared" }
+    "application window: pid=$($target.Id) title='$($target.MainWindowTitle)'"
     # The composer stays detached; this probe never submits a draft.
     Start-Sleep -Seconds 2
     Assert-Foreground $hwnd

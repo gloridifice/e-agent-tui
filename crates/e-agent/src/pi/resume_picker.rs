@@ -78,7 +78,7 @@ impl Conversation {
         } else {
             anyhow::ensure!(
                 self.local().lease.unsettled(None).await?.is_empty(),
-                "Unsettled native delivery blocks reopening; inspect `eagent history pending <e-id>` after closing"
+                "Unsettled native delivery blocks reopening; inspect `e history pending <e-id>` after closing"
             );
         }
         let local =

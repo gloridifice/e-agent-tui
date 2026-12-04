@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Record a disposable eagent Pi session. Run from the repository root on Windows.
+// Record a disposable Pi session in e. Run from the repository root on Windows.
 import { spawn, execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -22,7 +22,7 @@ const profiles = {
 const sample = 'pub fn double(n: i32) -> i32 { n * 2 }\n';
 
 function usage() {
-  return `Usage: node tools/record-demo.mjs --eagent <release-eagent.exe> --model <provider/model> --output <video.mp4> [--profile default|full] [--compare-model <provider/model>] [--preflight]\n\nWindows only. Default profile: two sequential conversations, strict 30-second video cap (slow generations fail without publishing). Full profile: five feature scenes. --compare-model is full-only. Requires pi, tui-test, FFmpeg and FFprobe on PATH. Uses the current user's Pi credentials and frontend config; backs up frontend config and restores it unless another writer changes it during recording. The first send uses Pi's configured default, which must match --model. Do not use another eagent instance concurrently. No audio or subtitles. A failed run does not publish a video. Preflight makes no model calls.\n`;
+  return `Usage: node tools/record-demo.mjs --eagent <path-to-e.exe> --model <provider/model> --output <video.mp4> [--profile default|full] [--compare-model <provider/model>] [--preflight]\n\nWindows only. Default profile: two sequential conversations, strict 30-second video cap (slow generations fail without publishing). Full profile: five feature scenes. --compare-model is full-only. Requires pi, tui-test, FFmpeg and FFprobe on PATH. Uses the current user's Pi credentials and frontend config; backs up frontend config and restores it unless another writer changes it during recording. The first send uses Pi's configured default, which must match --model. Do not use another e instance concurrently. No audio or subtitles. A failed run does not publish a video. Preflight makes no model calls.\n`;
 }
 
 function options(argv) {
@@ -126,7 +126,7 @@ class Terminal {
   }
   async state() {
     const state = await this.call('state');
-    if (state.exited !== null) throw new Error(`eagent exited unexpectedly (code ${state.exited})`);
+    if (state.exited !== null) throw new Error(`e exited unexpectedly (code ${state.exited})`);
     return state.text;
   }
   async wait(check, description, ms = 15_000) {
@@ -316,7 +316,7 @@ async function main() {
   const { models: catalog, current } = await rpcCatalog();
   const mainModel = exactModel(catalog, args.model);
   if (current.provider !== mainModel.provider || current.id !== mainModel.id) {
-    throw new Error(`Set Pi's default route to ${args.model} before recording. The detached eagent composer cannot select a live model before its first send.`);
+    throw new Error(`Set Pi's default route to ${args.model} before recording. The detached composer cannot select a live model before its first send.`);
   }
   const other = catalog.find(model => model.provider === mainModel.provider && model.id === 'qwen3.8-max' && model.id !== mainModel.id)
     || catalog.find(model => model.reasoning && (model.provider !== mainModel.provider || model.id !== mainModel.id));
@@ -369,7 +369,7 @@ async function main() {
   };
   try {
     await terminal.call('run', '--cols', '120', '--rows', '36', '--cwd', workspace, '--', args.eagent, '--state-dir', stateRoot, '--agent', 'pi', '--cwd', workspace, '--approve');
-    await terminal.wait(text => text.includes('e·pi') && text.includes('❯'), 'detached eagent Pi composer', 25_000);
+    await terminal.wait(text => text.includes('e·pi') && text.includes('❯'), 'detached Pi composer', 25_000);
     if (!full) {
       conversationDeadline = Date.now() + profiles.default.maxSeconds * 1_000;
       await record('conversation', async () => {

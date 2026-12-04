@@ -14,20 +14,20 @@ use anyhow::{bail, Context};
 use e_agent::storage::{ArtifactId, ConversationId, Store, TaskId};
 use e_runtime::BackendId;
 
-const HELP: &str = "eagent [--state-dir <path>] [--agent pi|dsh|codex|antigravity] [native options]\n\n\
+const HELP: &str = "e [--state-dir <path>] [--agent pi|dsh|codex|antigravity] [native options]\n\n\
     Pi (default): --cwd <dir>, --approve | --no-approve, --pi <executable>\n\
     DSH:         --url <ws-url>\n\
     Codex:       --cwd <dir>, --executable <absolute path>\n\
     Antigravity: --cwd <dir>, --executable <absolute path> (requires installed agy; live ACP unverified)\n\n\
     --state-dir <absolute path>  Override the private application storage root\n\n\
-    Recent conversations: eagent [--state-dir <path>] resume\n\
-    Open an e conversation: eagent [--state-dir <path>] resume <e-id>\n\
-                            eagent [--state-dir <path>] --resume|-r <e-id>\n\n\
-    History: eagent [--state-dir <path>] history list [after-id]\n\
-             eagent [--state-dir <path>] history read|index|guidance|pending|pastes <conversation-id>\n\
-             eagent [--state-dir <path>] history paste <conversation-id> <artifact-id>\n\
-             eagent [--state-dir <path>] history tasks <conversation-id> [after-task-id]\n\n\
-    Maintenance: eagent dsh setup | eagent dsh clean";
+    Recent conversations: e [--state-dir <path>] resume\n\
+    Open an e conversation: e [--state-dir <path>] resume <e-id>\n\
+                            e [--state-dir <path>] --resume|-r <e-id>\n\n\
+    History: e [--state-dir <path>] history list [after-id]\n\
+             e [--state-dir <path>] history read|index|guidance|pending|pastes <conversation-id>\n\
+             e [--state-dir <path>] history paste <conversation-id> <artifact-id>\n\
+             e [--state-dir <path>] history tasks <conversation-id> [after-task-id]\n\n\
+    Maintenance: e dsh setup | e dsh clean";
 
 fn main() -> anyhow::Result<()> {
     // Nested frontend reducers and render state need more than the Windows
@@ -113,9 +113,9 @@ async fn run() -> anyhow::Result<()> {
         args.next();
         let command = args
             .next()
-            .context("expected `eagent dsh setup` or `eagent dsh clean`")?;
+            .context("expected `e dsh setup` or `e dsh clean`")?;
         if !matches!(command.as_str(), "setup" | "clean") || args.next().is_some() {
-            bail!("expected `eagent dsh setup` or `eagent dsh clean`");
+            bail!("expected `e dsh setup` or `e dsh clean`");
         }
         return dsh::entry(vec![command]);
     }
@@ -144,7 +144,7 @@ async fn run() -> anyhow::Result<()> {
             return Ok(());
         }
         [flag] if flag == "--version" || flag == "-V" => {
-            println!("eagent {}", env!("CARGO_PKG_VERSION"));
+            println!("{} {}", env!("CARGO_BIN_NAME"), env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         _ => {}

@@ -24,20 +24,20 @@ The Pi runtime must expose `queue_update`, `clear_queue`, and prompt admission a
 
 ## Install from a checkout
 
-From the repository root, `cargo dev` installs `eagent` locally. It is an alias for `cargo install --path crates/e-agent --locked`.
+From the repository root, `cargo dev` installs `e` locally. It is an alias for `cargo install --path crates/e-agent --locked`.
 
 ```powershell
 cargo dev
-eagent
-eagent dsh setup
-eagent --agent dsh
+e
+e dsh setup
+e --agent dsh
 ```
 
 See [DSH integration](dsh-integration.md) before changing or deploying the bridge.
 
 ## Build and run
 
-The workspace default is `e-agent`, and the product binary is `eagent`.
+The workspace default is `e-agent`, and the product binary is `e` (`e.exe` on Windows).
 
 ```powershell
 cargo run                 # Pi by default
@@ -47,11 +47,11 @@ cargo build --release --features tracy
 cargo build --release --no-default-features # omit GPU highlighting; keep grammar-based highlighting
 ```
 
-`eagent --agent codex` and `eagent --agent antigravity` select the backend for a detached conversation. The first eligible send starts the installed Codex app-server or `agy acp` with native authentication and permissions. Use `--cwd <dir>` and, if discovery fails, `--executable <absolute path>`. The UI supports ordinary text input, a `/model` picker for agents, providers, and models, a separate `/effort` picker for the current model's supported levels, and scrollable review of supported native approvals. See the [agent switching contract](../specs/interaction-and-sessions.md#commands-and-model-selection) for allowed attached switches.
+`e --agent codex` and `e --agent antigravity` select the backend for a detached conversation. The first eligible send starts the installed Codex app-server or `agy acp` with native authentication and permissions. Use `--cwd <dir>` and, if discovery fails, `--executable <absolute path>`. The UI supports ordinary text input, a `/model` picker for agents, providers, and models, a separate `/effort` picker for the current model's supported levels, and scrollable review of supported native approvals. See the [agent switching contract](../specs/interaction-and-sessions.md#commands-and-model-selection) for allowed attached switches.
 
-Use `eagent history list` to find application history IDs, `eagent history read <id>` to read captured records, `eagent history index <id>` to publish a bounded local index with readable records, and `eagent history pending <id>` to inspect unresolved delivery metadata. `eagent history guidance <id>` prints optional reference instructions for manual use with an agent that already has access to the index and its parts. Supply the same `--state-dir <absolute path>` prefix used when starting the application, if any. These commands do not read a native session, change permissions, or submit model work.
+Use `e history list` to find application history IDs, `e history read <id>` to read captured records, `e history index <id>` to publish a bounded local index with readable records, and `e history pending <id>` to inspect unresolved delivery metadata. `e history guidance <id>` prints optional reference instructions for manual use with an agent that already has access to the index and its parts. Supply the same `--state-dir <absolute path>` prefix used when starting the application, if any. These commands do not read a native session, change permissions, or submit model work.
 
-In the TUI, use `/resume` to search recent e conversations and reopen one in the focused pane. From the shell, use `eagent resume` to list recent conversations and `eagent resume <e-id>` (also `--resume` or `-r`) to reopen one in its saved workspace. This restores only application data; a native session ID or file is not accepted. New and reopened panes do not start a backend until an eligible send. Use `eagent --help` for launch options and application maintenance commands.
+In the TUI, use `/resume` to search recent e conversations and reopen one in the focused pane. From the shell, use `e resume` to list recent conversations and `e resume <e-id>` (also `--resume` or `-r`) to reopen one in its saved workspace. This restores only application data; a native session ID or file is not accepted. New and reopened panes do not start a backend until an eligible send. Use `e --help` for launch options and application maintenance commands.
 
 ## Pi workflows
 
@@ -67,7 +67,7 @@ Use `/fork` to branch before a selected earlier user message and restore its tex
 
 ### Herdr status
 
-Inside a Herdr pane, eagent in Pi mode reports idle, working, and waiting-for-input states under the existing `pie` status source without a Pi plugin. Herdr decides whether a completed result is idle or unseen/done. Reporting is best-effort and does not restore sessions after a Herdr server restart. Resume explicitly with the CLI options above; `eagent` prints a recovery command on exit for the saved session. See [Herdr status reporting](../specs/runtime-and-adapters.md#herdr-status-reporting).
+Inside a Herdr pane, `e` in Pi mode reports idle, working, and waiting-for-input states under the existing `pie` status source without a Pi plugin. Herdr decides whether a completed result is idle or unseen/done. Reporting is best-effort and does not restore sessions after a Herdr server restart. Resume explicitly with the CLI options above; `e` prints a recovery command on exit for the saved session. See [Herdr status reporting](../specs/runtime-and-adapters.md#herdr-status-reporting).
 
 ## Dependencies
 
@@ -109,9 +109,9 @@ Never use `--allow-dirty` or `--no-verify` for an executed release. Uncommitted 
 
 ### GitHub binary releases
 
-Pushing a stable `vX.Y.Z` tag triggers [the release workflow](../../.github/workflows/release.yml). The tag must match every Rust workspace package version; prerelease tags are not accepted. The workflow checks generated bridge assets and protocol artifacts, runs bridge tests, then builds `eagent` for Windows x64 (MSVC) and Linux x64 (GNU, built on Ubuntu 22.04).
+Pushing a stable `vX.Y.Z` tag triggers [the release workflow](../../.github/workflows/release.yml). The tag must match every Rust workspace package version; prerelease tags are not accepted. The workflow checks generated bridge assets and protocol artifacts, runs bridge tests, then builds `e` for Windows x64 (MSVC) and Linux x64 (GNU, built on Ubuntu 22.04).
 
-Each platform archive contains `eagent`, its README, the project license files, and the license notices for the embedded KaTeX fonts and gpu-lexer model. After all builds succeed, the workflow uses git-cliff to generate release notes for the checked-out tag, uploads the archives and `SHA256SUMS` to a draft GitHub Release, and publishes it with those notes. It uses the repository's `GITHUB_TOKEN` with release-job-only write permission; no additional publishing secret is needed. If publication fails after draft creation, inspect the draft and either finish publishing it or delete it before rerunning the publish job.
+Each platform archive contains `e` (`e.exe` on Windows), its README, the project license files, and the license notices for the embedded KaTeX fonts and gpu-lexer model. After all builds succeed, the workflow uses git-cliff to generate release notes for the checked-out tag, uploads the archives and `SHA256SUMS` to a draft GitHub Release, and publishes it with those notes. It uses the repository's `GITHUB_TOKEN` with release-job-only write permission; no additional publishing secret is needed. If publication fails after draft creation, inspect the draft and either finish publishing it or delete it before rerunning the publish job.
 
 The existing cargo-release flow pushes the shared tag and therefore triggers binary publication automatically. To publish binaries without publishing to crates.io, commit synchronized package versions and `Cargo.lock`, then push the corresponding tag manually:
 

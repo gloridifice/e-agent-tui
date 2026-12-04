@@ -12,7 +12,7 @@
 
 </div>
 
-`e` 是面向编程智能体的终端界面：`dshe` 连接 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness)，`pie` 通过官方 RPC 接口运行 Pi，不替换任何一方的智能体运行时。
+`e` 是面向 Pi 和 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 等编程智能体的终端界面，使用各智能体的原生运行时。
 
 > 项目仍处于早期开发阶段，主要支持 Windows 和 PowerShell 环境；同时提供 Linux x64 预编译程序。
 
@@ -22,34 +22,20 @@ https://github.com/user-attachments/assets/45a75c55-7e3b-4af3-b1e2-1c6306b80358
 
 ### 安装
 
-根据使用的智能体选择前端。以下命令需要 [Node.js 和 npm](https://nodejs.org/) 以及 [Rust 和 Cargo](https://rustup.rs/)。DSH 还需要 [Git](https://git-scm.com/) 和 pnpm。
+安装要使用的智能体运行时：
 
-**DeepSeek Harness — `dshe`**
+- **Pi（默认）：** `npm install --global @earendil-works/pi-coding-agent`
+- **DeepSeek Harness：** 安装 [Git](https://git-scm.com/)，再运行 `npm install --global pnpm @deepseek-ai/dsh`。
 
-```bash
-npm install --global pnpm @deepseek-ai/dsh
-cargo install e-dsh --locked
-dshe setup
-```
+从 [GitHub Releases](https://github.com/gloridifice/e/releases) 下载 `e` 的 Windows x64 ZIP 或 Linux x64 tarball，用 `SHA256SUMS` 校验后，将 `e.exe` 或 `e` 解压到 `PATH` 中的目录。也可以用 Rust 和 Cargo 在仓库根目录运行 `cargo install --path crates/e-agent --locked`，从源码安装。
 
-**Pi — `pie`**
+在项目目录中运行 `e` 即可使用 Pi。使用 DSH 时，先运行 `e dsh setup`，再在项目目录中运行 `e --agent dsh`。
 
-```bash
-npm install --global @earendil-works/pi-coding-agent
-cargo install e-pi --locked
-```
-
-不想安装 Rust？从 [GitHub Releases](https://github.com/gloridifice/e/releases) 下载 Windows x64 ZIP 或 Linux x64 tarball，用 `SHA256SUMS` 校验后，将可执行文件解压到 `PATH` 中的目录。每个压缩包都包含两个前端。仍需按上文安装所选智能体的 npm 依赖；使用 DSH 还需要 Git，并执行 `dshe setup`。
-
-在项目目录中运行 `dshe` 或 `pie`，然后通过 `/login` 配置模型服务商的访问凭据。`dshe` 会自动启动专用 DSH 服务；`pie` 复用 Pi 原生的凭据、模型、扩展和会话文件。
-
-在任一前端中使用 `/help` 查看键盘操作，使用 `pie --help` 查看 Pi 启动选项。兼容性详情见 [DSH 配置与升级](../doco/guides/dsh-integration.md)和 [Pi 运行时要求](../doco/guides/development.md#prerequisites)。
+运行 `e --help` 查看启动选项，在应用中用 `/help` 查看键盘操作。另见 [DSH 配置与升级](../doco/guides/dsh-integration.md)和[运行时要求](../doco/guides/development.md#prerequisites)。
 
 ### 更新
 
-重新执行所选前端对应的 npm 和 Cargo 安装命令。若使用预编译程序，下载最新版本并替换可执行文件。
-
-更新 DSH 或 `dshe` 后，需再次运行 `dshe setup`，并重启正在运行的 DSH 服务以加载新版桥接插件。`/reload` 不能代替这次重启。
+用新版可执行文件替换已安装的文件，或更新本地仓库后重新运行 Cargo 安装命令。如果使用 DSH，更新 DSH 或 `e` 后，重新运行 `e dsh setup`，再重启正在运行的 DSH 服务以加载新版桥接插件。
 
 ## 功能
 
@@ -64,7 +50,7 @@ cargo install e-pi --locked
 
 ## 配置
 
-通过 `/settings` 调整常用设置，或用 `/econfig` 查找两个前端共用的配置目录：
+通过 `/settings` 调整常用设置，或用 `/econfig` 查找配置目录：
 
 - Windows：`%APPDATA%\e`
 - Linux：`$XDG_CONFIG_HOME/e`（默认 `~/.config/e`）
@@ -81,10 +67,10 @@ cargo install e-pi --locked
 ```bash
 git clone https://github.com/gloridifice/e.git
 cd e
-cargo build --release --locked -p e-dsh -p e-pi --bins
+cargo build --release --locked -p e-agent --bin e
 ```
 
-可执行文件位于 `target/release/`。从本地仓库安装、修改桥接插件和构建性能分析版本的方法见[开发指南](../doco/guides/development.md)。
+可执行文件是 `target/release/e`（Windows 为 `target/release/e.exe`）。从本地仓库安装、修改桥接插件和构建性能分析版本的方法见[开发指南](../doco/guides/development.md)。
 
 ## 许可证
 

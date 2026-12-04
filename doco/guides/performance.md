@@ -11,14 +11,14 @@ Build with Tracy support only when a GUI trace is needed:
 
 ```powershell
 cargo build --release --features tracy
-$env:DSH_TUI_TRACY='1'; .\target\release\eagent.exe --agent dsh
+$env:DSH_TUI_TRACY='1'; .\target\release\e.exe --agent dsh
 ```
 
 The profiling binary remains effectively inactive unless profiling is enabled at runtime. Startup-stage timing and aggregate frame timing can be enabled independently without a Tracy GUI:
 
 ```powershell
-$env:DSH_TUI_TIMING='1'; eagent --agent dsh
-$env:DSHE_FRAME_TIMING='1'; eagent --agent dsh
+$env:DSH_TUI_TIMING='1'; e --agent dsh
+$env:DSHE_FRAME_TIMING='1'; e --agent dsh
 ```
 
 `DSHE_DISABLE_SYNC_OUTPUT=1` is a compatibility diagnostic for comparing the normal synchronized terminal transaction with unsynchronized output; it is not a performance mode.

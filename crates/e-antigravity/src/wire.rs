@@ -30,7 +30,7 @@ pub(crate) struct RpcError {
 impl RpcError {
     pub(crate) fn report(self, method: &str) -> RuntimeError {
         match self.code {
-            -32000 => error(RuntimeErrorKind::Rejected, "Antigravity authentication required. Sign in using the native agy CLI, then reconnect eagent."),
+            -32000 => error(RuntimeErrorKind::Rejected, "Antigravity authentication required. Sign in using the native agy CLI, then reconnect `e`."),
             -32601 => error(RuntimeErrorKind::Unsupported, format!("Antigravity does not implement {method}")),
             code => error(RuntimeErrorKind::Rejected, format!("Antigravity rejected {method} (ACP error {code})")),
         }

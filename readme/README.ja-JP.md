@@ -12,7 +12,7 @@
 
 </div>
 
-`e` はコーディングエージェント向けのターミナル UI です。`dshe` は [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) に接続し、`pie` は公式 RPC インターフェース経由で Pi を実行します。どちらのエージェントランタイムも置き換えません。
+`e` は Pi や [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) などのコーディングエージェント向けのターミナル UI です。各エージェントのネイティブランタイムを使います。
 
 > 開発初期のソフトウェアです。主なサポート環境は Windows と PowerShell で、Linux x64 向けのビルド済みバイナリも提供しています。
 
@@ -22,34 +22,20 @@ https://github.com/user-attachments/assets/45a75c55-7e3b-4af3-b1e2-1c6306b80358
 
 ### インストール
 
-使うエージェントに合わせてフロントエンドを選んでください。以下のコマンドには [Node.js と npm](https://nodejs.org/)、[Rust と Cargo](https://rustup.rs/) が必要です。DSH には [Git](https://git-scm.com/) と pnpm も必要です。
+使うエージェントのランタイムをインストールしてください。
 
-**DeepSeek Harness — `dshe`**
+- **Pi（既定）：** `npm install --global @earendil-works/pi-coding-agent`
+- **DeepSeek Harness：** [Git](https://git-scm.com/) をインストールし、`npm install --global pnpm @deepseek-ai/dsh` を実行します。
 
-```bash
-npm install --global pnpm @deepseek-ai/dsh
-cargo install e-dsh --locked
-dshe setup
-```
+[GitHub Releases](https://github.com/gloridifice/e/releases) から `e` の Windows x64 向け ZIP または Linux x64 向け tarball をダウンロードします。`SHA256SUMS` で検証し、`e.exe` または `e` を `PATH` の通ったディレクトリに展開してください。Rust と Cargo でソースからインストールする場合は、リポジトリのルートで `cargo install --path crates/e-agent --locked` を実行します。
 
-**Pi — `pie`**
+Pi を使うには、プロジェクトのディレクトリで `e` を実行します。DSH を使う場合は、先に `e dsh setup` を実行し、プロジェクトのディレクトリで `e --agent dsh` を実行します。
 
-```bash
-npm install --global @earendil-works/pi-coding-agent
-cargo install e-pi --locked
-```
-
-Rust をインストールしない場合は、[GitHub Releases](https://github.com/gloridifice/e/releases) から Windows x64 の ZIP または Linux x64 の tarball をダウンロードしてください。`SHA256SUMS` で検証し、実行ファイルを `PATH` の通ったディレクトリに展開します。各アーカイブには両方のフロントエンドが含まれます。選んだエージェントの npm 依存パッケージは上記のコマンドでインストールしてください。DSH には引き続き Git と `dshe setup` が必要です。
-
-プロジェクトのディレクトリで `dshe` または `pie` を実行し、`/login` でプロバイダーへの接続を設定します。`dshe` は専用の DSH サービスを自動起動します。`pie` は Pi の認証情報、モデル、拡張機能、セッションファイルをそのまま利用します。
-
-どちらのフロントエンドでも `/help` でキー操作を確認できます。Pi の起動オプションは `pie --help` を参照してください。互換性の詳細は [DSH のセットアップと更新](../doco/guides/dsh-integration.md)、[Pi ランタイムの要件](../doco/guides/development.md#prerequisites)に記載しています。
+起動オプションは `e --help`、アプリ内のキー操作は `/help` で確認できます。[DSH のセットアップと更新](../doco/guides/dsh-integration.md)と[ランタイムの要件](../doco/guides/development.md#prerequisites)も参照してください。
 
 ### 更新
 
-選んだフロントエンドに対応する npm と Cargo のインストールコマンドを再実行してください。ビルド済みバイナリを使う場合は、最新リリースの実行ファイルに置き換えます。
-
-DSH または `dshe` の更新後は `dshe setup` を再実行し、稼働中の DSH サービスを再起動して新しいブリッジを読み込んでください。`/reload` ではこの再起動を代替できません。
+新しいリリースの実行ファイルに置き換えるか、ローカルのリポジトリを更新して Cargo のインストールコマンドを再実行します。DSH を使う場合は、DSH または `e` の更新後に `e dsh setup` を再実行し、稼働中の DSH サービスを再起動して新しいブリッジを読み込んでください。
 
 ## 機能
 
@@ -64,7 +50,7 @@ DSH または `dshe` の更新後は `dshe setup` を再実行し、稼働中の
 
 ## 設定
 
-一般的な設定は `/settings` で変更できます。両フロントエンドで共有する設定ディレクトリは `/econfig` で確認できます。
+一般的な設定は `/settings` で変更できます。設定ディレクトリは `/econfig` で確認できます。
 
 - Windows：`%APPDATA%\e`
 - Linux：`$XDG_CONFIG_HOME/e`（既定値は `~/.config/e`）
@@ -81,10 +67,10 @@ Git と Rust/Cargo が必要です。実行時には上記のランタイム要�
 ```bash
 git clone https://github.com/gloridifice/e.git
 cd e
-cargo build --release --locked -p e-dsh -p e-pi --bins
+cargo build --release --locked -p e-agent --bin e
 ```
 
-実行ファイルは `target/release/` に生成されます。チェックアウトしたソースからのインストール、ブリッジの変更、プロファイリング用ビルドについては[開発ガイド](../doco/guides/development.md)を参照してください。
+実行ファイルは `target/release/e`（Windows では `target/release/e.exe`）です。チェックアウトしたソースからのインストール、ブリッジの変更、プロファイリング用ビルドについては[開発ガイド](../doco/guides/development.md)を参照してください。
 
 ## ライセンス
 

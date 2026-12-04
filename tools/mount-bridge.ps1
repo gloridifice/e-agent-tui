@@ -1,6 +1,6 @@
 # mount-bridge.ps1 — link dsh-tui-bridge into a DSH profile, creating the
 # profile skeleton first when it does not exist (used for both the `web`
-# profile and the eagent launcher's dedicated `e` profile).
+# profile and the application's dedicated `e` profile).
 #
 # Idempotent: safe to rerun. Requires write access to $DSH_HOME.
 param(
@@ -112,4 +112,4 @@ if ($patch -match 'tui-bridge') {
 Write-Host ''
 Write-Host "Next:  dsh plugin --profile $Profile install"
 Write-Host "Then:  dsh --profile $Profile --dump-config | Select-String tui-bridge"
-Write-Host "Then:  open eagent --agent dsh (the first eligible send acquires the profile) or run dsh --profile $Profile"
+Write-Host "Then:  open e --agent dsh (the first eligible send acquires the profile) or run dsh --profile $Profile"

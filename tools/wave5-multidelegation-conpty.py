@@ -1,4 +1,4 @@
-"""Windows ConPTY: drive real eagent with offline Pi, Codex, and ACP workers."""
+"""Windows ConPTY: drive e with offline Pi, Codex, and ACP workers."""
 from contextlib import closing
 import http.client
 import json

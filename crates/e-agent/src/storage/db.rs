@@ -186,6 +186,51 @@ impl Database {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(super) fn recent_for_picker(&self) -> Result<Vec<ResumePickerEntry>> {
+        // Allow for activation and other records ahead of the first prompt without scanning a long transcript.
+        const TITLE_HEAD_RECORDS: i64 = 128;
+        let recent = self.recent()?;
+        let mut first_user = self.sql.prepare(
+            "SELECT body FROM (
+                SELECT seq, body FROM records WHERE conversation = ? ORDER BY seq LIMIT ?
+             ) WHERE CASE WHEN json_valid(body) THEN json_extract(body, '$.kind') END = 'user'
+             ORDER BY seq LIMIT 1",
+        )?;
+        recent
+            .into_iter()
+            .map(|row| {
+                let saved_title = row.title.trim();
+                let title = if saved_title.is_empty() || saved_title == DEFAULT_CONVERSATION_TITLE {
+                    let body: Option<String> = first_user
+                        .query_row(params![row.id, TITLE_HEAD_RECORDS], |record| record.get(0))
+                        .optional()?;
+                    match body
+                        .as_deref()
+                        .and_then(|body| serde_json::from_str(body).ok())
+                    {
+                        Some(RecordContent::User { text }) => text
+                            .split(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'])
+                            .map(|line| {
+                                line.trim_matches(|ch: char| ch.is_whitespace() || ch.is_control())
+                            })
+                            .find(|line| !line.is_empty())
+                            .unwrap_or_default()
+                            .to_owned(),
+                        _ => String::new(),
+                    }
+                } else {
+                    saved_title.to_owned()
+                };
+                Ok(ResumePickerEntry {
+                    id: row.id,
+                    title,
+                    workspace: row.workspace,
+                    activity_unix_ms: row.activity_unix_ms,
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn bindings(&self, id: &ConversationId) -> Result<Vec<Binding>> {
         let mut query = self.sql.prepare(
             "SELECT id, agent_instance, compatibility, resume_ref, source_id

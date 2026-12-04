@@ -25,17 +25,21 @@ pub(super) fn render_question_page(
         .filter(|header| !header.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| crate::i18n::tr(language, "input_page.question.title"));
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("❯ ", Style::default().fg(theme.input.hint.fg)),
-            Span::styled(title, Style::default().fg(theme.fg)),
-            Span::styled(
-                format!("  ({}/{})", batch.current + 1, batch.questions.len()),
-                Style::default().fg(theme.dim),
-            ),
-        ])),
-        regions.header,
-    );
+    let mut heading = vec![Span::styled("❯ ", Style::default().fg(theme.input.hint.fg))];
+    if let Some(source) = &batch.source_label {
+        heading.push(Span::styled(
+            format!("[{source}] "),
+            Style::default().fg(theme.dim),
+        ));
+    }
+    heading.extend([
+        Span::styled(title, Style::default().fg(theme.fg)),
+        Span::styled(
+            format!("  ({}/{})", batch.current + 1, batch.questions.len()),
+            Style::default().fg(theme.dim),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(Line::from(heading)), regions.header);
 
     let width = regions.body.width.max(1) as usize;
     let question_lines = wrap_text(&question.question, width);

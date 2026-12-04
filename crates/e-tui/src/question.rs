@@ -8,6 +8,7 @@
 pub struct QuestionBatch {
     pub rpc_id: String,
     pub session_id: String,
+    pub source_label: Option<String>,
     pub questions: Vec<crate::agent::Question>,
     pub current: usize,
     pub sel: usize,
@@ -23,6 +24,7 @@ impl QuestionBatch {
         Self {
             rpc_id,
             session_id,
+            source_label: None,
             questions,
             current: 0,
             sel: 0,

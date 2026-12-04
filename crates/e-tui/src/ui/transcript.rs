@@ -259,6 +259,7 @@ fn user_markdown_lines(card: &ContentCard, state: &TuiApp, width: usize) -> Vec<
                 RenderLine::layout_rows(Some(render_line), render_line.line.clone(), width)
                     .flat_map(|row| row.wrap(width))
                     .map(|mut row| {
+                        row.math_image = None;
                         if render_line.fill {
                             let style = theme.markdown.code_block_bg.style();
                             row.line = row.line.patch_style(style);
@@ -692,12 +693,18 @@ fn markdown_block_lines<'a>(
         }
     }
     let layout = state.render.markdown_layout.lines(&block.id);
+    let settled = !block.streaming && !state.render.transcript_reveals.contains_key(&block.id);
     rendered
         .into_iter()
         .enumerate()
         .flat_map(move |(index, line)| {
             let source = layout.and_then(|layout| layout.get(index));
-            RenderLine::layout_rows(source, line, area_width).map(move |row| (row, source))
+            RenderLine::layout_rows(source, line, area_width).map(move |mut row| {
+                if !settled {
+                    row.math_image = None;
+                }
+                (row, source)
+            })
         })
 }
 

@@ -1,5 +1,6 @@
 use super::*;
 use std::time::{Instant, SystemTime};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) fn render_resume_page(
     frame: &mut Frame,
@@ -55,7 +56,13 @@ pub(super) fn render_resume_page(
         let title = if session.title.is_empty() && page.titles_pending {
             crate::i18n::tr(language, "input_page.resume.title_loading")
         } else if session.title.is_empty() {
-            crate::i18n::tr(language, "input_page.resume.unnamed")
+            let unnamed = crate::i18n::tr(language, "input_page.resume.unnamed");
+            if page.is_application() {
+                let short_id = session.id.get(..8).unwrap_or(&session.id);
+                format!("{unnamed} {short_id}")
+            } else {
+                unnamed
+            }
         } else {
             session.title.clone()
         };
@@ -83,7 +90,21 @@ pub(super) fn render_resume_page(
             );
             label
         });
-        rows.push(resume_row(&title, age.as_deref(), focused, width, theme));
+        rows.push(
+            if let Some(workspace) = page.application_workspace(&session.id) {
+                render_resume_row(
+                    &title,
+                    Some(workspace),
+                    session.title.is_empty(),
+                    age.as_deref(),
+                    focused,
+                    width,
+                    theme,
+                )
+            } else {
+                resume_row(&title, age.as_deref(), focused, width, theme)
+            },
+        );
     }
     if filtered.is_empty() {
         let key = if page.search_pending() {
@@ -117,20 +138,74 @@ fn resume_row(
     width: usize,
     theme: &Theme,
 ) -> Line<'static> {
+    render_resume_row(title, None, false, age, focused, width, theme)
+}
+
+fn render_resume_row(
+    title: &str,
+    workspace: Option<&str>,
+    reserve_full_title: bool,
+    age: Option<&str>,
+    focused: bool,
+    width: usize,
+    theme: &Theme,
+) -> Line<'static> {
     let marker = trim_to_width(if focused { "› " } else { "  " }, width.min(2));
     let available = width.saturating_sub(UnicodeWidthStr::width(marker.as_str()));
-    let age = trim_to_width(age.unwrap_or(""), available);
+    let full_title_width = UnicodeWidthStr::width(title);
+    let age_budget = if workspace.is_some() {
+        available.saturating_sub(full_title_width.min(6) + 1)
+    } else {
+        available
+    };
+    let age = trim_to_width(age.unwrap_or(""), age_budget);
     let age_width = UnicodeWidthStr::width(age.as_str());
-    let title_width = available.saturating_sub(age_width + usize::from(age_width > 0));
+    let content_width = available.saturating_sub(age_width + usize::from(age_width > 0));
+    let title_reserve = if reserve_full_title {
+        full_title_width
+    } else {
+        full_title_width.min(16.max(content_width / 2))
+    };
+    let workspace_budget = content_width
+        .saturating_sub(title_reserve + 1)
+        .min(content_width / 2);
+    let workspace = workspace
+        .filter(|_| workspace_budget >= 8)
+        .map_or_else(String::new, |path| clip_workspace(path, workspace_budget));
+    let workspace_width = UnicodeWidthStr::width(workspace.as_str());
+    let title_width =
+        content_width.saturating_sub(workspace_width + usize::from(workspace_width > 0));
     let title = trim_to_width(title, title_width);
-    let gap = available.saturating_sub(UnicodeWidthStr::width(title.as_str()) + age_width);
+    let before_age = usize::from(workspace_width > 0 && age_width > 0);
+    let gap = available.saturating_sub(
+        UnicodeWidthStr::width(title.as_str()) + workspace_width + before_age + age_width,
+    );
     let title_style = input_page_item_style(theme, focused, false);
     Line::from(vec![
         Span::styled(marker, title_style),
         Span::styled(title, title_style),
         Span::raw(" ".repeat(gap)),
+        Span::styled(workspace, Style::default().fg(theme.activity.detail.fg)),
+        Span::raw(" ".repeat(before_age)),
         Span::styled(age, Style::default().fg(theme.dim)),
     ])
+}
+
+fn clip_workspace(path: &str, budget: usize) -> String {
+    if UnicodeWidthStr::width(path) <= budget {
+        return path.to_owned();
+    }
+    let mut remaining = budget - UnicodeWidthStr::width("…");
+    let mut start = path.len();
+    for (offset, grapheme) in path.grapheme_indices(true).rev() {
+        let width = UnicodeWidthStr::width(grapheme);
+        let Some(next) = remaining.checked_sub(width) else {
+            break;
+        };
+        remaining = next;
+        start = offset;
+    }
+    format!("…{}", path[start..].trim_start())
 }
 
 #[cfg(test)]

@@ -1,6 +1,9 @@
 use super::*;
 use e_agent::storage::{ConversationId, Store};
-use e_tui::{agent::SessionSummary, input_page::InputPage};
+use e_tui::{
+    agent::SessionSummary,
+    input_page::{ApplicationResumeRow, InputPage},
+};
 use std::time::{Duration, UNIX_EPOCH};
 
 impl Conversation {
@@ -12,25 +15,20 @@ impl Conversation {
         if !requested {
             return false;
         }
-        let list = store.recent().await.map(|rows| {
+        let list = store.recent_for_picker().await.map(|rows| {
             rows.into_iter()
-                .map(|row| SessionSummary {
-                    id: row.id.as_str().into(),
-                    title: format!(
-                        "{}  {} · {}",
-                        &row.id.as_str()[..8],
-                        row.title,
-                        row.workspace
-                    )
-                    .chars()
-                    .map(|ch| if ch.is_control() { ' ' } else { ch })
-                    .collect(),
-                    live: &row.id == self.local().lease.id(),
-                    created_at: 0,
-                    modified_at: row.activity_unix_ms.and_then(|ms| {
-                        let elapsed = Duration::from_millis(ms.try_into().ok()?);
-                        UNIX_EPOCH.checked_add(elapsed)
-                    }),
+                .map(|row| ApplicationResumeRow {
+                    session: SessionSummary {
+                        id: row.id.as_str().into(),
+                        title: row.title,
+                        live: &row.id == self.local().lease.id(),
+                        created_at: 0,
+                        modified_at: row.activity_unix_ms.and_then(|ms| {
+                            let elapsed = Duration::from_millis(ms.try_into().ok()?);
+                            UNIX_EPOCH.checked_add(elapsed)
+                        }),
+                    },
+                    workspace: row.workspace,
                 })
                 .collect()
         });

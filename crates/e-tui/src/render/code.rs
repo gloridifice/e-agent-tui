@@ -90,6 +90,7 @@ pub(super) fn render_mermaid_block(
         fill: true,
         code_body: false,
         copy: None,
+        math_image: None,
     });
 
     match crate::mermaid::render(&source, 0) {
@@ -135,6 +136,7 @@ pub(super) fn render_mermaid_block(
                     fill: true,
                     code_body: false,
                     copy: None,
+                    math_image: None,
                 });
             }
         }
@@ -158,6 +160,7 @@ pub(super) fn render_mermaid_block(
                 fill: true,
                 code_body: false,
                 copy: None,
+                math_image: None,
             });
             for (i, line) in content.iter().enumerate() {
                 out.push(RenderLine {
@@ -171,6 +174,7 @@ pub(super) fn render_mermaid_block(
                     fill: true,
                     code_body: false,
                     copy: None,
+                    math_image: None,
                 });
             }
         }
@@ -210,6 +214,7 @@ pub(super) fn render_diff_block(
                 fill: false,
                 code_body: false,
                 copy: None,
+                math_image: None,
             }),
     );
     block_bottom_pad(unit, theme, out);
@@ -252,6 +257,7 @@ pub(super) fn render_code_block(
             fill: true,
             code_body: true,
             copy: None,
+            math_image: None,
         });
     }
     block_bottom_pad(unit, theme, out);
@@ -331,6 +337,7 @@ fn block_header(
         fill: true,
         code_body: false,
         copy: None,
+        math_image: None,
     });
 }
 
@@ -347,5 +354,6 @@ fn block_bottom_pad(unit: u64, theme: &Theme, out: &mut Vec<RenderLine>) {
         fill: true,
         code_body: false,
         copy: None,
+        math_image: None,
     });
 }

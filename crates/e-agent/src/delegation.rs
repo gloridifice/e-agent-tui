@@ -342,14 +342,14 @@ impl Delegation {
         Some(id)
     }
 
-    pub fn interact(&mut self, event: ChildEvent) -> Option<(&TaskId, &'static str)> {
-        let (id, _) = self
+    pub fn interact(&mut self, event: ChildEvent) {
+        if let Some((id, _)) = self
             .children
             .iter()
-            .find(|(_, child)| child.binding == event.binding)?;
-        self.interactions
-            .observe(event, id)
-            .map(|notice| (id, notice))
+            .find(|(_, child)| child.binding == event.binding)
+        {
+            self.interactions.observe(event, id);
+        }
     }
 
     pub fn sync_retry_status(&self, state: &mut e_tui::runtime::state::RuntimeState) {

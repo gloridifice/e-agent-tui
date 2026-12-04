@@ -1,6 +1,13 @@
 //! Catalog-backed Input Page state.
 
 use super::*;
+use std::collections::HashMap;
+use unicode_segmentation::UnicodeSegmentation;
+
+pub struct ApplicationResumeRow {
+    pub session: SessionSummary,
+    pub workspace: String,
+}
 
 /// `/resume` session list. The page is visible immediately in a loading
 /// state; the bridge may then send a fast header-only list followed by the
@@ -15,7 +22,7 @@ pub struct ResumePage {
     pub titles_pending: bool,
     pub paging: crate::resume::ResumePaging,
     pub(crate) age_refresh: Option<std::time::Instant>,
-    application: bool,
+    application_workspaces: Option<HashMap<String, String>>,
 }
 
 impl ResumePage {
@@ -29,31 +36,54 @@ impl ResumePage {
             titles_pending: false,
             paging: crate::resume::ResumePaging::default(),
             age_refresh: None,
-            application: false,
+            application_workspaces: None,
         }
     }
 
     pub(super) fn application() -> Self {
         Self {
-            application: true,
+            application_workspaces: Some(HashMap::new()),
             ..Self::loading()
         }
     }
 
     pub(crate) fn is_application(&self) -> bool {
-        self.application
+        self.application_workspaces.is_some()
+    }
+
+    pub(crate) fn application_workspace(&self, id: &str) -> Option<&str> {
+        self.application_workspaces
+            .as_ref()?
+            .get(id)
+            .map(String::as_str)
     }
 
     pub fn needs_application_list(&self) -> bool {
-        self.application && self.loading
+        self.is_application() && self.loading
     }
 
-    pub fn apply_application_list(&mut self, result: Result<Vec<SessionSummary>, String>) {
+    pub fn apply_application_list(&mut self, result: Result<Vec<ApplicationResumeRow>, String>) {
         if !self.needs_application_list() {
             return;
         }
         match result {
-            Ok(rows) => self.replace_sessions(rows, false),
+            Ok(rows) => {
+                let (sessions, workspaces) = rows
+                    .into_iter()
+                    .map(
+                        |ApplicationResumeRow {
+                             mut session,
+                             workspace,
+                         }| {
+                            session.title = bounded_resume_title(&session.title);
+                            let workspace = (session.id.clone(), plain_resume_field(&workspace));
+                            (session, workspace)
+                        },
+                    )
+                    .unzip();
+                self.application_workspaces = Some(workspaces);
+                self.replace_sessions(sessions, false);
+            }
             Err(error) => {
                 self.loading = false;
                 self.paging.diagnostic = Some(error);
@@ -62,7 +92,7 @@ impl ResumePage {
     }
 
     pub fn take_request(&mut self, workspace: &str) -> Option<crate::resume::ResumeRequest> {
-        if self.application {
+        if self.is_application() {
             return None;
         }
         if self.paging.bind_workspace(workspace) {
@@ -86,7 +116,7 @@ impl ResumePage {
         workspace: &str,
         parents: &crate::resume::SessionParents,
     ) -> bool {
-        if self.application || !self.paging.admit(&batch, workspace) {
+        if self.is_application() || !self.paging.admit(&batch, workspace) {
             return false;
         }
         let selected = self.selected_id().map(str::to_owned);
@@ -109,7 +139,7 @@ impl ResumePage {
 
     pub fn search_pending(&self) -> bool {
         self.loading
-            || (!self.application
+            || (!self.is_application()
                 && (self.paging.loading() || (!self.query.is_empty() && self.paging.has_more)))
     }
 
@@ -134,6 +164,9 @@ impl ResumePage {
             .map(|session| {
                 session.title.to_lowercase().contains(&query)
                     || session.id.to_lowercase().contains(&query)
+                    || self
+                        .application_workspace(&session.id)
+                        .is_some_and(|workspace| workspace.to_lowercase().contains(&query))
             })
             .collect();
         for row in rows.iter().rev() {
@@ -168,7 +201,7 @@ impl ResumePage {
     }
 
     pub fn apply_sessions(&mut self, sessions: Vec<SessionSummary>, titles_pending: bool) {
-        if !self.application {
+        if !self.is_application() {
             self.replace_sessions(sessions, titles_pending);
         }
     }
@@ -207,7 +240,7 @@ impl ResumePage {
             Command(Action::Confirm) => self
                 .selected_id()
                 .map(|session_id| {
-                    if self.application {
+                    if self.is_application() {
                         PageOutcome {
                             close: true,
                             effects: vec![PageEffect::OpenConversation(session_id.to_owned())],
@@ -235,6 +268,29 @@ impl ResumePage {
             _ => PageOutcome::default(),
         }
     }
+}
+
+fn plain_resume_field(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+fn bounded_resume_title(text: &str) -> String {
+    const MAX_TITLE_BYTES: usize = 512;
+    let plain = plain_resume_field(text);
+    let text = plain.trim();
+    if text.len() <= MAX_TITLE_BYTES {
+        return text.to_owned();
+    }
+    let budget = MAX_TITLE_BYTES - '…'.len_utf8();
+    let end = text
+        .grapheme_indices(true)
+        .map(|(start, grapheme)| start + grapheme.len())
+        .take_while(|end| *end <= budget)
+        .last()
+        .unwrap_or(0);
+    format!("{}…", text[..end].trim_end())
 }
 
 pub struct ModelPage {

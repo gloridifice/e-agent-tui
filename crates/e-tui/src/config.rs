@@ -298,6 +298,21 @@ impl<'de> Deserialize<'de> for PaneWidthPercent {
     }
 }
 
+pub(crate) fn valid_herdr_fallback_cell_aspect(aspect: f64) -> bool {
+    (1.0..=4.0).contains(&aspect)
+}
+
+fn deserialize_herdr_fallback_cell_aspect<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = toml::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_float()
+        .or_else(|| value.as_integer().map(|integer| integer as f64))
+        .filter(|&aspect| valid_herdr_fallback_cell_aspect(aspect)))
+}
+
 pub use e_runtime::CompactionModel;
 
 // ---------- full config ----------
@@ -393,6 +408,12 @@ pub struct Config {
     pub thinking_lines: usize,
     pub show_timestamps: bool,
     pub mermaid_enabled: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_herdr_fallback_cell_aspect",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub herdr_fallback_cell_aspect: Option<f64>,
     /// Maximum visible assistant-reply graphemes per second.
     pub message_chars_per_second: RevealRate,
     /// Maximum visible wrapped Preview display rows per second.

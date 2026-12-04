@@ -57,6 +57,7 @@ pub(crate) struct CopyRow {
 pub(crate) struct LayoutLine {
     pub line: Line<'static>,
     pub copy: CopyRow,
+    pub math_image: Option<crate::math_graphics::MathImage>,
 }
 
 impl From<Line<'static>> for LayoutLine {
@@ -64,6 +65,7 @@ impl From<Line<'static>> for LayoutLine {
         let end = line.width();
         Self {
             line,
+            math_image: None,
             copy: CopyRow {
                 content: 0..end,
                 join_before: None,
@@ -132,6 +134,7 @@ impl LayoutLine {
                 previous_column = end;
                 Self {
                     line: Line::from(spans).patch_style(base),
+                    math_image: None,
                     copy: CopyRow {
                         content: self.copy.content.start.saturating_sub(start)
                             ..self.copy.content.end.min(end).saturating_sub(start),

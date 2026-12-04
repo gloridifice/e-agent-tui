@@ -59,6 +59,7 @@ pub(super) fn render_table(
                 fill: false,
                 code_body: false,
                 copy: None,
+                math_image: None,
             });
         }
         return;
@@ -140,6 +141,7 @@ fn push_plain(out: &mut Vec<RenderLine>, unit: u64, s: String, style: Style) {
         fill: false,
         code_body: false,
         copy: None,
+        math_image: None,
     });
 }
 
@@ -178,6 +180,7 @@ fn push_table_cells(
         fill: false,
         code_body: false,
         copy: None,
+        math_image: None,
     });
 }
 
@@ -377,6 +380,7 @@ fn push_table_cell_rows(
             fill: false,
             code_body: false,
             copy: None,
+            math_image: None,
         });
     }
 }

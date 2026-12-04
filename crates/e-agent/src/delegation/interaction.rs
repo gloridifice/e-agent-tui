@@ -1,10 +1,7 @@
 use std::collections::VecDeque;
 
 use e_agent::storage::TaskId;
-use e_runtime::{
-    agent::{InteractionEvent, Question},
-    AgentRequest, Binding,
-};
+use e_runtime::{agent::InteractionEvent, AgentRequest, Binding};
 use e_tui::{
     input_page::InputPageSession,
     runtime::state::{ApprovalCard, QuestionBatch, RuntimeState},
@@ -24,15 +21,13 @@ enum Pending {
         confirm_id: Option<String>,
     },
     Questions {
-        id: String,
         request_id: String,
-        session_id: String,
-        questions: Vec<Question>,
+        batch: QuestionBatch,
     },
 }
 
 impl Interactions {
-    pub(super) fn observe(&mut self, event: ChildEvent, task: &TaskId) -> Option<&'static str> {
+    pub(super) fn observe(&mut self, event: ChildEvent, task: &TaskId) {
         let binding = event.binding;
         match event.interaction {
             InteractionEvent::Approval {
@@ -59,7 +54,6 @@ impl Interactions {
                         confirm_id: None,
                     },
                 ));
-                Some("Waiting for approval")
             }
             InteractionEvent::Approval {
                 id,
@@ -81,11 +75,9 @@ impl Interactions {
                         confirm_id: Some(id),
                     },
                 ));
-                Some("Waiting for confirmation")
             }
             InteractionEvent::ApprovalWithdrawn { key } => {
                 self.0.retain(|(_, pending)| !matches!(pending, Pending::Approval { card, .. } if card.review.as_ref().is_some_and(|review| review.key == key)));
-                None
             }
             InteractionEvent::Question {
                 request_id,
@@ -93,22 +85,15 @@ impl Interactions {
                 questions,
             } => {
                 let id = format!("{QUESTION_PREFIX}{}{request_id}", task.as_str());
-                self.0.push_back((
-                    binding,
-                    Pending::Questions {
-                        id,
-                        request_id,
-                        session_id,
-                        questions,
-                    },
-                ));
-                Some("Waiting for an answer")
+                let mut batch = QuestionBatch::new(id, session_id, questions);
+                batch.source_label = Some(format!("App Task {}", &task.as_str()[..8]));
+                self.0
+                    .push_back((binding, Pending::Questions { request_id, batch }));
             }
             InteractionEvent::QuestionResolved { request_id, .. } => {
                 self.0.retain(|(owner, pending)| *owner != binding || !matches!(pending, Pending::Questions { request_id: native, .. } if *native == request_id));
-                None
             }
-            _ => None,
+            _ => {}
         }
     }
 
@@ -136,10 +121,10 @@ impl Interactions {
                     AgentRequest::ApprovalAnswer { id, .. },
                 ) => &card.id == id,
                 (
-                    Pending::Questions { id, .. },
+                    Pending::Questions { batch, .. },
                     AgentRequest::AnswerQuestions { request_id, .. }
                     | AgentRequest::CancelQuestions { request_id },
-                ) => id == request_id,
+                ) => &batch.rpc_id == request_id,
                 _ => false,
             })?;
         let (binding, pending) = self.0.remove(index)?;
@@ -184,7 +169,7 @@ impl Interactions {
             .as_deref()
             .filter(|id| id.starts_with(QUESTION_PREFIX))
         {
-            if !self.0.iter().any(|(_, pending)| matches!(pending, Pending::Questions { id: pending, .. } if pending == id)) {
+            if !self.0.iter().any(|(_, pending)| matches!(pending, Pending::Questions { batch, .. } if batch.rpc_id == id)) {
                 if ui.input_page.as_ref().and_then(InputPageSession::question_rpc_id) == Some(id) {
                     ui.input_page = None;
                 }
@@ -201,21 +186,9 @@ impl Interactions {
         let ui = &mut state.interaction;
         match self.0.front() {
             Some((_, Pending::Approval { card, .. })) => ui.approval = Some(card.clone()),
-            Some((
-                _,
-                Pending::Questions {
-                    id,
-                    session_id,
-                    questions,
-                    ..
-                },
-            )) => {
-                ui.question = Some(id.clone());
-                ui.input_page = Some(InputPageSession::question(QuestionBatch::new(
-                    id.clone(),
-                    session_id.clone(),
-                    questions.clone(),
-                )));
+            Some((_, Pending::Questions { batch, .. })) => {
+                ui.question = Some(batch.rpc_id.clone());
+                ui.input_page = Some(InputPageSession::question(batch.clone()));
             }
             None => {}
         }

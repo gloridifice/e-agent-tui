@@ -81,6 +81,10 @@ pub struct TerminalOwner {
     counters: IoCounters,
     sync_output: bool,
     restored: bool,
+    graphics_probed: bool,
+    math_graphics: Option<crate::math_graphics::MathGraphics>,
+    #[cfg(windows)]
+    cell_pixels: Option<tokio::sync::watch::Receiver<ratatui_image::FontSize>>,
 }
 
 impl TerminalOwner {
@@ -150,7 +154,67 @@ impl TerminalOwner {
             counters,
             sync_output,
             restored: false,
+            graphics_probed: false,
+            math_graphics: None,
+            #[cfg(windows)]
+            cell_pixels: None,
         })
+    }
+
+    pub async fn negotiate_math_graphics(
+        &mut self,
+        input: &mut crate::runtime::ProductionTerminalEvents,
+        diagnostic: bool,
+    ) {
+        if std::mem::replace(&mut self.graphics_probed, true) {
+            return;
+        }
+        let evidence = input.probe_graphics().await;
+        let selected = evidence.and_then(|p| p.selected());
+        if diagnostic {
+            eprintln!(
+                "[e timing] math graphics: {evidence:?}; selected: {:?}",
+                selected.map(|(protocol, _, _)| protocol)
+            );
+        }
+        if let Some((protocol, font, default_bg)) = selected {
+            self.math_graphics = Some(crate::math_graphics::MathGraphics::new(
+                protocol, font, default_bg,
+            ));
+            #[cfg(windows)]
+            {
+                self.cell_pixels = Some(input.watch_cell_pixels(font));
+            }
+        }
+    }
+
+    pub fn set_herdr_fallback_cell_aspect(&mut self, aspect: Option<f64>) -> bool {
+        self.math_graphics.as_mut().is_some_and(|graphics| {
+            graphics.set_herdr_fallback_cell_aspect(
+                aspect.filter(|&aspect| crate::config::valid_herdr_fallback_cell_aspect(aspect)),
+            )
+        })
+    }
+
+    #[cfg(unix)]
+    pub fn refresh_math_cell_pixels(&mut self, columns: u16, rows: u16) {
+        if let Some(graphics) = &mut self.math_graphics {
+            if let Some(font) = super::input::graphics::window_cell_font(Some((columns, rows))) {
+                graphics.set_font(font);
+            }
+        }
+    }
+
+    pub async fn wait_for_math_metric_change(&mut self) {
+        #[cfg(windows)]
+        if let (Some(graphics), Some(pixels)) = (&mut self.math_graphics, &mut self.cell_pixels) {
+            while pixels.changed().await.is_ok() {
+                if graphics.set_font(*pixels.borrow_and_update()) {
+                    return;
+                }
+            }
+        }
+        std::future::pending().await
     }
 
     pub fn size(&self) -> io::Result<Size> {
@@ -173,15 +237,23 @@ impl TerminalOwner {
 
         let mut cursor_anchor = None;
         let mut render_elapsed = Duration::ZERO;
+        let graphics = &mut self.math_graphics;
+        let images = crate::math_graphics::FrameImages::begin(graphics.is_some());
         let draw_result = self
             .terminal
             .draw(|frame| {
                 let render_started = Instant::now();
                 cursor_anchor = render(frame);
+                if let Some(graphics) = graphics {
+                    graphics.paint(images.take(), frame.buffer_mut());
+                }
                 render_elapsed = render_started.elapsed();
             })
-            .map(|_| ());
-        let frame_result = draw_result.and_then(|()| {
+            .map(|frame| frame.area);
+        let frame_result = draw_result.and_then(|viewport| {
+            if let Some(graphics) = graphics {
+                graphics.submit(self.terminal.backend_mut(), viewport)?;
+            }
             if let Some(position) = cursor_anchor {
                 self.terminal.set_cursor_position(position)
             } else {
@@ -207,11 +279,18 @@ impl TerminalOwner {
         } else {
             Ok(())
         };
+        let graphics_result = self
+            .math_graphics
+            .as_mut()
+            .map_or(Ok(()), |graphics| graphics.clear(backend));
         let command_result = leave_terminal_modes(backend);
         let raw_result = disable_raw_mode();
         remember_success(
             &mut self.restored,
-            sync_result.and(command_result).and(raw_result),
+            sync_result
+                .and(graphics_result)
+                .and(command_result)
+                .and(raw_result),
         )
     }
 }

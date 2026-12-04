@@ -37,6 +37,7 @@ pub struct RenderLine {
     pub fill: bool,
     pub(crate) code_body: bool,
     pub(crate) copy: Option<crate::wrap::CopyRow>,
+    pub(crate) math_image: Option<crate::math_graphics::MathImage>,
 }
 
 impl RenderLine {
@@ -53,7 +54,14 @@ impl RenderLine {
                     content: 0..source.line.width(),
                     join_before: None,
                 });
-                (Some(crate::wrap::LayoutLine { line, copy }), None)
+                (
+                    Some(crate::wrap::LayoutLine {
+                        line,
+                        copy,
+                        math_image: source.math_image.clone(),
+                    }),
+                    None,
+                )
             }
         } else {
             (Some(line.into()), None)
@@ -271,6 +279,7 @@ fn blank_row(unit: u64, atomic: bool) -> RenderLine {
         fill: false,
         code_body: false,
         copy: None,
+        math_image: None,
     }
 }
 
@@ -401,6 +410,7 @@ fn render_block(
                     fill: false,
                     code_body: false,
                     copy: None,
+                    math_image: None,
                 });
             }
         }
@@ -449,6 +459,7 @@ fn render_block(
                     fill: false,
                     code_body: false,
                     copy: None,
+                    math_image: None,
                 });
             }
         }
@@ -496,6 +507,7 @@ fn render_block(
                 fill: false,
                 code_body: false,
                 copy: None,
+                math_image: None,
             });
         }
         BlockKind::Html => {
@@ -508,6 +520,7 @@ fn render_block(
                     fill: false,
                     code_body: false,
                     copy: None,
+                    math_image: None,
                 });
             }
         }
@@ -567,6 +580,7 @@ fn render_quote(
                     fill: false,
                     code_body: false,
                     copy: Some(row.copy),
+                    math_image: None,
                 });
             }
         }
@@ -800,6 +814,7 @@ impl ListRenderer<'_> {
                     fill: false,
                     code_body: false,
                     copy: Some(row.copy),
+                    math_image: None,
                 });
             }
             self.raw_line_no += 1;

@@ -1,6 +1,6 @@
 //! Transcript rendering cache, isolated from session/event projection.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ratatui::text::Line;
 
@@ -64,6 +64,7 @@ pub struct TranscriptRenderCache {
     /// Styled, unwrapped base lines. Gaps are represented as empty lines.
     pub lines: Vec<Line<'static>>,
     pub(crate) copy_rows: Vec<crate::wrap::CopyRow>,
+    pub(crate) math_images: BTreeMap<usize, crate::math_graphics::MathImage>,
     pub valid: bool,
     pub tail_dirty: bool,
     /// Earliest message whose reveal changed base-line count/content. The UI

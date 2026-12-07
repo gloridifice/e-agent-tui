@@ -3,7 +3,7 @@
 > Status: Current
 > Authority: Repository validation policy and compatibility gates.
 
-Choose checks according to the risk and scope of the change. Run existing checks where relevant; adding, modifying, or expanding tests requires explicit user authorization. Tests should protect behavior or architecture that can realistically regress, not merely increase coverage.
+Choose checks according to the risk and scope of the change. Run existing checks where relevant. Add or update tests to protect behavior or architecture that can realistically regress, not merely to increase coverage.
 
 ## Rust
 

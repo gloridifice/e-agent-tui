@@ -35,6 +35,193 @@ fn overlays() -> RenderOverlays<'static> {
     }
 }
 
+#[test]
+fn transient_response_indicator_hands_off_without_becoming_a_transcript_row() {
+    use crate::agent::{
+        timeline::{LifecycleOutcome, TimelineFact, TimelineRecord},
+        tool::{ActivityState, ToolActivity, ToolCapability, ToolReference},
+    };
+    use crate::runtime::RuntimeState;
+
+    let mut state = RuntimeState::default();
+    state.config.language = crate::Language::English;
+    state.config.thinking_display = "compact".into();
+    let theme = state.theme();
+    let input = InputState::new(&state.config);
+    let mut terminal = Terminal::new(TestBackend::new(88, 20)).unwrap();
+    let mut scroll = ScrollState::default();
+    let mut draw = |state: &mut RuntimeState, scroll: &mut ScrollState| {
+        let mut result = None;
+        terminal
+            .draw(|frame| {
+                result = Some(render_with_cursor_and_selection(
+                    frame,
+                    state,
+                    &input,
+                    scroll,
+                    &theme,
+                    overlays(),
+                    &MouseSelection::default(),
+                    &Presentation::default(),
+                ));
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (
+            find_text(buffer, "Responding..."),
+            result.unwrap().presentation,
+            find_text(buffer, "Thinking...").is_some(),
+            find_text(buffer, "b.rs"),
+        )
+    };
+    let record = |fact| TimelineRecord {
+        sequence: None,
+        time_ms: None,
+        surface: None,
+        source_sequences: Vec::new(),
+        fact,
+    };
+    let chunk = |text: &str, reasoning: &str| TimelineFact::AssistantChunk {
+        text: text.into(),
+        reasoning: reasoning.into(),
+        turn: Some(1),
+        step: None,
+        usage: None,
+    };
+    let tool = |id: &str| {
+        TimelineFact::ToolCall(ToolActivity {
+            id: id.into(),
+            capability: ToolCapability::Read,
+            label: "read".into(),
+            summary: id.into(),
+            state: ActivityState::Running,
+            reference: Some(ToolReference::Path { path: id.into() }),
+            items: Vec::new(),
+            preview: None,
+        })
+    };
+    let result = |id: &str| TimelineFact::ToolResult {
+        activity_id: id.into(),
+        output: String::new(),
+        state: ActivityState::Success,
+        output_truncated: false,
+        execution_metrics: None,
+        starts_thinking: false,
+        mutation_diff: None,
+        mutation_hunks: Vec::new(),
+    };
+
+    state.admit_submission(&crate::PromptInput::text("inspect these files"), true);
+    let (position, presentation, thinking, _) = draw(&mut state, &mut scroll);
+    assert!(!thinking, "waiting alone does not show Thinking");
+    let (x, y) = position.expect("an admitted prompt shows its initial wait");
+    let mut committed = Presentation::default();
+    let mut selection = MouseSelection::default();
+    committed.commit(presentation, &mut selection);
+    selection.handle(
+        PointerEvent::PrimaryPress { column: x, row: y },
+        committed.selection_frame(),
+    );
+    assert!(
+        !selection.is_dragging(),
+        "the fallback cannot anchor selection"
+    );
+    assert_eq!(state.transcript.len(), 1, "only the prompt is semantic");
+    scroll.follow = false;
+    assert!(
+        draw(&mut state, &mut scroll).0.is_none(),
+        "scrollback stays clear"
+    );
+    scroll.follow = true;
+    state.session.status = crate::SessionStatus::Running;
+    state.apply_host_event(&record(TimelineFact::TurnStart));
+    assert!(draw(&mut state, &mut scroll).0.is_some());
+    state.apply_host_event(&record(chunk("", "Inspecting the files")));
+    let (position, _, thinking, _) = draw(&mut state, &mut scroll);
+    assert!(
+        thinking && position.is_none(),
+        "reasoning takes over the row"
+    );
+
+    for fact in [
+        TimelineFact::ToolPreparation {
+            id: "a.rs".into(),
+            name: "read".into(),
+            received_chars: 5,
+            state: ActivityState::Running,
+        },
+        tool("a.rs"),
+        tool("b.rs"),
+        result("a.rs"),
+    ] {
+        state.apply_host_event(&record(fact));
+        assert!(draw(&mut state, &mut scroll).0.is_none());
+    }
+    state.apply_host_event(&record(result("b.rs")));
+    let (wait, _, _, tool_position) = draw(&mut state, &mut scroll);
+    assert_eq!(
+        wait.expect("wait after the last tool").1,
+        tool_position.expect("last tool row").1 + 1,
+        "the response indicator immediately follows the tool row"
+    );
+    state.apply_host_event(&record(tool("c.rs")));
+    state.apply_host_event(&record(chunk("The files agree.", "")));
+    assert!(draw(&mut state, &mut scroll).0.is_none());
+    for fact in [tool("c.rs"), result("c.rs"), chunk("", "")] {
+        state.apply_host_event(&record(fact));
+        assert!(
+            draw(&mut state, &mut scroll).0.is_none(),
+            "late progress and empty chunks cannot bring the wait back once text is flowing"
+        );
+    }
+    state.apply_host_event(&record(TimelineFact::TurnEnd {
+        reason: Some("completed".into()),
+        error_message: None,
+        error_code: None,
+    }));
+    assert!(draw(&mut state, &mut scroll).0.is_none());
+
+    state.apply_host_event(&record(TimelineFact::TurnStart));
+    assert!(draw(&mut state, &mut scroll).0.is_some());
+    state.apply_host_event(&record(TimelineFact::TurnEnd {
+        reason: Some("aborted".into()),
+        error_message: None,
+        error_code: None,
+    }));
+    assert!(
+        draw(&mut state, &mut scroll).0.is_none(),
+        "cancellation clears the wait before idle"
+    );
+
+    state.apply_host_event(&record(TimelineFact::TurnStart));
+    assert!(draw(&mut state, &mut scroll).0.is_some());
+    for fact in [
+        TimelineFact::RetryScheduled {
+            id: "retry".into(),
+            retry: 1,
+            max_retries: Some(2),
+            delay_ms: Some(500),
+            reason: Some("server busy".into()),
+            step: None,
+            covered_turn_end: None,
+        },
+        TimelineFact::RetryFinished {
+            id: "retry".into(),
+            outcome: LifecycleOutcome::Failure,
+            reason: Some("retry failed".into()),
+            covered_turn_end: None,
+        },
+    ] {
+        state.apply_host_event(&record(fact));
+        assert!(draw(&mut state, &mut scroll).0.is_none());
+    }
+
+    let mut replay = RuntimeState::default();
+    replay.config.language = crate::Language::English;
+    replay.apply_snapshot(&[record(TimelineFact::TurnStart)], false);
+    assert!(draw(&mut replay, &mut ScrollState::default()).0.is_none());
+}
+
 /// Layout inputs of the composer text area for a terminal of `width`
 /// columns, derived from the live pane configuration instead of a hardcoded
 /// default percentage: the page starts three columns in (page margin,

@@ -32,6 +32,7 @@ use crate::{
     theme::Theme,
 };
 
+mod response_wait;
 mod shell;
 
 pub fn selection_context(
@@ -240,6 +241,7 @@ pub struct SessionModel {
     pub history_loading: bool,
     pub history_exhausted: bool,
     pub working: bool,
+    pub(crate) response_wait: response_wait::ResponseWait,
     pub activity_epoch: Option<Instant>,
 }
 
@@ -274,6 +276,7 @@ impl Default for SessionModel {
             history_loading: false,
             history_exhausted: false,
             working: false,
+            response_wait: Default::default(),
             activity_epoch: None,
         }
     }
@@ -635,6 +638,16 @@ impl TuiApp {
             }
             None => 0.0,
         }
+    }
+
+    pub(crate) fn response_indicator_visible(&self) -> bool {
+        !self.replaying
+            && !self.session.interrupt_pending
+            && self.session.new_conversation.is_none()
+            && self.session.active_compaction.is_none()
+            && self.reading.is_none()
+            && self.history_page.is_none()
+            && self.session.response_wait.is_visible()
     }
 
     pub fn activity_spinner_frame(&self) -> &'static str {

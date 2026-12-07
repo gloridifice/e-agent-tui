@@ -12,7 +12,10 @@ pub(super) enum NodePresentation {
 
 pub(super) fn is_collapsible_activity(item: &DisplayItem, state: &TuiApp) -> bool {
     match item {
-        DisplayItem::Activity(row) => row.retry.is_none(),
+        DisplayItem::Activity(row) => {
+            row.retry.is_none()
+                && (row.read_images.is_empty() || state.render.transcript_cache.picture_height == 0)
+        }
         DisplayItem::Thinking(node) => {
             !state.config.thinking_display_mode().shows_reasoning() || node.content.is_empty()
         }

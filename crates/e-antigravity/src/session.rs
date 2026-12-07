@@ -9,7 +9,7 @@ use e_runtime::{
     agent::{
         ActivityState, AgentStatus, AttachedSession, ContentBlock, InteractionEvent,
         ModelSelection, SessionEvent, TimelineEvent, TimelineFact, TimelineRecord, ToolActivity,
-        ToolCapability, ToolReference,
+        ToolCapability, ToolItem, ToolReference,
     },
     delegation_guidance::acp_prompt_with_instructions,
     AgentEvent, AgentRequest, ApprovalAction, ApprovalDecision, ApprovalField, ApprovalKey,
@@ -98,7 +98,7 @@ struct Session {
     uncertain: bool,
     prompt: Option<Prompt>,
     next_turn: u32,
-    tools: HashMap<String, (String, ToolCapability)>,
+    tools: HashMap<String, ToolActivity>,
     permissions: VecDeque<PendingPermission>,
     retired_permissions: VecDeque<Value>,
     next_permission: u64,
@@ -1415,13 +1415,29 @@ impl Session {
             }
         }
         if let Some(state) = terminal {
-            if self.tools.remove(id).is_none() {
-                timeline(
-                    endpoint,
-                    operation,
-                    TimelineFact::ToolCall(tool_activity(id, update, ActivityState::Running)),
+            let previous = self.tools.remove(id);
+            let mut activity = tool_activity(
+                id,
+                update,
+                ActivityState::Running,
+                previous.as_ref().map(|tool| &tool.capability),
+            );
+            let path_received_at_completion = state == ActivityState::Success
+                && matches!(
+                    activity.capability,
+                    ToolCapability::Read | ToolCapability::View
                 )
-                .await?;
+                && matches!(activity.reference, Some(ToolReference::Path { .. }))
+                && previous.as_ref().is_some_and(|tool| {
+                    tool.reference != activity.reference || tool.items != activity.items
+                });
+            if previous.is_none() || path_received_at_completion {
+                if let Some(tool) = previous {
+                    if update.get("title").and_then(Value::as_str).is_none() {
+                        activity.label = tool.label;
+                    }
+                }
+                timeline(endpoint, operation, TimelineFact::ToolCall(activity)).await?;
             }
             let output = tool_output(update);
             let truncated = output.len() > 8192;
@@ -1449,13 +1465,20 @@ impl Session {
                 } else {
                     ActivityState::Running
                 },
+                self.tools.get(id).map(|tool| &tool.capability),
             );
-            if let Some((name, kind)) = self.tools.get(id) {
+            if let Some(previous) = self.tools.get(id) {
                 if update.get("title").and_then(Value::as_str).is_none() {
-                    activity.label.clone_from(name);
+                    activity.label.clone_from(&previous.label);
                 }
-                if update.get("kind").and_then(Value::as_str).is_none() {
-                    activity.capability.clone_from(kind);
+                if activity.reference.is_none()
+                    && matches!(
+                        activity.capability,
+                        ToolCapability::Read | ToolCapability::View
+                    )
+                {
+                    activity.reference.clone_from(&previous.reference);
+                    activity.items.clone_from(&previous.items);
                 }
             } else if self.tools.len() == MAX_OPEN_TOOLS {
                 return Err(error(
@@ -1463,10 +1486,7 @@ impl Session {
                     "Too many unresolved Antigravity tool calls to track safely",
                 ));
             }
-            self.tools.insert(
-                id.to_owned(),
-                (activity.label.clone(), activity.capability.clone()),
-            );
+            self.tools.insert(id.to_owned(), activity.clone());
             timeline(endpoint, operation, TimelineFact::ToolCall(activity)).await?;
         }
         self.publish_status(endpoint, operation).await
@@ -1758,12 +1778,20 @@ fn capability(kind: Option<&str>) -> ToolCapability {
     }
 }
 
-fn tool_activity(id: &str, update: &Value, state: ActivityState) -> ToolActivity {
+fn tool_activity(
+    id: &str,
+    update: &Value,
+    state: ActivityState,
+    previous: Option<&ToolCapability>,
+) -> ToolActivity {
     let label = update
         .get("title")
         .and_then(Value::as_str)
         .unwrap_or("Antigravity tool");
-    let mut capability = capability(update.get("kind").and_then(Value::as_str));
+    let mut capability = match update.get("kind").and_then(Value::as_str) {
+        Some(kind) => capability(Some(kind)),
+        None => previous.cloned().unwrap_or(ToolCapability::Generic),
+    };
     if matches!(
         label,
         "Running start_subagent"
@@ -1782,20 +1810,43 @@ fn tool_activity(id: &str, update: &Value, state: ActivityState) -> ToolActivity
             name: "native-child-batch".into(),
         };
     }
-    let reference = update
-        .get("rawInput")
-        .and_then(command_line)
-        .map(|command| ToolReference::Command {
-            command: bounded(command, 8192),
-        })
-        .or_else(|| {
-            update
-                .pointer("/locations/0/path")
-                .and_then(Value::as_str)
-                .map(|path| ToolReference::Path {
-                    path: bounded(path, 4096),
-                })
-        });
+    let locations = || {
+        update
+            .get("locations")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(32)
+            .filter_map(|entry| entry.get("path").and_then(Value::as_str))
+            .filter(|path| {
+                !path.is_empty() && path.len() <= 4096 && !path.chars().any(char::is_control)
+            })
+    };
+    let mut items = Vec::new();
+    let reference = if matches!(capability, ToolCapability::Read | ToolCapability::View) {
+        let mut paths = locations();
+        let first = paths
+            .next()
+            .map(|path| ToolReference::Path { path: path.into() });
+        items.extend(paths.enumerate().map(|(index, path)| ToolItem {
+            id: format!("location:{index}"),
+            label: path.into(),
+            reference: ToolReference::Path { path: path.into() },
+        }));
+        first
+    } else {
+        update
+            .get("rawInput")
+            .and_then(command_line)
+            .map(|command| ToolReference::Command {
+                command: bounded(command, 8192),
+            })
+            .or_else(|| {
+                locations()
+                    .next()
+                    .map(|path| ToolReference::Path { path: path.into() })
+            })
+    };
     ToolActivity {
         id: id.into(),
         capability,
@@ -1803,7 +1854,7 @@ fn tool_activity(id: &str, update: &Value, state: ActivityState) -> ToolActivity
         summary: String::new(),
         state,
         reference,
-        items: vec![],
+        items,
         preview: None,
     }
 }

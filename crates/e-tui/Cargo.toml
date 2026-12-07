@@ -22,7 +22,7 @@ tracy = ["dep:tracy-client"]
 e-runtime.workspace = true
 ab_glyph = "0.2"
 base64-simd = "0.8"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 ratex-font = "=0.1.15"
 ratex-font-loader = { version = "=0.1.15", features = ["embed-fonts"] }
 ratex-layout = "=0.1.15"

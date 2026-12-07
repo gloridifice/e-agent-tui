@@ -266,6 +266,61 @@ fn locate(buffer: &Buffer, needle: &str) -> Option<(u16, u16)> {
     None
 }
 
+#[test]
+fn transient_response_indicator_respects_native_wait_and_selection_copy() {
+    use crate::agent::{AgentStatus, SessionEvent};
+
+    let mut h = Harness::new();
+    {
+        let mut state = h.state.lock().unwrap();
+        state.config.language = crate::Language::SimplifiedChinese;
+        state.interaction.queue.push(
+            crate::PromptInput::text("queued only"),
+            crate::interaction::PromptDelivery::AfterTurn,
+        );
+    }
+    h.render();
+    let label = "响应中...";
+    assert!(locate(h.terminal.backend().buffer(), label).is_none());
+    {
+        let mut state = h.state.lock().unwrap();
+        state.admit_submission(&crate::PromptInput::text("admitted prompt"), true);
+        state.start_shell("echo local command".into());
+    }
+    h.render();
+    assert!(h.locate(label).1 < h.locate("echo local command").1);
+    let copied = h.copy_screen();
+    assert!(copied.contains("admitted prompt"));
+    assert!(!copied.contains(label));
+
+    for (status, visible) in [
+        (AgentStatus::Waiting, false),
+        (AgentStatus::Running, true),
+        (AgentStatus::Idle, false),
+    ] {
+        let mut i = std::mem::take(&mut h.state.lock().unwrap().interaction);
+        RuntimeController::apply_agent(
+            AgentEvent::Session(SessionEvent::Status(status)),
+            &h.state,
+            &mut RuntimeUiState {
+                scroll: &mut i.scroll,
+                input: &mut i.input,
+                input_page: &mut i.input_page,
+                approval: &mut i.approval,
+                question: &mut i.question,
+                queue: &mut i.queue,
+            },
+        );
+        h.state.lock().unwrap().interaction = i;
+        h.render();
+        assert_eq!(
+            locate(h.terminal.backend().buffer(), label).is_some(),
+            visible
+        );
+        h.locate("echo local command");
+    }
+}
+
 #[tokio::test]
 async fn inbound_link_validation_renders_tag_and_copies_without_suffix() {
     use crate::agent::{TimelineEvent, TimelineFact, TimelineRecord};

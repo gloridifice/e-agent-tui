@@ -65,6 +65,9 @@ pub struct TranscriptRenderCache {
     pub lines: Vec<Line<'static>>,
     pub(crate) copy_rows: Vec<crate::wrap::CopyRow>,
     pub(crate) math_images: BTreeMap<usize, crate::math_graphics::MathImage>,
+    pub(crate) pictures: BTreeMap<usize, Vec<crate::transcript_images::PictureTile>>,
+    pub(crate) picture_height: u16,
+    pub(crate) picture_workspace: Option<std::sync::Arc<str>>,
     pub valid: bool,
     pub tail_dirty: bool,
     /// Earliest message whose reveal changed base-line count/content. The UI

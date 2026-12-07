@@ -71,6 +71,11 @@ fn render_main_pane_with_cursor(
         .map(pages::preferred_rows)
         .or_else(|| (settings.is_some() || login.is_some()).then_some(usize::MAX));
     let input_page_open = input_page_rows.is_some();
+    let allow_response_indicator = approval.is_none()
+        && input_page
+            .as_deref()
+            .and_then(crate::input_page::InputPageSession::question_rpc_id)
+            .is_none();
     let effort_page_open = input_page
         .as_deref()
         .is_some_and(|page| matches!(page.page, crate::input_page::InputPage::Effort(_)));
@@ -105,7 +110,14 @@ fn render_main_pane_with_cursor(
             Constraint::Length(1),
         ])
         .split(page);
-        region::transcript::render(frame, chunks[0], state, scroll, theme);
+        region::transcript::render(
+            frame,
+            chunks[0],
+            state,
+            scroll,
+            theme,
+            allow_response_indicator,
+        );
         if approval_rows > 0 {
             if let Some(card) = approval {
                 accessories::render_approval(frame, chunks[1], card, theme, &state.config);
@@ -184,8 +196,15 @@ fn render_main_pane_with_cursor(
     }
 
     let bottom_stack = plan.bottom_stack;
-    let transcript_bottom =
-        region::transcript::render_combined(frame, page, state, scroll, theme, bottom_stack);
+    let transcript_bottom = region::transcript::render_combined(
+        frame,
+        page,
+        state,
+        scroll,
+        theme,
+        bottom_stack,
+        allow_response_indicator,
+    );
     let mut cursor_anchor = None;
     let mut input_rect = None;
     let mut y = page.y + transcript_bottom as u16;

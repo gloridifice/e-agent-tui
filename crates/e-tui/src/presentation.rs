@@ -29,6 +29,7 @@ pub fn materialize_transcript(state: &mut TuiApp) {
         .collect::<Vec<_>>();
     let theme = state.config.theme();
     let mut render_options = options(state);
+    render_options.transcript_images = true;
     for (id, source, current_unit) in blocks {
         render_options.link_tags = if state.link_copy.owner.as_ref() == Some(&id) {
             state.link_copy.links.clone()
@@ -61,6 +62,7 @@ pub fn materialize_transcript(state: &mut TuiApp) {
     }
 
     render_options.link_tags.clear();
+    render_options.transcript_images = false;
     for node in state.timeline.transcript.nodes() {
         let DisplayItem::Card(card) = &node.item else {
             continue;

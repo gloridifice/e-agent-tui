@@ -8,6 +8,7 @@ pub mod tips;
 
 mod platform_input;
 mod startup_model;
+mod transcript_images;
 mod workspace_runner;
 use workspace_runner::run_frontend;
 

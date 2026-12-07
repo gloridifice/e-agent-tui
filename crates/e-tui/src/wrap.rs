@@ -66,6 +66,7 @@ pub(crate) struct LayoutLine {
     pub line: Line<'static>,
     pub copy: CopyRow,
     pub math_image: Option<crate::math_graphics::MathImage>,
+    pub(crate) pictures: Vec<crate::transcript_images::PictureTile>,
 }
 
 impl From<Line<'static>> for LayoutLine {
@@ -74,6 +75,7 @@ impl From<Line<'static>> for LayoutLine {
         Self {
             line,
             math_image: None,
+            pictures: Vec::new(),
             copy: CopyRow {
                 content: 0..end,
                 join_before: None,
@@ -154,6 +156,7 @@ impl LayoutLine {
                 Self {
                     line: Line::from(spans).patch_style(base),
                     math_image: None,
+                    pictures: Vec::new(),
                     copy: CopyRow {
                         content: self.copy.content.start.saturating_sub(start)
                             ..self.copy.content.end.min(end).saturating_sub(start),

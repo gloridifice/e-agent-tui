@@ -27,6 +27,7 @@ pub struct SelectionFrame {
     pane_separator: Option<u16>,
     cells: Arc<[Cell]>,
     joins: Arc<[SelectionJoin]>,
+    excluded: Arc<[SelectionCellRange]>,
     hits: Arc<[(SelectionCellRange, crate::file_links::Target)]>,
 }
 
@@ -103,6 +104,7 @@ impl SelectionFrame {
             && self.pane_separator == other.pane_separator
             && self.cells == other.cells
             && self.joins == other.joins
+            && self.excluded == other.excluded
             && self.hits == other.hits
     }
 
@@ -145,6 +147,21 @@ impl SelectionFrame {
                 }
             }
         }
+    }
+
+    pub(crate) fn exclude(&mut self, ranges: &[SelectionCellRange]) {
+        for range in ranges {
+            for x in range.x..range.x.saturating_add(range.width) {
+                self.put_glyph_with_copyability(x, range.y, "", 1, false);
+            }
+        }
+        self.excluded = ranges.into();
+    }
+
+    pub(crate) fn is_excluded(&self, x: u16, y: u16) -> bool {
+        self.excluded.iter().any(|range| {
+            range.y == y && (range.x..range.x.saturating_add(range.width)).contains(&x)
+        })
     }
 
     pub fn matches_viewport(&self, width: u16, height: u16) -> bool {
@@ -227,7 +244,20 @@ impl SelectionFrame {
     }
 
     fn extract(&self, selection: &MouseSelection) -> Option<String> {
-        let ranges = self.selected_cell_ranges(selection);
+        let mut ranges = self.selected_cell_ranges(selection);
+        ranges.retain(|range| {
+            let columns = range.x..range.x + range.width;
+            let crosses_exclusion = self.excluded.iter().any(|excluded| {
+                excluded.y == range.y
+                    && columns.start < excluded.x.saturating_add(excluded.width)
+                    && excluded.x < columns.end
+            });
+            !crosses_exclusion
+                || columns.into_iter().any(|x| {
+                    let cell = self.cell(x, range.y);
+                    cell.copyable && !cell.symbol.trim().is_empty()
+                })
+        });
         let joins = ranges
             .windows(2)
             .map(|pair| {
@@ -309,10 +339,10 @@ impl MouseSelection {
             PointerEvent::PrimaryPress { column, row } => {
                 self.clear();
                 if frame.epoch() != 0 {
-                    if let Some(point) = frame
-                        .point_at(column, row)
-                        .filter(|point| Some(point.column) != frame.pane_separator)
-                    {
+                    if let Some(point) = frame.point_at(column, row).filter(|point| {
+                        Some(point.column) != frame.pane_separator
+                            && !frame.is_excluded(point.column, point.row)
+                    }) {
                         self.epoch = Some(frame.epoch());
                         self.anchor = Some(point);
                         self.focus = Some(point);

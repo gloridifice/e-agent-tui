@@ -9,6 +9,7 @@ use crate::{
 pub(crate) struct SelectionLayout {
     previous: Option<PresentedRow>,
     joins: Vec<(PresentedRow, PresentedRow, String)>,
+    pub(crate) excluded: Vec<SelectionCellRange>,
     hits: Vec<(SelectionCellRange, String, crate::file_links::Target)>,
 }
 
@@ -132,6 +133,7 @@ impl SelectionLayout {
 
     pub fn append(&mut self, mut other: Self) {
         self.joins.append(&mut other.joins);
+        self.excluded.append(&mut other.excluded);
         self.previous = None;
     }
 

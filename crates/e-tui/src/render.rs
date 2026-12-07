@@ -38,7 +38,13 @@ pub struct RenderLine {
     pub fill: bool,
     pub(crate) code_body: bool,
     pub(crate) copy: Option<crate::wrap::CopyRow>,
-    pub(crate) math_image: Option<crate::math_graphics::MathImage>,
+    pub(crate) graphic: Option<InlineGraphic>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum InlineGraphic {
+    Math(crate::math_graphics::MathImage),
+    Picture(crate::transcript_images::ImageReference),
 }
 
 impl RenderLine {
@@ -60,7 +66,11 @@ impl RenderLine {
                     Some(crate::wrap::LayoutLine {
                         line,
                         copy,
-                        math_image: source.math_image.clone(),
+                        math_image: match &source.graphic {
+                            Some(InlineGraphic::Math(image)) => Some(image.clone()),
+                            _ => None,
+                        },
+                        pictures: Vec::new(),
                     }),
                     None,
                 )
@@ -117,6 +127,7 @@ pub struct RenderOptions {
     /// logical rows and leaves wrapping to the paint-time wrapper.
     pub content_width: Option<usize>,
     pub link_tags: Vec<crate::link_copy::TaggedLink>,
+    pub transcript_images: bool,
 }
 
 impl Default for RenderOptions {
@@ -127,6 +138,7 @@ impl Default for RenderOptions {
             markdown_strength: MarkdownStrength::Normal,
             content_width: None,
             link_tags: Vec::new(),
+            transcript_images: false,
         }
     }
 }
@@ -138,6 +150,7 @@ pub(crate) fn transcript_options(config: &Config, content_width: usize) -> Rende
         markdown_strength: MarkdownStrength::Normal,
         content_width: Some(content_width),
         link_tags: Vec::new(),
+        transcript_images: false,
     }
 }
 
@@ -205,6 +218,7 @@ pub(crate) fn render_markdown_with_syntax(
     let mut block_kind: Option<BlockKind> = None;
     let mut depth: usize = 0;
     let mut block_start: usize = 0;
+    let mut picture_budget = crate::transcript_images::MAX_MARKDOWN_IMAGES;
 
     for (event, range) in source.events() {
         if block_kind.is_none() {
@@ -246,14 +260,31 @@ pub(crate) fn render_markdown_with_syntax(
                 let unit = *next_unit;
                 *next_unit += 1;
                 units.insert(unit, raw.to_string());
-                emit_block(
-                    block_kind.as_ref().unwrap(),
-                    raw,
-                    unit,
-                    theme,
-                    options,
-                    &mut out,
-                );
+                let kind = block_kind.as_ref().unwrap();
+                if options.transcript_images
+                    && *kind == BlockKind::Paragraph
+                    && block
+                        .iter()
+                        .any(|(event, _)| matches!(event, Event::Start(Tag::Image { .. })))
+                    && !block
+                        .iter()
+                        .any(|(event, _)| matches!(event, Event::DisplayMath(_)))
+                {
+                    if !out.is_empty() {
+                        push_blank(&mut out, unit, false);
+                    }
+                    render_image_paragraph(
+                        text,
+                        &block,
+                        unit,
+                        theme,
+                        options,
+                        &mut picture_budget,
+                        &mut out,
+                    );
+                } else {
+                    emit_block(kind, raw, unit, theme, options, &mut out);
+                }
                 block.clear();
                 block_kind = None;
             }
@@ -303,6 +334,117 @@ fn emit_block(
     }
 }
 
+fn render_image_paragraph(
+    source: &str,
+    events: &[(Event<'_>, Range<usize>)],
+    unit: u64,
+    theme: &Theme,
+    options: &MarkdownContext<'_>,
+    picture_budget: &mut usize,
+    out: &mut Vec<RenderLine>,
+) {
+    use crate::transcript_images::{local_target, ImageReference, PathKind};
+
+    let mut builder = InlineBuilder::new(
+        theme,
+        theme.markdown.text.style(),
+        SoftBreak::NewLine,
+        options,
+    );
+    let mut image_builder = InlineBuilder::new(
+        theme,
+        theme.markdown.image.style(),
+        SoftBreak::Space,
+        options,
+    );
+    let mut pending = None::<(&str, usize)>;
+    let mut links = 0usize;
+    let emit_text = |out: &mut Vec<RenderLine>, builder: &mut InlineBuilder<'_>| {
+        out.extend(builder.take_lines().into_iter().map(|row| RenderLine {
+            line: row.line,
+            copy: Some(row.copy),
+            ..blank_row(unit, true)
+        }));
+    };
+    for (event, range) in events {
+        if let Some((destination, depth)) = &mut pending {
+            match event {
+                Event::Start(Tag::Image { .. }) => *depth += 1,
+                Event::End(TagEnd::Image) if *depth > 0 => *depth -= 1,
+                Event::End(TagEnd::Image) => {
+                    let destination = *destination;
+                    let alt = image_builder
+                        .take_lines()
+                        .into_iter()
+                        .map(|row| row.line.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let alt: String = alt
+                        .chars()
+                        .take(512)
+                        .map(|ch| {
+                            if ch.is_control()
+                                || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                            {
+                                ' '
+                            } else {
+                                ch
+                            }
+                        })
+                        .collect();
+                    let alt = alt.trim();
+                    let mut line = Line::styled(
+                        if alt.is_empty() { "[image]" } else { alt }.to_owned(),
+                        theme.markdown.image.style(),
+                    );
+                    if destination.len() <= 4096
+                        && !destination.is_empty()
+                        && !destination.starts_with("data:")
+                        && !destination.chars().any(char::is_control)
+                    {
+                        line.push_span(Span::styled(
+                            format!(" {destination}"),
+                            theme.markdown.link_url.style(),
+                        ));
+                    }
+                    let graphic = (*picture_budget != 0 && local_target(destination)).then(|| {
+                        *picture_budget -= 1;
+                        InlineGraphic::Picture(ImageReference::new(destination, PathKind::Markdown))
+                    });
+                    out.push(RenderLine {
+                        line,
+                        graphic,
+                        ..blank_row(unit, true)
+                    });
+                    pending = None;
+                }
+                Event::Text(_) | Event::Code(_) | Event::SoftBreak | Event::HardBreak => {
+                    image_builder.push_event(event, &source[range.clone()]);
+                }
+                _ => {}
+            }
+        } else {
+            match event {
+                Event::Start(Tag::Image { dest_url, .. }) if links == 0 => {
+                    emit_text(out, &mut builder);
+                    pending = Some((dest_url.as_ref(), 0));
+                }
+                Event::Start(Tag::Link { .. }) => {
+                    links += 1;
+                    builder.push_event(event, &source[range.clone()]);
+                }
+                Event::End(TagEnd::Link) => {
+                    links = links.saturating_sub(1);
+                    builder.push_event(event, &source[range.clone()]);
+                }
+                Event::SoftBreak | Event::HardBreak if builder.is_empty() => {}
+                _ => builder.push_event(event, &source[range.clone()]),
+            }
+        }
+    }
+    emit_text(out, &mut builder);
+}
+
 fn blank_row(unit: u64, atomic: bool) -> RenderLine {
     RenderLine {
         line: Line::default(),
@@ -312,7 +454,7 @@ fn blank_row(unit: u64, atomic: bool) -> RenderLine {
         fill: false,
         code_body: false,
         copy: None,
-        math_image: None,
+        graphic: None,
     }
 }
 
@@ -442,7 +584,7 @@ fn render_block(
                     fill: false,
                     code_body: false,
                     copy: Some(row.copy),
-                    math_image: None,
+                    graphic: None,
                 });
             }
         }
@@ -483,7 +625,7 @@ fn render_block(
                     fill: false,
                     code_body: false,
                     copy: Some(row.copy),
-                    math_image: None,
+                    graphic: None,
                 });
             }
         }
@@ -531,7 +673,7 @@ fn render_block(
                 fill: false,
                 code_body: false,
                 copy: None,
-                math_image: None,
+                graphic: None,
             });
         }
         BlockKind::Html => {
@@ -544,7 +686,7 @@ fn render_block(
                     fill: false,
                     code_body: false,
                     copy: None,
-                    math_image: None,
+                    graphic: None,
                 });
             }
         }
@@ -608,7 +750,7 @@ fn render_quote(
                     fill: false,
                     code_body: false,
                     copy: Some(row.copy),
-                    math_image: None,
+                    graphic: None,
                 });
             }
         }
@@ -855,7 +997,7 @@ impl ListRenderer<'_> {
                     fill: false,
                     code_body: false,
                     copy: Some(row.copy),
-                    math_image: None,
+                    graphic: None,
                 });
             }
             self.raw_line_no += 1;
@@ -1633,6 +1775,46 @@ mod tests {
         assert!(text[0].starts_with("│ first"), "got: {}", text[0]);
         assert_eq!(lines[0].raw_line, Some(0));
         assert_eq!(lines[1].raw_line, Some(1));
+    }
+
+    #[test]
+    fn transcript_images_preserve_source_and_only_promote_local_markdown_images() {
+        let source = "Before `![literal](no.png)` ![sample][asset] after\n\n![web](https://example.test/image.png)\n\n[asset]: <shots/my shot.png>";
+        let theme = crate::config::Config::default().theme();
+        let mut units = HashMap::new();
+        let lines = render_markdown(
+            source,
+            &theme,
+            &mut 0,
+            &RenderOptions {
+                transcript_images: true,
+                ..RenderOptions::default()
+            },
+            &mut units,
+        );
+        let tagged = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| match &row.graphic {
+                Some(InlineGraphic::Picture(image)) => Some((index, row, image)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [(index, row, reference)] = tagged.as_slice() else {
+            panic!("expected one local image")
+        };
+        assert_eq!(reference.target.as_ref(), "shots/my shot.png");
+        assert!(lines[index - 1]
+            .line
+            .to_string()
+            .contains("![literal](no.png)"));
+        assert_eq!(lines[index + 1].line.to_string().trim(), "after");
+        assert_eq!(row.line.to_string(), "sample shots/my shot.png");
+        assert_eq!(units[&row.unit].trim_end(), source.lines().next().unwrap());
+        assert!(lines.iter().any(|row| row
+            .line
+            .to_string()
+            .contains("https://example.test/image.png")));
     }
 
     #[test]

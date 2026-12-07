@@ -190,7 +190,7 @@ pub fn render_with_cursor(
 }
 
 /// Exclude graphics from a region covered by an application-composed overlay.
-pub fn suppress_math_graphics(area: ratatui::layout::Rect) {
+pub fn suppress_graphics(area: ratatui::layout::Rect) {
     crate::math_graphics::suppress(area);
 }
 
@@ -229,7 +229,7 @@ pub fn render_with_cursor_and_selection(
     );
     if !resizing && !review_open {
         if let Some(cursor) = committed.replay(frame.buffer_mut(), selection, context) {
-            suppress_math_graphics(frame.area());
+            suppress_graphics(frame.area());
             return RenderOutput {
                 cursor,
                 presentation: committed.clone(),
@@ -249,7 +249,7 @@ pub fn render_with_cursor_and_selection(
         overlay::render_toast(frame, area, toast, theme);
     }
     if suppress_images {
-        suppress_math_graphics(frame.area());
+        suppress_graphics(frame.area());
     }
     let pane_separator = if help_visible || review_open {
         None

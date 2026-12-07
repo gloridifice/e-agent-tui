@@ -64,6 +64,7 @@ pub mod shell;
 pub mod syntax;
 pub mod theme;
 pub mod tips;
+mod transcript_images;
 pub mod transcript_layout;
 pub mod ui;
 mod wrap;

@@ -38,7 +38,7 @@ pub(super) fn render_display(
         super::SoftBreak::NewLine,
         options,
     );
-    let render_row = |line, copy, math_image| super::RenderLine {
+    let render_row = |line, copy, math_image: Option<_>| super::RenderLine {
         line,
         unit,
         raw_line: None,
@@ -46,7 +46,7 @@ pub(super) fn render_display(
         fill: false,
         code_body: false,
         copy,
-        math_image,
+        graphic: math_image.map(super::InlineGraphic::Math),
     };
     for (event, range) in source.events() {
         if let MdEvent::DisplayMath(formula) = event {

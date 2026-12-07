@@ -55,6 +55,7 @@ pub(super) fn apply_agent(
                     .is_some_and(|draft| draft.attached && draft.pending_input.is_some())
             {
                 app.session.new_conversation = None;
+                app.session.response_wait.begin();
             }
             use crate::agent::timeline::TimelineFact;
             if commits_new_conversation {
@@ -212,6 +213,7 @@ pub(super) fn apply_session(
                 let mut app = state.lock().unwrap();
                 let switched = app.session.session_id.as_deref() != Some(attached.id.as_str());
                 if switched {
+                    app.session.response_wait = Default::default();
                     app.session.macro_admissions.clear();
                     let initial = app.session.session_id.is_none();
                     let shells: Vec<_> = app
@@ -284,6 +286,7 @@ pub(super) fn apply_session(
                 if attached.status == crate::agent::AgentStatus::Idle {
                     app.session.interrupt_pending = false;
                 }
+                app.session.response_wait.observe_status(&attached.status);
                 app.session.status = normalized_session_status(&attached.status);
                 app.session.working = app.session.status == crate::SessionStatus::Running;
                 app.session.provider = attached.provider;
@@ -339,6 +342,7 @@ pub(super) fn apply_session(
                 app.session.interrupt_pending = false;
                 app.stop_retry_activities();
             }
+            app.session.response_wait.observe_status(&status);
             app.session.status = normalized_session_status(&status);
             let running = app.session.status == crate::SessionStatus::Running;
             let macro_active = app
@@ -618,6 +622,7 @@ pub(super) fn apply_interaction(
                 execution.consumed = true;
                 execution.command_pending = true;
                 execution.native_command_id = Some(request_id);
+                app.session.response_wait.end();
                 app.pending_submissions.clear();
                 if app
                     .session
@@ -804,7 +809,9 @@ pub(super) fn apply_agent_error(
     ui: &mut RuntimeUiState<'_>,
 ) -> Vec<UiAction> {
     if code == "fatal" {
-        state.lock().unwrap().stop_retry_activities();
+        let mut app = state.lock().unwrap();
+        app.session.response_wait.end();
+        app.stop_retry_activities();
         return vec![UiAction::Fatal(message.to_owned())];
     }
     if matches!(
@@ -1014,11 +1021,11 @@ pub(super) fn apply_agent_error(
                     .any(|skill_id| id == skill_id || id.0 == format!("{}:message", skill_id.0))
             })
             .collect();
-        if pending_count > 0
-            && app.pending_submissions.is_empty()
-            && app.session.status == crate::SessionStatus::Idle
-        {
-            app.stop_thinking();
+        if pending_count > 0 && app.pending_submissions.is_empty() {
+            app.session.response_wait.end();
+            if app.session.status == crate::SessionStatus::Idle {
+                app.stop_thinking();
+            }
         }
     }
     if matches!(
@@ -1031,6 +1038,7 @@ pub(super) fn apply_agent_error(
             | "skill-failed"
             | "pi-rpc-prompt"
     ) {
+        app.session.response_wait.end();
         app.pending_submissions.clear();
         if app.session.status == crate::SessionStatus::Idle {
             app.stop_thinking();

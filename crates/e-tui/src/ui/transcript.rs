@@ -240,20 +240,24 @@ fn reasoning_content_lines(content: &str, state: &TuiApp, area_width: usize) -> 
     out
 }
 
+fn sweeping_activity_line(row: &ActivityRow, state: &TuiApp, width: usize) -> Line<'static> {
+    let label = (row.state == ActivityState::Running).then(|| {
+        let elapsed = state
+            .session
+            .activity_epoch
+            .map(|epoch| epoch.elapsed())
+            .unwrap_or_default();
+        working::thinking_label_spans(&row.label, &state.theme(), elapsed)
+    });
+    fitted_activity_row_line(row, state, label, width)
+}
+
 /// Show the reasoning activity in compact mode or its text in lines/full mode.
 fn thinking_node_lines(node: &ThinkingNode, state: &TuiApp, area_width: usize) -> Vec<LayoutLine> {
     if state.config.thinking_display_mode().shows_reasoning() && !node.content.is_empty() {
         reasoning_content_lines(&node.content, state, area_width)
     } else {
-        let label = (node.row.state == ActivityState::Running).then(|| {
-            let elapsed = state
-                .session
-                .activity_epoch
-                .map(|epoch| epoch.elapsed())
-                .unwrap_or_default();
-            working::thinking_label_spans(&node.row.label, &state.theme(), elapsed)
-        });
-        vec![fitted_activity_row_line(&node.row, state, label, area_width).into()]
+        vec![sweeping_activity_line(&node.row, state, area_width).into()]
     }
 }
 
@@ -706,12 +710,38 @@ fn markdown_block_lines<'a>(
         .enumerate()
         .flat_map(move |(index, line)| {
             let source = layout.and_then(|layout| layout.get(index));
-            RenderLine::layout_rows(source, line, area_width).map(move |mut row| {
-                if !settled {
-                    row.math_image = None;
-                }
-                (row, source)
-            })
+            let cache = &state.render.transcript_cache;
+            let pictures = source
+                .and_then(|source| match &source.graphic {
+                    Some(crate::render::InlineGraphic::Picture(reference)) if settled => {
+                        let workspace = cache.picture_workspace.clone()?;
+                        Some(picture_rows(
+                            vec![(
+                                crate::transcript_images::ImageSource {
+                                    workspace,
+                                    reference: reference.clone(),
+                                },
+                                line.clone(),
+                            )],
+                            area_width,
+                            cache.picture_height,
+                            0,
+                        ))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let replace = !pictures.is_empty();
+            pictures.into_iter().map(move |row| (row, source)).chain(
+                RenderLine::layout_rows(source, line, area_width)
+                    .take(if replace { 0 } else { usize::MAX })
+                    .map(move |mut row| {
+                        if !settled {
+                            row.math_image = None;
+                        }
+                        (row, source)
+                    }),
+            )
         })
 }
 
@@ -731,10 +761,54 @@ fn centered_notice_lines(text: &str, state: &TuiApp, width: usize) -> Vec<Layout
     rows
 }
 
+fn picture_rows(
+    pictures: Vec<(crate::transcript_images::ImageSource, Line<'static>)>,
+    width: usize,
+    height: u16,
+    indent: u16,
+) -> Vec<LayoutLine> {
+    use crate::transcript_images::{collage, PictureTile};
+
+    let width = u16::try_from(width).unwrap_or(u16::MAX);
+    let tiles = collage(width, height, pictures.len());
+    let mut rows = vec![
+        LayoutLine::from(Line::default());
+        usize::from(tiles.iter().map(|tile| tile.bottom()).max().unwrap_or(0))
+    ];
+    for (mut rect, (source, label)) in tiles.into_iter().zip(pictures) {
+        let row = &mut rows[usize::from(rect.y)];
+        rect.x += indent.min(width / 2);
+        let pad = usize::from(rect.x).saturating_sub(row.line.width());
+        row.line.push_span(Span::raw(" ".repeat(pad)));
+        row.line
+            .spans
+            .extend(crate::wrap::ellipsize_line(label, usize::from(rect.width)).spans);
+        row.copy.content.end = row.line.width();
+        rect.y = 0;
+        row.pictures.push(PictureTile { source, rect });
+    }
+    rows
+}
+
 fn display_item_lines(item: &DisplayItem, state: &TuiApp, area_width: usize) -> Vec<LayoutLine> {
     match item {
         DisplayItem::Activity(row) => {
-            vec![fitted_activity_row_line(row, state, None, area_width).into()]
+            let mut lines = vec![fitted_activity_row_line(row, state, None, area_width).into()];
+            let height = state.render.transcript_cache.picture_height;
+            if height != 0 && !row.read_images.is_empty() {
+                let style = state.theme().activity.detail.style();
+                let pictures = row
+                    .read_images
+                    .iter()
+                    .map(|source| {
+                        let target = &source.reference.target;
+                        let filename = target.rsplit(['/', '\\']).next().unwrap_or(target);
+                        (source.clone(), Line::styled(filename.to_owned(), style))
+                    })
+                    .collect();
+                lines.extend(picture_rows(pictures, area_width, height, 2));
+            }
+            lines
         }
         DisplayItem::Block(block) if block.format == TranscriptFormat::Reasoning => {
             reasoning_block_lines(block, state, area_width)
@@ -1040,8 +1114,17 @@ pub(super) fn render_transcript(
     state: &mut TuiApp,
     scroll: &mut ScrollState,
     theme: &Theme,
+    allow_response_indicator: bool,
 ) {
-    let _ = render_transcript_impl(frame, area, state, scroll, theme, 0);
+    let _ = render_transcript_impl(
+        frame,
+        area,
+        state,
+        scroll,
+        theme,
+        0,
+        allow_response_indicator,
+    );
 }
 
 /// Render transcript with the bottom stack (accessories + input + status +
@@ -1057,8 +1140,17 @@ pub(super) fn render_transcript_combined(
     scroll: &mut ScrollState,
     theme: &Theme,
     bottom_rows: usize,
+    allow_response_indicator: bool,
 ) -> usize {
-    render_transcript_impl(frame, area, state, scroll, theme, bottom_rows)
+    render_transcript_impl(
+        frame,
+        area,
+        state,
+        scroll,
+        theme,
+        bottom_rows,
+        allow_response_indicator,
+    )
 }
 
 #[path = "transcript/viewport.rs"]

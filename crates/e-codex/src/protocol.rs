@@ -261,6 +261,17 @@ pub(crate) fn tool_call(item: &Value, id: String) -> Option<TimelineFact> {
                 }),
         ),
         "fileChange" => (ToolCapability::Edit, "File changes", None),
+        "imageView" => {
+            let path = item.get("path")?.as_str()?;
+            if path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control) {
+                return None;
+            }
+            (
+                ToolCapability::View,
+                "View image",
+                Some(ToolReference::Path { path: path.into() }),
+            )
+        }
         "mcpToolCall" => (ToolCapability::Generic, "MCP tool call", None),
         "dynamicToolCall" => (ToolCapability::Generic, "Dynamic tool call", None),
         "collabAgentToolCall" => (
@@ -303,7 +314,11 @@ pub(crate) fn tool_result(
             ActivityState::Failure
         }
         Some("completed") => ActivityState::Success,
-        None if item.get("type").and_then(Value::as_str) == Some("webSearch") => {
+        None if matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("webSearch" | "imageView")
+        ) =>
+        {
             ActivityState::Success
         }
         Some("failed" | "declined") => ActivityState::Failure,

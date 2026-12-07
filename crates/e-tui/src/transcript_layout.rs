@@ -20,6 +20,7 @@ struct MarkdownLayoutEntry {
     source: String,
     content_width: Option<usize>,
     link_tags: Vec<crate::display::TaggedLink>,
+    transcript_images: bool,
     unit_start: u64,
     lines: Vec<RenderLine>,
     pending_syntax: Vec<PendingHighlight>,
@@ -47,6 +48,7 @@ impl MarkdownLayoutRegistry {
             entry.source == source
                 && entry.content_width == options.content_width
                 && entry.link_tags == options.link_tags
+                && entry.transcript_images == options.transcript_images
         });
         if !unchanged {
             let unit_start = self
@@ -71,6 +73,7 @@ impl MarkdownLayoutRegistry {
                     source: source.to_owned(),
                     content_width: options.content_width,
                     link_tags: options.link_tags.clone(),
+                    transcript_images: options.transcript_images,
                     unit_start,
                     lines,
                     pending_syntax: syntax.into_pending(),
@@ -122,6 +125,7 @@ impl MarkdownLayoutRegistry {
                 source: card.content.clone(),
                 content_width: options.content_width,
                 link_tags: Vec::new(),
+                transcript_images: false,
                 unit_start: unit,
                 lines,
                 pending_syntax: syntax.into_pending(),

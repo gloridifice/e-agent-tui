@@ -293,9 +293,12 @@ impl Conversation {
         }
         if backend != BackendId::Dsh {
             system_guidance.push(concat!(
-                "In user-facing replies, prefer inline Markdown links for file paths and web URLs: [name](<path>) or [name](<https://example.com>).\n",
-                "In e, left-click copies the destination; middle-click or left double-click opens it.\n",
-                "Keep links outside code spans and blocks, and put file line numbers in the label, not the destination.",
+                "In user-facing replies, prefer inline Markdown links for local files and web URLs.\n",
+                "When you include a local file link, use [filename](path). Use the exact filename as the label, including its extension but no directories, description, or line numbers.\n",
+                "If a description helps, write it before the link. If a line or column matters, mention it after the link as plain text.\n",
+                "The destination must be the file path alone, with no :line, :line:column, or #L anchor. For paths containing spaces, use [filename](<path with spaces>).\n",
+                "Web links may use descriptive labels. Keep links outside code spans and code blocks.\n",
+                "In e, left-click copies the destination; middle-click or left double-click opens it.",
             ).into());
         }
         let history = if backend == BackendId::Pi {
@@ -1740,10 +1743,13 @@ pub(super) async fn run_frontend(
     let mut events = ProductionTerminalEvents::new();
     phases.mark("terminal setup");
     terminal
-        .negotiate_math_graphics(&mut events, timing_enabled)
+        .negotiate_graphics(&mut events, timing_enabled)
         .await;
+    if terminal.graphics_capability().is_some() {
+        terminal.enable_transcript_images(super::transcript_images::load);
+    }
     terminal.set_herdr_fallback_cell_aspect(config.herdr_fallback_cell_aspect);
-    phases.mark("math graphics negotiation");
+    phases.mark("terminal graphics negotiation");
 
     let mut frame_metrics = e_tui::profile::FrameMetrics::new(
         std::env::var("DSHE_FRAME_TIMING").as_deref() == Ok("1"),
@@ -1971,7 +1977,7 @@ pub(super) async fn run_frontend(
                 }
                 if let Event::Resize(width, height) = &event {
                     #[cfg(unix)]
-                    terminal.refresh_math_cell_pixels(*width, *height);
+                    terminal.refresh_graphics_cell_pixels(*width, *height);
                     area = Rect::new(0, 0, *width, *height);
                     size = TerminalSize { width: *width, height: *height };
                 }
@@ -2064,7 +2070,7 @@ pub(super) async fn run_frontend(
                 }
                 scheduler.request(DirtyReason::Interactive, Instant::now());
             }
-            _ = terminal.wait_for_math_metric_change() => {
+            _ = terminal.wait_for_graphics_change() => {
                 scheduler.request(DirtyReason::Interactive, Instant::now());
             }
             _ = e_tui::syntax::gpu_highlights_changed() => {
@@ -2585,7 +2591,7 @@ pub(super) async fn run_frontend(
                     }
                 }
                 if selecting {
-                    e_tui::ui::suppress_math_graphics(area);
+                    e_tui::ui::suppress_graphics(area);
                 }
                 if confirming.is_some() {
                     use ratatui::widgets::{Block, Borders, Clear, Paragraph};
@@ -2595,7 +2601,7 @@ pub(super) async fn run_frontend(
                         area.width.min(58),
                         3.min(area.height),
                     );
-                    e_tui::ui::suppress_math_graphics(rect);
+                    e_tui::ui::suppress_graphics(rect);
                     frame.render_widget(Clear, rect);
                     frame.render_widget(
                         Paragraph::new("Stop and close this busy conversation? [y/N]")
@@ -2646,6 +2652,9 @@ pub(super) async fn run_frontend(
                 }
             }
             scheduler.complete(Instant::now());
+            if terminal.images_deferred() {
+                scheduler.request(DirtyReason::Content, Instant::now());
+            }
         }
     }
     drop(file_opener);

@@ -77,6 +77,14 @@ pub(super) struct KittyFrame {
 }
 
 impl KittyFrame {
+    pub(super) fn needs_upload(&self, area: Rect, image: &KittyImage, viewport: Rect) -> bool {
+        self.viewport != viewport
+            || !self
+                .visible
+                .iter()
+                .any(|(rect, old)| *rect == area && image.matches(old))
+    }
+
     pub(super) fn offer(&mut self, area: Rect, image: &KittyImage) {
         self.pending.push((area, image.clone()));
     }
@@ -95,12 +103,7 @@ impl KittyFrame {
         }
         let mut moved = false;
         for (area, image) in &self.pending {
-            if resized
-                || !self
-                    .visible
-                    .iter()
-                    .any(|(rect, old)| rect == area && image.matches(old))
-            {
+            if self.needs_upload(*area, image, viewport) {
                 if !moved {
                     out.write_all(b"\x1b7")?;
                     moved = true;

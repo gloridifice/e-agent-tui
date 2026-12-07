@@ -52,6 +52,9 @@ impl RuntimeState {
                 row.summary = summary;
             }
         }
+        if !self.replaying {
+            self.session.response_wait.observe_progress(&row);
+        }
         let retry_index = row
             .retry
             .as_ref()
@@ -150,6 +153,9 @@ impl RuntimeState {
             self.transcript.touch(id);
         }
         if settled {
+            if !self.replaying && !state.is_active() {
+                self.session.response_wait.settle_progress(id);
+            }
             self.render.transcript_cache.invalidate();
         }
         settled
@@ -625,11 +631,13 @@ impl RuntimeState {
             TimelineFact::ToolPreparation { .. } | TimelineFact::ToolCall(_) => {
                 let session_cwd = self.session.session_cwd.clone();
                 let read_merge = self.config.read_merge;
+                let live = !self.replaying;
                 self.projector.tool_family.project_call(
                     event,
                     session_cwd.as_deref(),
                     read_merge,
                     now_ms,
+                    live,
                 )
             }
             TimelineFact::ToolResult {
@@ -787,6 +795,14 @@ impl RuntimeState {
             _ => None,
         };
         if let Some(pending) = &pending_result {
+            if let TimelineFact::ToolCall(activity) = &event.fact {
+                if !self.replaying {
+                    row.read_images = self
+                        .projector
+                        .tool_family
+                        .settle_read_images(&activity.id, !pending.is_error);
+                }
+            }
             row.state = if pending.is_error {
                 ActivityState::Failure
             } else {
@@ -859,10 +875,13 @@ impl RuntimeState {
         let row_id = row.id.clone();
         let surface_seq = event.sequence.filter(|_| is_surface_node(&event.fact));
         if let Some(existing) = self.transcript.get_mut(&row_id) {
+            let mut image_visibility_changed = false;
             if let DisplayItem::Activity(existing_row) = &mut existing.item {
                 let keep_label = existing_row.label.clone();
                 let keep_summary = existing_row.summary.clone();
                 let keep_continuations = std::mem::take(&mut existing_row.continuations);
+                image_visibility_changed =
+                    existing_row.read_images.is_empty() != row.read_images.is_empty();
                 *existing_row = row.clone();
                 if existing_row.label == "tool" {
                     existing_row.label = keep_label;
@@ -874,7 +893,9 @@ impl RuntimeState {
                 existing.surface_seq = Some(seq);
             }
             self.transcript.touch(&row_id);
-            if let Some(index) = self.transcript.position(&row_id) {
+            if image_visibility_changed {
+                self.render.transcript_cache.invalidate();
+            } else if let Some(index) = self.transcript.position(&row_id) {
                 self.render.transcript_cache.mark_message_dirty(index);
             }
         } else {
@@ -950,6 +971,9 @@ impl RuntimeState {
         let row_id = row.id.clone();
         self.project_tool_indexes_and_preview(event, &row);
         let pending_result = self.settle_staged_tool_result(event, &mut row, &row_id);
+        if self.replaying {
+            row.read_images.clear();
+        }
         self.commit_tool_activity_row(event, row, pending_result, now_ms);
     }
 
@@ -1094,11 +1118,14 @@ impl RuntimeState {
                             | TimelineFact::AutoCompactionStarted { id } => {
                                 self.session.active_compaction = Some(id.clone());
                             }
-                            TimelineFact::CompactionFinished { id, .. }
-                            | TimelineFact::AutoCompactionFinished { id, .. }
+                            TimelineFact::CompactionFinished { id, error, .. }
+                            | TimelineFact::AutoCompactionFinished { id, error }
                                 if self.session.active_compaction.as_ref() == Some(id) =>
                             {
                                 self.session.active_compaction = None;
+                                if error.is_some() {
+                                    self.session.response_wait.end();
+                                }
                             }
                             _ => {}
                         }

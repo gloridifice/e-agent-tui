@@ -577,6 +577,9 @@ impl RuntimeState {
     /// (the Esc-interrupt bug). A dangling streaming tail is finalized into a
     /// regular assistant message so its spinner also stops.
     pub fn settle_turn(&mut self, now_ms: u64, cancelled: bool) {
+        if !self.replaying {
+            self.session.response_wait.end();
+        }
         let active_ids = self
             .transcript
             .nodes()
@@ -593,6 +596,9 @@ impl RuntimeState {
             })
             .collect::<Vec<_>>();
         for id in active_ids {
+            if !self.replaying {
+                self.session.response_wait.settle_progress(&id);
+            }
             if let Some(node) = self.transcript.get_mut(&id) {
                 match &mut node.item {
                     DisplayItem::Activity(row) if row.id.0.starts_with("thinking:") => {
@@ -727,6 +733,7 @@ impl RuntimeState {
         self.session.history_loading = false;
         self.session.history_exhausted = false;
         self.session.working = false;
+        self.session.response_wait = Default::default();
         self.session.interrupt_pending = false;
         self.session.active_commands = 0;
         self.session.active_compaction = None;

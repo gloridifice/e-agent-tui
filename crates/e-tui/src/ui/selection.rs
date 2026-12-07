@@ -71,6 +71,9 @@ impl Presentation {
         buffer: &Buffer,
         layout: &SelectionLayout,
     ) -> Self {
+        if self.selectable {
+            self.selection_frame.exclude(&layout.excluded);
+        }
         self.selection_frame.set_joins(if self.selectable {
             layout.collect(buffer, |x, y| {
                 self.viewport.is_none_or(|view| view.contains(x, y))
@@ -199,6 +202,9 @@ pub(crate) fn clear_non_copyable_markers(buffer: &mut Buffer) {
 pub(crate) fn paint(frame: &SelectionFrame, selection: &MouseSelection, buffer: &mut Buffer) {
     for range in frame.selected_cell_ranges(selection) {
         for x in range.x..range.x.saturating_add(range.width) {
+            if frame.is_excluded(x, range.y) {
+                continue;
+            }
             if let Some(cell) = buffer.cell_mut((x, range.y)) {
                 // Toggle relative to the saved style, including software cursors.
                 cell.modifier.toggle(Modifier::REVERSED);

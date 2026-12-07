@@ -31,13 +31,14 @@ pub fn animation_active(state: &RuntimeState, _now: std::time::Instant) -> bool 
     if state.transcript.is_empty() && !state.msgs.is_empty() {
         return legacy_animation_active(state);
     }
-    state
-        .transcript
-        .nodes()
-        .iter()
-        .any(|node| display_item_animation_active(&node.item))
-        || state.session.working
+    state.session.working
         || state.session.status == AgentStatus::Running
+        || (state.interaction.scroll.follow && state.response_indicator_visible())
+        || state
+            .transcript
+            .nodes()
+            .iter()
+            .any(|node| display_item_animation_active(&node.item))
 }
 
 /// Advance live spinners and mark only active public display ranges.
@@ -60,7 +61,8 @@ pub fn tick_spinners(state: &mut RuntimeState, now: std::time::Instant) -> bool 
 
     let mut any_pending = state.side_session_opening
         || state.session.working
-        || state.session.status == AgentStatus::Running;
+        || state.session.status == AgentStatus::Running
+        || (state.interaction.scroll.follow && state.response_indicator_visible());
     let mut dirty = Vec::new();
     let mut retry_pending = false;
     for (index, node) in state.transcript.nodes().iter().enumerate() {

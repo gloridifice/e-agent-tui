@@ -11,6 +11,7 @@ pub(super) fn render_transcript_impl(
     scroll: &mut ScrollState,
     theme: &Theme,
     bottom_rows: usize,
+    allow_response_indicator: bool,
 ) -> usize {
     let screen_height = area.height as usize;
     let width = area.width as usize;
@@ -74,6 +75,28 @@ pub(super) fn render_transcript_impl(
         );
         return bottom_y;
     }
+    let picture_workspace = if crate::math_graphics::pictures_enabled() {
+        state.session.session_cwd.as_deref()
+    } else {
+        None
+    };
+    let picture_height = if picture_workspace.is_some() {
+        (area
+            .height
+            .saturating_sub(bottom_rows.min(screen_height) as u16)
+            / 2)
+        .min(12)
+    } else {
+        0
+    };
+    let cache = &mut state.render.transcript_cache;
+    if cache.picture_height != picture_height
+        || cache.picture_workspace.as_deref() != picture_workspace
+    {
+        cache.picture_height = picture_height;
+        cache.picture_workspace = picture_workspace.map(std::sync::Arc::from);
+        cache.invalidate();
+    }
     refresh_transcript_cache(state, width);
     state
         .render
@@ -116,9 +139,28 @@ pub(super) fn render_transcript_impl(
             .min(screen_height)
     };
     let content_height = bottom_y.saturating_sub(attached_rows);
-    let available = content_height.saturating_sub(usize::from(show_hint));
+    let show_response_indicator = allow_response_indicator
+        && follow
+        && content_height > 0
+        && width > ACTIVITY_RIGHT_PAD + 2
+        && state.response_indicator_visible();
+    // Consecutive activities share no separator. Omit only the cached tail gap
+    // from this live viewport; scrollback and message provenance still own it.
+    let join_activity = show_response_indicator
+        && state
+            .render
+            .transcript_cache
+            .message_ranges
+            .iter()
+            .zip(state.transcript.nodes())
+            .rev()
+            .find_map(|(range, node)| range.map(|r| r.owns_gap && node.item.is_activity()))
+            .unwrap_or(false);
+    let len = len.saturating_sub(usize::from(join_activity));
+    let transcript_height = content_height.saturating_sub(usize::from(show_response_indicator));
+    let available = transcript_height.saturating_sub(usize::from(show_hint));
     let start = if follow {
-        len.saturating_sub(content_height)
+        len.saturating_sub(transcript_height)
     } else {
         scroll.offset.min(len.saturating_sub(1))
     };
@@ -198,7 +240,23 @@ pub(super) fn render_transcript_impl(
     }
     // In combined mode the bottom stack owns the rows below `bottom_y`, so the
     // transcript/hint paragraph must never paint into that area.
-    display.truncate(content_height);
+    display.truncate(transcript_height);
+    if show_response_indicator {
+        let row = ActivityRow::root(
+            crate::display::DisplayId::correlated("presentation", "responding"),
+            crate::i18n::tr(state.config.language, "transcript.responding"),
+        );
+        state
+            .render
+            .selection_layout
+            .excluded
+            .push(crate::mouse_selection::SelectionCellRange {
+                x: area.x,
+                y: area.y + display.len() as u16,
+                width: area.width,
+            });
+        display.push(sweeping_activity_line(&row, state, width));
+    }
     let paragraph = Paragraph::new(Text::from(display)).style(Style::default().fg(theme.fg));
     frame.render_widget(paragraph, area);
     if crate::math_graphics::enabled() && first_base < base_index {
@@ -215,6 +273,34 @@ pub(super) fn render_transcript_impl(
             }
             if let Some(rect) = image.area(body, first - start + visual_row_offset) {
                 crate::math_graphics::offer(image, rect, frame.buffer_mut());
+            }
+        }
+    }
+    if crate::math_graphics::pictures_enabled() && first_base < base_index {
+        let cache = &state.render.transcript_cache;
+        for (&base, pictures) in cache.pictures.range(first_base..base_index) {
+            let row = cache.layout.prefix[base];
+            if row < start {
+                continue;
+            }
+            for picture in pictures {
+                let rect = picture.rect;
+                let height = usize::from(rect.height);
+                if row + height <= end
+                    && cache.layout.prefix.get(base + height) == Some(&(row + height))
+                {
+                    let screen = ratatui::layout::Rect::new(
+                        area.x + rect.x,
+                        area.y + (row - start + visual_row_offset) as u16,
+                        rect.width,
+                        rect.height,
+                    );
+                    crate::math_graphics::offer_picture(
+                        &picture.source,
+                        screen,
+                        frame.buffer_mut(),
+                    );
+                }
             }
         }
     }

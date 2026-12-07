@@ -1,7 +1,12 @@
-//! Terminal-owned math overlays; semantic layouts and snapshots remain text-only.
+//! Terminal-owned graphics; semantic layouts and snapshots remain text-only.
 
 mod kitty;
+mod pictures;
 mod raster;
+
+use crate::transcript_images::ImageSource;
+use pictures::Pictures;
+pub(crate) use pictures::{ImageLoader, MAX_SOURCE_BYTES};
 
 use std::{
     cell::RefCell,
@@ -57,20 +62,32 @@ const MAX_PIXELS: u64 = 1024 * 1024;
 const MAX_NEW_PER_FRAME: usize = 2;
 const MAX_PLACEMENTS: usize = 64;
 
+#[derive(Default)]
+struct Offers {
+    placements: Vec<Placement>,
+    pictures: bool,
+    picture_count: usize,
+}
+
 thread_local! {
-    static FRAME: RefCell<Option<Vec<Placement>>> = const { RefCell::new(None) };
+    static FRAME: RefCell<Option<Offers>> = const { RefCell::new(None) };
 }
 
 pub(crate) struct FrameImages;
 
 impl FrameImages {
-    pub(crate) fn begin(enabled: bool) -> Self {
-        FRAME.with(|frame| *frame.borrow_mut() = enabled.then(Vec::new));
+    pub(crate) fn begin(enabled: bool, pictures: bool) -> Self {
+        FRAME.with(|frame| {
+            *frame.borrow_mut() = enabled.then(|| Offers {
+                pictures,
+                ..Offers::default()
+            });
+        });
         Self
     }
 
     pub(crate) fn take(&self) -> Vec<Placement> {
-        FRAME.with(|frame| frame.borrow_mut().take().unwrap_or_default())
+        FRAME.with(|frame| frame.borrow_mut().take().unwrap_or_default().placements)
     }
 }
 
@@ -80,8 +97,13 @@ impl Drop for FrameImages {
     }
 }
 
+enum Graphic {
+    Math(MathImage),
+    Picture(ImageSource),
+}
+
 pub(crate) struct Placement {
-    image: MathImage,
+    graphic: Graphic,
     underlay: Buffer,
 }
 
@@ -89,32 +111,52 @@ pub(crate) fn enabled() -> bool {
     FRAME.with(|frame| frame.borrow().is_some())
 }
 
+pub(crate) fn pictures_enabled() -> bool {
+    FRAME.with(|frame| frame.borrow().as_ref().is_some_and(|frame| frame.pictures))
+}
+
 pub(crate) fn offer(image: &MathImage, area: Rect, buffer: &Buffer) {
+    offer_graphic(Graphic::Math(image.clone()), area, buffer);
+}
+
+pub(crate) fn offer_picture(source: &ImageSource, area: Rect, buffer: &Buffer) {
+    offer_graphic(Graphic::Picture(source.clone()), area, buffer);
+}
+
+fn offer_graphic(graphic: Graphic, area: Rect, buffer: &Buffer) {
     if area.is_empty() || area.intersection(buffer.area) != area {
         return;
     }
     FRAME.with(|frame| {
         let mut frame = frame.borrow_mut();
-        let Some(placements) = frame.as_mut().filter(|items| items.len() < MAX_PLACEMENTS) else {
+        let Some(frame) = frame
+            .as_mut()
+            .filter(|frame| frame.placements.len() < MAX_PLACEMENTS)
+        else {
             return;
         };
+        if matches!(graphic, Graphic::Picture(_)) {
+            if !frame.pictures || frame.picture_count == pictures::MAX_VISIBLE {
+                return;
+            }
+            frame.picture_count += 1;
+        }
         let mut underlay = Buffer::empty(area);
         for y in area.top()..area.bottom() {
             for x in area.left()..area.right() {
                 underlay[(x, y)] = buffer[(x, y)].clone();
             }
         }
-        placements.push(Placement {
-            image: image.clone(),
-            underlay,
-        });
+        frame.placements.push(Placement { graphic, underlay });
     });
 }
 
 pub(crate) fn suppress(area: Rect) {
     FRAME.with(|frame| {
         if let Some(placements) = frame.borrow_mut().as_mut() {
-            placements.retain(|p| p.underlay.area.intersection(area).is_empty());
+            placements
+                .placements
+                .retain(|p| p.underlay.area.intersection(area).is_empty());
         }
     });
 }
@@ -124,9 +166,19 @@ enum Encoded {
     Kitty(KittyImage),
 }
 
+impl Encoded {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Kitty(image) => image.bytes(),
+            Self::Sixel(Protocol::Sixel(sixel)) => sixel.data.capacity(),
+            Self::Sixel(_) => 0,
+        }
+    }
+}
+
 type Rgb = (u8, u8, u8);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ImageBackground {
     Transparent,
     Matte(Rgb),
@@ -139,7 +191,7 @@ struct Entry {
     bytes: usize,
 }
 
-pub(crate) struct MathGraphics {
+pub(crate) struct TerminalGraphics {
     protocol: ProtocolType,
     font: FontSize,
     kitty_in_herdr: bool,
@@ -148,9 +200,11 @@ pub(crate) struct MathGraphics {
     kitty: KittyFrame,
     entries: VecDeque<Entry>,
     bytes: usize,
+    pictures: Option<Pictures>,
+    pub(crate) pictures_deferred: bool,
 }
 
-impl MathGraphics {
+impl TerminalGraphics {
     pub(crate) fn new(protocol: ProtocolType, font: FontSize, default_bg: Option<Color>) -> Self {
         Self {
             protocol,
@@ -163,6 +217,29 @@ impl MathGraphics {
             kitty: KittyFrame::default(),
             entries: VecDeque::new(),
             bytes: 0,
+            pictures: None,
+            pictures_deferred: false,
+        }
+    }
+
+    pub(crate) fn enable_pictures(&mut self, loader: ImageLoader) {
+        if self.pictures.is_none() {
+            self.pictures = Pictures::start(loader);
+        }
+    }
+
+    pub(crate) fn pictures_enabled(&self) -> bool {
+        self.pictures.is_some()
+    }
+
+    pub(crate) fn metrics(&self) -> (ProtocolType, FontSize) {
+        (self.protocol, self.font)
+    }
+
+    pub(crate) async fn picture_completed(&mut self) {
+        match &mut self.pictures {
+            Some(pictures) => pictures.completed().await,
+            None => std::future::pending().await,
         }
     }
 
@@ -191,6 +268,9 @@ impl MathGraphics {
     fn invalidate_cache(&mut self) {
         self.entries.clear();
         self.bytes = 0;
+        if let Some(pictures) = &mut self.pictures {
+            pictures.invalidate();
+        }
     }
 
     fn cell_height(&self) -> f64 {
@@ -207,7 +287,10 @@ impl MathGraphics {
 
     pub(crate) fn paint(&mut self, placements: Vec<Placement>, buffer: &mut Buffer) {
         let cell_height = self.cell_height();
+        let viewport = buffer.area;
         let mut new = 0;
+        let mut wire_budget = pictures::FRAME_BYTES;
+        self.pictures_deferred = false;
         for (index, placement) in placements.iter().enumerate() {
             let area = placement.underlay.area;
             if placements
@@ -232,10 +315,43 @@ impl MathGraphics {
                 }
                 _ => continue,
             };
+            let image = match &placement.graphic {
+                Graphic::Math(image) => image,
+                Graphic::Picture(source) => {
+                    let Some(pictures) = &mut self.pictures else {
+                        continue;
+                    };
+                    let key = pictures::Key {
+                        source: source.clone(),
+                        columns: area.width,
+                        rows: area.height,
+                        width: u32::from(self.font.width) * u32::from(area.width),
+                        height: (cell_height * f64::from(area.height)).round() as u32,
+                        background,
+                    };
+                    if let Some(payload) = pictures.get(key) {
+                        let bytes = match payload {
+                            Encoded::Kitty(image)
+                                if !self.kitty.needs_upload(area, image, viewport) =>
+                            {
+                                0
+                            }
+                            _ => payload.bytes(),
+                        };
+                        if bytes <= wire_budget {
+                            wire_budget -= bytes;
+                            paint_encoded(&mut self.kitty, payload, area, buffer);
+                        } else {
+                            self.pictures_deferred = true;
+                        }
+                    }
+                    continue;
+                }
+            };
             let index = self
                 .entries
                 .iter()
-                .position(|entry| entry.image == placement.image && entry.background == background);
+                .position(|entry| entry.image == *image && entry.background == background);
             let entry = if let Some(index) = index {
                 self.entries.remove(index).expect("located cache entry")
             } else {
@@ -244,12 +360,8 @@ impl MathGraphics {
                 }
                 new += 1;
                 let encoded = std::panic::catch_unwind(|| {
-                    let mut pixels = raster(
-                        &placement.image,
-                        self.font.width,
-                        cell_height,
-                        self.kitty_in_herdr,
-                    )?;
+                    let mut pixels =
+                        raster(image, self.font.width, cell_height, self.kitty_in_herdr)?;
                     match background {
                         ImageBackground::Transparent => {
                             let image = KittyImage::new(pixels);
@@ -272,28 +384,19 @@ impl MathGraphics {
                 })
                 .ok()
                 .flatten()
-                .filter(|(bytes, _)| *bytes + placement.image.source.len() <= MAX_CACHE_BYTES);
+                .filter(|(bytes, _)| *bytes + image.source.len() <= MAX_CACHE_BYTES);
                 let (payload_bytes, protocol) = encoded.map_or((0, None), |(n, p)| (n, Some(p)));
-                let bytes = payload_bytes + placement.image.source.len();
+                let bytes = payload_bytes + image.source.len();
                 self.bytes += bytes;
                 Entry {
-                    image: placement.image.clone(),
+                    image: image.clone(),
                     background,
                     protocol,
                     bytes,
                 }
             };
-            match &entry.protocol {
-                Some(Encoded::Kitty(image)) => {
-                    self.kitty.offer(area, image);
-                    for y in area.top()..area.bottom() {
-                        for x in area.left()..area.right() {
-                            buffer[(x, y)].set_symbol(" ");
-                        }
-                    }
-                }
-                Some(Encoded::Sixel(protocol)) => Image::new(protocol).render(area, buffer),
-                None => {}
+            if let Some(payload) = &entry.protocol {
+                paint_encoded(&mut self.kitty, payload, area, buffer);
             }
             self.entries.push_back(entry);
             while self.entries.len() > MAX_ENTRIES || self.bytes > MAX_CACHE_BYTES {
@@ -301,6 +404,9 @@ impl MathGraphics {
                     self.bytes -= evicted.bytes;
                 }
             }
+        }
+        if let Some(pictures) = &mut self.pictures {
+            pictures.finish_frame();
         }
     }
 
@@ -310,6 +416,20 @@ impl MathGraphics {
 
     pub(crate) fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
         self.kitty.clear(out)
+    }
+}
+
+fn paint_encoded(kitty: &mut KittyFrame, payload: &Encoded, area: Rect, buffer: &mut Buffer) {
+    match payload {
+        Encoded::Kitty(image) => {
+            kitty.offer(area, image);
+            for y in area.top()..area.bottom() {
+                for x in area.left()..area.right() {
+                    buffer[(x, y)].set_symbol(" ");
+                }
+            }
+        }
+        Encoded::Sixel(protocol) => Image::new(protocol).render(area, buffer),
     }
 }
 
@@ -347,5 +467,102 @@ fn apply_sixel_matte(pixels: &mut RgbaImage, (r, g, b): Rgb) {
             *channel = ((u16::from(*channel) * alpha + bg * (255 - alpha) + 127) / 255) as u8;
         }
         pixel[3] = if alpha == 0 { 0 } else { 255 };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcript_images::{ImageReference, PathKind};
+
+    fn fixture(_: &str, _: &str, _: bool) -> Option<Vec<u8>> {
+        let pixels = RgbaImage::from_pixel(20, 10, image::Rgba([220, 120, 40, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(pixels)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .ok()?;
+        Some(bytes.into_inner())
+    }
+
+    #[tokio::test]
+    async fn transcript_images_only_upload_the_current_request_and_delete_its_placement() {
+        let mut graphics = TerminalGraphics::new(ProtocolType::Kitty, FontSize::new(8, 16), None);
+        graphics.enable_pictures(fixture);
+        let viewport = Rect::new(0, 0, 40, 20);
+        let area = Rect::new(2, 3, 16, 4);
+        let picture = || ImageSource {
+            workspace: Arc::from("workspace"),
+            reference: ImageReference::new("same.png", PathKind::Markdown),
+        };
+        let old = picture();
+        let new = picture();
+        let render = |graphics: &mut TerminalGraphics, source: Option<&ImageSource>| {
+            let mut buffer = Buffer::empty(viewport);
+            buffer[(area.x, area.y)].set_symbol("fallback");
+            let offers = FrameImages::begin(true, true);
+            if let Some(source) = source {
+                offer_picture(source, area, &buffer);
+            }
+            graphics.paint(offers.take(), &mut buffer);
+            let mut wire = Vec::new();
+            graphics.submit(&mut wire, viewport).unwrap();
+            (buffer[(area.x, area.y)].symbol().to_owned(), wire)
+        };
+        assert_eq!(render(&mut graphics, Some(&old)).0, "fallback");
+        assert!(render(&mut graphics, None).1.is_empty());
+        assert!(render(&mut graphics, Some(&new)).1.is_empty());
+        let timeout = std::time::Duration::from_secs(3);
+        tokio::time::timeout(timeout, graphics.picture_completed())
+            .await
+            .unwrap();
+        assert!(render(&mut graphics, Some(&new)).1.is_empty());
+        tokio::time::timeout(timeout, graphics.picture_completed())
+            .await
+            .unwrap();
+        let (text, wire) = render(&mut graphics, Some(&new));
+        assert_eq!(text, " ");
+        assert!(String::from_utf8_lossy(&wire).contains("a=T,t=d,f=32"));
+        assert!(render(&mut graphics, Some(&new)).1.is_empty());
+        let (text, wire) = render(&mut graphics, None);
+        assert_eq!(text, "fallback");
+        assert!(String::from_utf8_lossy(&wire).contains("a=d,d=I"));
+    }
+
+    #[tokio::test]
+    async fn transcript_images_repaint_sixel_cells_when_a_tile_leaves_the_viewport() {
+        let mut graphics = TerminalGraphics::new(
+            ProtocolType::Sixel,
+            FontSize::new(8, 16),
+            Some(Color::Rgb(24, 24, 24)),
+        );
+        graphics.enable_pictures(fixture);
+        let source = ImageSource {
+            workspace: Arc::from("workspace"),
+            reference: ImageReference::new("tile.png", PathKind::Markdown),
+        };
+        let viewport = Rect::new(0, 0, 30, 10);
+        let area = Rect::new(2, 2, 12, 4);
+        let render = |graphics: &mut TerminalGraphics, visible| {
+            let mut buffer = Buffer::empty(viewport);
+            let offers = FrameImages::begin(true, true);
+            if visible {
+                offer_picture(&source, area, &buffer);
+            }
+            graphics.paint(offers.take(), &mut buffer);
+            buffer
+        };
+        render(&mut graphics, true);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            graphics.picture_completed(),
+        )
+        .await
+        .unwrap();
+        let drawn = render(&mut graphics, true);
+        assert!(drawn[(area.x, area.y)].symbol().contains("\x1bP"));
+        let exposed = render(&mut graphics, false);
+        let diff = drawn.diff(&exposed);
+        assert_eq!(diff.len(), usize::from(area.width * area.height));
+        assert!(diff.iter().all(|(_, _, cell)| cell.symbol() == " "));
     }
 }

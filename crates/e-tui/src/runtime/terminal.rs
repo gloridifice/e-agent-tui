@@ -24,6 +24,22 @@ use crate::profile::{CountingBackend, CountingWriter, IoCounters, IoSnapshot};
 
 const WRITER_CAPACITY: usize = 64 * 1024;
 
+pub const MAX_IMAGE_SOURCE_BYTES: usize = crate::math_graphics::MAX_SOURCE_BYTES;
+pub type TranscriptImageLoader = fn(workspace: &str, path: &str, markdown: bool) -> Option<Vec<u8>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphicsProtocol {
+    Kitty,
+    Sixel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphicsCapability {
+    pub protocol: GraphicsProtocol,
+    pub cell_width: u16,
+    pub cell_height: u16,
+}
+
 pub type TerminalWriter = CountingWriter<BufWriter<Stdout>>;
 pub type TerminalBackend = CountingBackend<CrosstermBackend<TerminalWriter>>;
 
@@ -82,7 +98,7 @@ pub struct TerminalOwner {
     sync_output: bool,
     restored: bool,
     graphics_probed: bool,
-    math_graphics: Option<crate::math_graphics::MathGraphics>,
+    graphics: Option<crate::math_graphics::TerminalGraphics>,
     #[cfg(windows)]
     cell_pixels: Option<tokio::sync::watch::Receiver<ratatui_image::FontSize>>,
 }
@@ -155,13 +171,13 @@ impl TerminalOwner {
             sync_output,
             restored: false,
             graphics_probed: false,
-            math_graphics: None,
+            graphics: None,
             #[cfg(windows)]
             cell_pixels: None,
         })
     }
 
-    pub async fn negotiate_math_graphics(
+    pub async fn negotiate_graphics(
         &mut self,
         input: &mut crate::runtime::ProductionTerminalEvents,
         diagnostic: bool,
@@ -173,12 +189,12 @@ impl TerminalOwner {
         let selected = evidence.and_then(|p| p.selected());
         if diagnostic {
             eprintln!(
-                "[e timing] math graphics: {evidence:?}; selected: {:?}",
+                "[e timing] terminal graphics: {evidence:?}; selected: {:?}",
                 selected.map(|(protocol, _, _)| protocol)
             );
         }
         if let Some((protocol, font, default_bg)) = selected {
-            self.math_graphics = Some(crate::math_graphics::MathGraphics::new(
+            self.graphics = Some(crate::math_graphics::TerminalGraphics::new(
                 protocol, font, default_bg,
             ));
             #[cfg(windows)]
@@ -188,8 +204,34 @@ impl TerminalOwner {
         }
     }
 
+    pub fn graphics_capability(&self) -> Option<GraphicsCapability> {
+        use ratatui_image::picker::ProtocolType;
+        let (protocol, font) = self.graphics.as_ref()?.metrics();
+        Some(GraphicsCapability {
+            protocol: match protocol {
+                ProtocolType::Kitty => GraphicsProtocol::Kitty,
+                ProtocolType::Sixel => GraphicsProtocol::Sixel,
+                _ => return None,
+            },
+            cell_width: font.width,
+            cell_height: font.height,
+        })
+    }
+
+    pub fn enable_transcript_images(&mut self, loader: TranscriptImageLoader) {
+        if let Some(graphics) = &mut self.graphics {
+            graphics.enable_pictures(loader);
+        }
+    }
+
+    pub fn images_deferred(&self) -> bool {
+        self.graphics
+            .as_ref()
+            .is_some_and(|graphics| graphics.pictures_deferred)
+    }
+
     pub fn set_herdr_fallback_cell_aspect(&mut self, aspect: Option<f64>) -> bool {
-        self.math_graphics.as_mut().is_some_and(|graphics| {
+        self.graphics.as_mut().is_some_and(|graphics| {
             graphics.set_herdr_fallback_cell_aspect(
                 aspect.filter(|&aspect| crate::config::valid_herdr_fallback_cell_aspect(aspect)),
             )
@@ -197,24 +239,35 @@ impl TerminalOwner {
     }
 
     #[cfg(unix)]
-    pub fn refresh_math_cell_pixels(&mut self, columns: u16, rows: u16) {
-        if let Some(graphics) = &mut self.math_graphics {
+    pub fn refresh_graphics_cell_pixels(&mut self, columns: u16, rows: u16) {
+        if let Some(graphics) = &mut self.graphics {
             if let Some(font) = super::input::graphics::window_cell_font(Some((columns, rows))) {
                 graphics.set_font(font);
             }
         }
     }
 
-    pub async fn wait_for_math_metric_change(&mut self) {
+    pub async fn wait_for_graphics_change(&mut self) {
+        let Some(graphics) = &mut self.graphics else {
+            return std::future::pending().await;
+        };
         #[cfg(windows)]
-        if let (Some(graphics), Some(pixels)) = (&mut self.math_graphics, &mut self.cell_pixels) {
-            while pixels.changed().await.is_ok() {
-                if graphics.set_font(*pixels.borrow_and_update()) {
-                    return;
+        if let Some(pixels) = &mut self.cell_pixels {
+            loop {
+                tokio::select! {
+                    _ = graphics.picture_completed() => return,
+                    change = pixels.changed() => {
+                        if change.is_err() {
+                            break;
+                        }
+                        if graphics.set_font(*pixels.borrow_and_update()) {
+                            return;
+                        }
+                    }
                 }
             }
         }
-        std::future::pending().await
+        graphics.picture_completed().await;
     }
 
     pub fn size(&self) -> io::Result<Size> {
@@ -237,8 +290,13 @@ impl TerminalOwner {
 
         let mut cursor_anchor = None;
         let mut render_elapsed = Duration::ZERO;
-        let graphics = &mut self.math_graphics;
-        let images = crate::math_graphics::FrameImages::begin(graphics.is_some());
+        let graphics = &mut self.graphics;
+        let images = crate::math_graphics::FrameImages::begin(
+            graphics.is_some(),
+            graphics
+                .as_ref()
+                .is_some_and(|graphics| graphics.pictures_enabled()),
+        );
         let draw_result = self
             .terminal
             .draw(|frame| {
@@ -280,7 +338,7 @@ impl TerminalOwner {
             Ok(())
         };
         let graphics_result = self
-            .math_graphics
+            .graphics
             .as_mut()
             .map_or(Ok(()), |graphics| graphics.clear(backend));
         let command_result = leave_terminal_modes(backend);

@@ -9,6 +9,7 @@ use crate::{
     },
     display::{ActivityContinuation, ActivityKind, ActivityRow, ActivityState, DisplayId},
     execution_history::ObservedOutputLines,
+    transcript_images::{ImageSource, MAX_TILES},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -53,6 +54,7 @@ struct FileItem {
     file: String,
     ok: Option<bool>,
     execution_metrics: Option<ToolExecutionMetrics>,
+    read_images: Vec<ImageSource>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +63,7 @@ struct ToolCallState {
     start_ms: u64,
     hide_metrics: bool,
     kind: ActivityKind,
+    read_images: Vec<ImageSource>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +102,7 @@ impl ToolProjectionState {
         session_cwd: Option<&str>,
         merge_files: bool,
         now_ms: u64,
+        live: bool,
     ) -> Option<ToolMutation> {
         if let TimelineFact::ToolPreparation {
             id,
@@ -117,6 +121,7 @@ impl ToolProjectionState {
                     start_ms: now_ms,
                     hide_metrics: true,
                     kind: ActivityKind::Tool,
+                    read_images: Vec::new(),
                 });
             let mut row = ActivityRow::tool(row_id, name.clone());
             row.state = display_activity_state(*state);
@@ -143,12 +148,30 @@ impl ToolProjectionState {
             self.ignored_calls.insert(call_id.clone());
             return Some(ToolMutation::Ignore);
         }
-        let file = classify_file_call(activity, session_cwd);
+        let existing_group = self
+            .calls
+            .get(call_id)
+            .and_then(|call| self.groups.get(&call.row_id));
+        let file = classify_file_call(activity, session_cwd).or_else(|| {
+            let item = existing_group?
+                .items
+                .iter()
+                .find(|item| &item.call_id == call_id)?;
+            Some((item.action, item.file.clone()))
+        });
+        let mut pictures = if live {
+            session_cwd.map_or_else(Vec::new, |workspace| image_reads(activity, workspace))
+        } else {
+            Vec::new()
+        };
         if let Some((action, path)) = file
             .as_ref()
             .filter(|(action, _)| action.foldable() && merge_files)
         {
-            let group_id = if let Some(id) = self.open_group.clone() {
+            let group_id = if let Some(id) = existing_group
+                .map(|group| group.id.clone())
+                .or_else(|| self.open_group.clone())
+            {
                 id
             } else {
                 let id = self
@@ -171,17 +194,31 @@ impl ToolProjectionState {
                 id
             };
             let group = self.groups.get_mut(&group_id).expect("open group exists");
-            group.items.push(FileItem {
-                action: *action,
-                call_id: call_id.clone(),
-                file: path.clone(),
-                ok: match activity.state {
-                    AgentActivityState::Success => Some(true),
-                    AgentActivityState::Failure | AgentActivityState::Cancelled => Some(false),
-                    AgentActivityState::Waiting | AgentActivityState::Running => None,
-                },
-                execution_metrics: None,
-            });
+            let ok = match activity.state {
+                AgentActivityState::Success => Some(true),
+                AgentActivityState::Failure | AgentActivityState::Cancelled => Some(false),
+                AgentActivityState::Waiting | AgentActivityState::Running => None,
+            };
+            if let Some(item) = group.items.iter_mut().find(|item| &item.call_id == call_id) {
+                if !pictures.is_empty() {
+                    renew_paths(&mut pictures, &item.read_images);
+                    item.read_images = pictures;
+                }
+                if ok.is_some() {
+                    item.ok = ok;
+                }
+                item.file.clone_from(path);
+                item.action = *action;
+            } else {
+                group.items.push(FileItem {
+                    action: *action,
+                    call_id: call_id.clone(),
+                    file: path.clone(),
+                    ok,
+                    execution_metrics: None,
+                    read_images: pictures,
+                });
+            }
             self.calls.insert(
                 call_id.clone(),
                 ToolCallState {
@@ -189,6 +226,7 @@ impl ToolProjectionState {
                     start_ms: now_ms,
                     hide_metrics: false,
                     kind: ActivityKind::Tool,
+                    read_images: Vec::new(),
                 },
             );
             return Some(ToolMutation::Upsert(file_group_row(group, now_ms)));
@@ -221,6 +259,15 @@ impl ToolProjectionState {
             ActivityKind::Tool
         };
         let id = DisplayId::correlated("tool-call", call_id);
+        if live {
+            if let Some(previous) = self.calls.get(call_id) {
+                if pictures.is_empty() {
+                    pictures.clone_from(&previous.read_images);
+                } else {
+                    renew_paths(&mut pictures, &previous.read_images);
+                }
+            }
+        }
         self.calls.insert(
             call_id.clone(),
             ToolCallState {
@@ -228,10 +275,14 @@ impl ToolProjectionState {
                 start_ms: now_ms,
                 hide_metrics: create || skill,
                 kind,
+                read_images: pictures.clone(),
             },
         );
         let state = display_activity_state(activity.state);
         let mut row = ActivityRow::tool(id, label);
+        if state == ActivityState::Success {
+            row.read_images = pictures;
+        }
         row.kind = kind;
         row.state = state;
         row.summary = summary;
@@ -286,6 +337,9 @@ impl ToolProjectionState {
         }
 
         let mut row = ActivityRow::tool(call.row_id, "tool");
+        if ok {
+            row.read_images = call.read_images;
+        }
         // The existing row supplies label/summary during merge in AppState.
         row.state = if ok {
             ActivityState::Success
@@ -307,6 +361,22 @@ impl ToolProjectionState {
             }
         }
         Some(ToolMutation::Upsert(row))
+    }
+
+    pub(crate) fn settle_read_images(&mut self, call_id: &str, ok: bool) -> Vec<ImageSource> {
+        let Some(call) = self.calls.get(call_id) else {
+            return Vec::new();
+        };
+        if let Some(group) = self.groups.get_mut(&call.row_id) {
+            if let Some(item) = group.items.iter_mut().find(|item| item.call_id == call_id) {
+                item.ok = Some(ok);
+            }
+            group_read_images(group)
+        } else if ok {
+            call.read_images.clone()
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn row_for_call(&self, call_id: &str) -> Option<&DisplayId> {
@@ -339,8 +409,55 @@ fn display_activity_state(state: AgentActivityState) -> ActivityState {
     }
 }
 
+fn group_read_images(group: &FileGroupState) -> Vec<ImageSource> {
+    unique_images(
+        group
+            .items
+            .iter()
+            .filter(|item| item.ok == Some(true))
+            .flat_map(|item| item.read_images.iter().cloned()),
+    )
+}
+
+fn unique_images(images: impl Iterator<Item = ImageSource>) -> Vec<ImageSource> {
+    let mut seen = HashSet::new();
+    images
+        .filter(|image| seen.insert((image.workspace.clone(), image.reference.target.clone())))
+        .take(MAX_TILES)
+        .collect()
+}
+
+fn renew_paths(pictures: &mut [ImageSource], previous: &[ImageSource]) {
+    for picture in pictures {
+        if let Some(old) = previous.iter().find(|old| old.same_file(picture)) {
+            *picture = old.clone();
+        }
+    }
+}
+
+fn image_reads(activity: &crate::agent::tool::ToolActivity, workspace: &str) -> Vec<ImageSource> {
+    if !matches!(
+        activity.capability,
+        ToolCapability::Read | ToolCapability::View
+    ) {
+        return Vec::new();
+    }
+    let images = activity
+        .reference
+        .iter()
+        .chain(activity.items.iter().map(|item| &item.reference))
+        .filter_map(|reference| match reference {
+            ToolReference::Path { path } | ToolReference::Lines { path, .. } => {
+                ImageSource::file(workspace, path)
+            }
+            _ => None,
+        });
+    unique_images(images)
+}
+
 fn file_group_row(group: &FileGroupState, now_ms: u64) -> ActivityRow {
     let mut row = ActivityRow::tool(group.id.clone(), "files");
+    row.read_images = group_read_images(group);
     row.start_ms = Some(group.start_ms);
     let mut items = group.items.iter();
     if let Some(first) = items.next() {
@@ -494,7 +611,13 @@ mod tests {
                 path: "SKILL.md".into(),
             });
             let ToolMutation::Upsert(row) = projection
-                .project_call(&record(TimelineFact::ToolCall(activity)), cwd, true, 10)
+                .project_call(
+                    &record(TimelineFact::ToolCall(activity)),
+                    cwd,
+                    true,
+                    10,
+                    false,
+                )
                 .unwrap()
             else {
                 panic!()
@@ -545,14 +668,99 @@ mod tests {
     }
 
     #[test]
+    fn transcript_images_only_include_successful_live_reads_in_call_order() {
+        for live in [true, false] {
+            let mut projection = ToolProjectionState::default();
+            let mut group = None;
+            for (id, path) in [
+                ("a", "wide.png"),
+                ("b", "tall.webp"),
+                ("c", "wide.png"),
+                ("d", "failed.jpg"),
+            ] {
+                let activity = crate::agent::tool::ToolActivity {
+                    id: id.into(),
+                    capability: ToolCapability::Read,
+                    label: "Read".into(),
+                    summary: String::new(),
+                    state: ActivityState::Running,
+                    reference: Some(ToolReference::Path { path: path.into() }),
+                    items: Vec::new(),
+                    preview: None,
+                };
+                let Some(ToolMutation::Upsert(row)) = projection.project_call(
+                    &record(TimelineFact::ToolCall(activity)),
+                    Some("/workspace"),
+                    true,
+                    0,
+                    live,
+                ) else {
+                    panic!()
+                };
+                assert_eq!(row.id, *group.get_or_insert(row.id.clone()));
+                assert!(row.read_images.is_empty());
+            }
+            for (id, ok) in [("d", false), ("c", true), ("b", true), ("a", true)] {
+                let Some(ToolMutation::Upsert(row)) = projection.project_result(
+                    &record(TimelineFact::ToolResult {
+                        activity_id: id.into(),
+                        output: String::new(),
+                        state: if ok {
+                            ActivityState::Success
+                        } else {
+                            ActivityState::Failure
+                        },
+                        output_truncated: false,
+                        execution_metrics: None,
+                        starts_thinking: false,
+                        mutation_diff: None,
+                        mutation_hunks: Vec::new(),
+                    }),
+                    10,
+                ) else {
+                    panic!()
+                };
+                assert_eq!(Some(&row.id), group.as_ref());
+                if id == "a" || !live {
+                    let paths = row
+                        .read_images
+                        .iter()
+                        .map(|image| image.reference.target.as_ref())
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        paths,
+                        if live {
+                            vec!["wide.png", "tall.webp"]
+                        } else {
+                            vec![]
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn folded_historical_files_use_trace_span() {
         let mut projection = ToolProjectionState::default();
         let mut first = edit_with_hunks(&[Some("a.rs")]);
         first.id = "first".into();
         let mut second = edit_with_hunks(&[Some("b.rs")]);
         second.id = "second".into();
-        projection.project_call(&record(TimelineFact::ToolCall(first)), None, true, 9_000);
-        projection.project_call(&record(TimelineFact::ToolCall(second)), None, true, 9_000);
+        projection.project_call(
+            &record(TimelineFact::ToolCall(first)),
+            None,
+            true,
+            9_000,
+            false,
+        );
+        projection.project_call(
+            &record(TimelineFact::ToolCall(second)),
+            None,
+            true,
+            9_000,
+            false,
+        );
         let result = |id: &str, start, end| {
             record(TimelineFact::ToolResult {
                 activity_id: id.into(),

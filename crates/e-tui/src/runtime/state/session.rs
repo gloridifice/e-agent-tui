@@ -70,6 +70,7 @@ impl RuntimeState {
         self.projector.tool_family.close_group();
         self.render.transcript_cache.invalidate();
         if start_work {
+            self.session.response_wait.begin();
             self.session
                 .activity_epoch
                 .get_or_insert_with(std::time::Instant::now);
@@ -78,6 +79,7 @@ impl RuntimeState {
     }
 
     pub fn begin_new_conversation(&mut self, mode: impl Into<String>) {
+        self.session.response_wait = Default::default();
         self.session.macro_admissions.clear();
         self.session.macro_draft_input = None;
         self.clear_shell();
@@ -211,6 +213,9 @@ impl RuntimeState {
                     self.render.transcript_cache.invalidate();
                 }
                 ProjectionEffect::Reduce { insert_at } => {
+                    if !self.replaying {
+                        self.session.response_wait.observe(&event.fact);
+                    }
                     #[cfg(not(test))]
                     let _ = insert_at;
                     #[cfg(test)]
@@ -323,7 +328,11 @@ impl RuntimeState {
                 ProjectionEffect::CompatibilityError(message) => {
                     self.push_error_message(message);
                 }
-                ProjectionEffect::Ignore => {}
+                ProjectionEffect::Ignore => {
+                    if !self.replaying {
+                        self.session.response_wait.observe_completion(&event.fact);
+                    }
+                }
             }
         }
         self.pending_transcript_insert = None;

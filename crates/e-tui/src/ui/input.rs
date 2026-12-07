@@ -102,6 +102,7 @@ pub(super) fn record_selection(
             line: Line::from(layout.chunks[index].text.clone()),
             copy: layout.copy_rows[index].clone(),
             math_image: None,
+            pictures: Vec::new(),
         };
         selection.push(inner.x, inner.y + row as u16, &line);
     }

@@ -392,6 +392,7 @@ pub(super) fn apply_input_action(
             let record_id = {
                 let mut app = state.lock().unwrap();
                 app.session.interrupt_pending = true;
+                app.session.response_wait.end();
                 app.pending_submissions.clear();
                 app.session
                     .macro_execution

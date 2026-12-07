@@ -291,6 +291,13 @@ impl Conversation {
         if self.local().previous_workspace.is_some() {
             system_guidance.push("This conversation has switched worktrees. Its current working directory is authoritative. Treat historical file contents, paths and tool results as context from possibly different checkouts; verify files in the current checkout before acting.".into());
         }
+        if backend != BackendId::Dsh {
+            system_guidance.push(concat!(
+                "In user-facing replies, prefer inline Markdown links for file paths and web URLs: [name](<path>) or [name](<https://example.com>).\n",
+                "In e, left-click copies the destination; middle-click or left double-click opens it.\n",
+                "Keep links outside code spans and blocks, and put file line numbers in the label, not the destination.",
+            ).into());
+        }
         let history = if backend == BackendId::Pi {
             Arc::new(std::sync::Mutex::new(HistoryRecorder::Pi(
                 execution_history_store::HistoryRecorder::new("e-pi"),

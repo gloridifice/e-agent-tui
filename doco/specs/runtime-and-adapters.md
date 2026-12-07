@@ -34,6 +34,7 @@
 
 ## Prompt admission and temporary routes
 
+- Interactive Pi, Codex, and Antigravity bindings receive application guidance to prefer explicit inline Markdown links for file paths and web URLs in user-facing replies. This guidance is separate from delegation instructions and does not apply to app-launched child sessions or DSH.
 - Adapters MUST correlate native prompt admission and command/prompt settlement to their owned operation and session. Correlation state MUST remain bounded; stale-session or retired callbacks MUST NOT release a later invocation.
 - Prompt admission MUST distinguish expected agent work from a handled input that starts no run. Acceptance alone MUST NOT represent whole-run completion. Noninterruptible prompt/skill settlement MUST NOT decrement unrelated interruptible-command accounting.
 - A Record's first recovery baseline MUST come from a correlated adapter state fence after earlier model/effort mutations settle, never a frontend catalog or an unrelated heartbeat. Record identity MUST survive adapter deferral and expected new-session materialization. A consumed steering successor inherits the original baseline and retires the earlier owner; unconsumed native submissions retain their route until consumption or confirmed cancellation.

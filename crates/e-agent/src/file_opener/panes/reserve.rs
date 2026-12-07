@@ -3,6 +3,7 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    process,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -130,7 +131,10 @@ impl Reserve {
             "focus": false,
             "root": {
                 "type": "pane", "cwd": cwd, "command": command,
-                "env": { (SESSION_ENV): &session.id, (SPEC_ENV): session.spec(), (BINARY_ENV): binary, "BASH_ENV": "" }
+                "env": {
+                    (SESSION_ENV): &session.id, (SPEC_ENV): session.spec(), (BINARY_ENV): binary,
+                    "E_FILE_OPENER_OWNER_PID": process::id().to_string(), "BASH_ENV": ""
+                }
             }
         });
         // tab.create cannot launch a cooperative shell without terminal input.

@@ -66,8 +66,8 @@ impl LaunchPlan {
     ) -> anyhow::Result<Self> {
         use sha2::{Digest, Sha256};
         slot.local().ensure_workspace().await?;
-        let lease = &slot.local().lease;
-        anyhow::ensure!(lease.unsettled(None).await?.is_empty(), "Unsettled native delivery. Inspect `e history pending <e-id>` after closing; do not replay uncertain input");
+        slot.local().ensure_no_unsettled_input("Unsettled native delivery. Inspect `e history pending <e-id>` after closing; do not replay uncertain input").await?;
+        let lease = slot.local().lease();
         let watermark = lease.watermark().await?;
         anyhow::ensure!(
             backend != BackendId::Dsh || watermark == Watermark::default(),
@@ -277,7 +277,7 @@ impl Conversation {
             .as_ref()
             .context("Missing launch reservation")?;
         let (log, _) = LiveTranscript::attach(
-            self.local().lease.clone(),
+            self.local().lease().clone(),
             self.frontend,
             attached,
             None,
@@ -316,7 +316,7 @@ impl Conversation {
         &self,
         plan: &LaunchPlan,
     ) -> anyhow::Result<Option<crate::transcript::ContextReference>> {
-        let lease = &self.local().lease;
+        let lease = self.local().lease();
         let after = match &plan.reuse {
             Some((id, _)) => lease.covered(id.clone()).await?,
             None => Watermark::default(),
@@ -339,7 +339,7 @@ impl Conversation {
         continuation: Option<NativeContinuation>,
         context: Option<crate::transcript::ContextReference>,
     ) -> anyhow::Result<(LiveTranscript, Option<String>)> {
-        let lease = &self.local().lease;
+        let lease = self.local().lease();
         anyhow::ensure!(
             lease.watermark().await? == plan.watermark && lease.unsettled(None).await?.is_empty(),
             "Source history or delivery changed while preparing the agent; retry when idle"
@@ -357,10 +357,12 @@ impl Conversation {
     }
 
     pub(super) async fn task_switch_barrier(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.local().lease.has_unsettled_tasks().await?,
-            "Unsettled application tasks or results block switching; inspect /tasks"
-        );
+        if let Some(lease) = &self.local().lease {
+            anyhow::ensure!(
+                !lease.has_unsettled_tasks().await?,
+                "Unsettled application tasks or results block switching; inspect /tasks"
+            );
+        }
         Ok(())
     }
 
@@ -465,8 +467,9 @@ impl Conversation {
             self.idle_source_barrier(side_preparing)?;
         }
         self.task_switch_barrier().await?;
-        anyhow::ensure!(self.local().lease.unsettled(None).await?.is_empty(),
-            "Unsettled native delivery blocks switching worktrees; inspect `e history pending <e-id>` after closing");
+        self.local().ensure_no_unsettled_input(
+            "Unsettled native delivery blocks switching worktrees; inspect `e history pending <e-id>` after closing",
+        ).await?;
 
         let old = self.local().cwd.clone();
         self.local_mut().switch_workspace(target.clone()).await?;
@@ -557,8 +560,9 @@ impl Conversation {
         }
         if pending {
             self.task_switch_barrier().await?;
-            anyhow::ensure!(self.local().lease.unsettled(None).await?.is_empty(),
-                "Unsettled native delivery. Inspect `e history pending <e-id>` after closing; do not replay uncertain input");
+            self.local().ensure_no_unsettled_input(
+                "Unsettled native delivery. Inspect `e history pending <e-id>` after closing; do not replay uncertain input",
+            ).await?;
             if self.failed {
                 anyhow::ensure!(
                     !self.ready

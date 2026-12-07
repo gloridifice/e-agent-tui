@@ -181,9 +181,13 @@ impl Conversation {
             }
         }
         let mut ports = AppRuntimePorts {
-            paste_files: local.as_ref().map_or_else(Default::default, |local| {
-                crate::composer_artifacts::ComposerArtifacts::new(local.lease.clone())
-            }),
+            paste_files: local
+                .as_ref()
+                .and_then(|local| local.lease.clone())
+                .map_or_else(
+                    Default::default,
+                    crate::composer_artifacts::ComposerArtifacts::new,
+                ),
             frontend,
             history: Arc::new(std::sync::Mutex::new(HistoryRecorder::Unavailable)),
             shell: Default::default(),
@@ -466,8 +470,13 @@ impl Conversation {
                 return;
             }
         }
-        if let Err(error) = self.checkpoint().await {
-            self.error(format!("Could not save the first draft: {error}"));
+        let prepared = async {
+            self.local_mut().materialize().await?;
+            self.local().save_draft(&self.state).await
+        }
+        .await;
+        if let Err(error) = prepared {
+            self.error(format!("Could not prepare the first send: {error}"));
             return;
         }
         self.state.lock().unwrap().starting_backend = true;
@@ -533,7 +542,7 @@ impl Conversation {
             && self.bridge.is_some()
             && actions.iter().any(changes_pi_session)
         {
-            match self.local().lease.has_unsettled_tasks().await {
+            match self.local().lease().has_unsettled_tasks().await {
                 Ok(false) => self.delegation.drop_receiver(),
                 result => {
                     actions.retain(|action| !changes_pi_session(action));
@@ -835,8 +844,11 @@ impl Conversation {
     }
 
     async fn finish_startup(&mut self, scheduler: &mut FrameScheduler) -> Result<bool, String> {
-        use e_runtime::agent::InteractionEvent;
-        let application = self.state.lock().unwrap().pending_backend.is_some();
+        use e_runtime::agent::{InteractionEvent, TimelineEvent, TimelineFact};
+        let (application, side_opening) = {
+            let state = self.state.lock().unwrap();
+            (state.pending_backend.is_some(), state.side_session_opening)
+        };
         let events = std::mem::take(&mut self.startup);
         if self.command_port.transcript().is_none() {
             let plan = self
@@ -853,6 +865,18 @@ impl Conversation {
                 .commit_binding(plan, attached, self.continuation.clone(), ctx)
                 .await
                 .map_err(|error| error.to_string())?;
+            if side_opening && events.iter().any(|event| {
+                matches!(event, AgentEvent::Timeline(TimelineEvent::Snapshot { records, truncated })
+                    if *truncated || records.iter().any(|record| matches!(&record.fact,
+                        TimelineFact::UserMessage { .. } | TimelineFact::AssistantMessage { .. }
+                            | TimelineFact::ToolCall(_) | TimelineFact::ToolResult { .. })))
+            }) {
+                self.local()
+                    .lease()
+                    .keep_seeded_history()
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
             *self.command_port.transcript() = Some(log);
             if let Some(text) = notice {
                 self.state.lock().unwrap().push_centered_notice(text);
@@ -956,8 +980,12 @@ impl Conversation {
             self.worker.is_none() && !self.state.lock().unwrap().side_session_opening,
             "Wait for the agent to finish starting before sending file chips"
         );
-        let (_, paths) =
-            crate::composer_artifacts::resolve(&self.local().lease, &submission).await?;
+        let lease = self
+            .local()
+            .lease
+            .as_ref()
+            .context("No saved file chips in this conversation")?;
+        let (_, paths) = crate::composer_artifacts::resolve(lease, &submission).await?;
         let prompt = self.file_prompt(&submission, paths)?;
         self.local().qualify(&prompt)?;
         self.first_files = Some((submission, prompt));
@@ -988,7 +1016,7 @@ impl Conversation {
     ) -> anyhow::Result<()> {
         self.idle_source_barrier(false)?;
         let (ids, paths) =
-            crate::composer_artifacts::resolve(&self.local().lease, submission).await?;
+            crate::composer_artifacts::resolve(self.local().lease(), submission).await?;
         let prompt = self.file_prompt(submission, paths)?;
         self.local().qualify(&prompt)?;
         anyhow::ensure!(
@@ -1482,20 +1510,22 @@ impl Conversation {
             None => Ok(()),
         };
         self.delegation.shutdown().await;
-        let recovery = match &self.local {
-            Some(local) => local
-                .lease
-                .recover_tasks()
-                .await
-                .map(|_| ())
-                .map_err(|error| {
-                    e_runtime::RuntimeError::new(
-                        e_runtime::RuntimeErrorKind::Uncertain,
-                        format!("Could not reconcile application tasks on close: {error}"),
-                    )
-                }),
-            None => Ok(()),
-        };
+        let recovery = async {
+            if let Some(lease) = self.local.as_ref().and_then(|local| local.lease.as_ref()) {
+                lease.recover_tasks().await?;
+                if result.is_ok() {
+                    lease.discard_if_empty().await?;
+                }
+            }
+            Ok::<_, e_agent::storage::Error>(())
+        }
+        .await
+        .map_err(|error| {
+            e_runtime::RuntimeError::new(
+                e_runtime::RuntimeErrorKind::Uncertain,
+                format!("Could not finalize application history on close: {error}"),
+            )
+        });
         let history = Arc::clone(&self.ports.history);
         let _ = tokio::task::spawn_blocking(move || history.lock().unwrap().shutdown()).await;
         if let Some(artifact) = self.artifact {
@@ -2615,17 +2645,26 @@ pub(super) async fn run_frontend(
     if let Some(startup) = side_startup.take() {
         startup.cancel(&conversations, &mut cleanup);
     }
-    let history_ids: Vec<_> = conversations
-        .iter()
-        .filter(|slot| workspace.get(slot.id).is_some())
-        .filter_map(|slot| slot.local.as_ref().map(|local| local.lease.id().clone()))
-        .collect();
-    for slot in conversations
+    probes.shutdown().await;
+    let mut history_ids = Vec::new();
+    for local in conversations
         .iter()
         .filter(|slot| workspace.get(slot.id).is_some())
     {
-        if let Err(error) = slot.checkpoint().await {
-            fatal.get_or_insert(format!("Could not save draft: {error}"));
+        let Some(conversation) = &local.local else {
+            continue;
+        };
+        match conversation.is_recoverable().await {
+            Ok(true) => {
+                history_ids.push(conversation.id().clone());
+                if let Err(error) = conversation.save_draft(&local.state).await {
+                    fatal.get_or_insert(format!("Could not save draft: {error}"));
+                }
+            }
+            Ok(false) => (),
+            Err(error) => {
+                fatal.get_or_insert(format!("Could not check conversation history: {error}"));
+            }
         }
     }
     for slot in conversations {

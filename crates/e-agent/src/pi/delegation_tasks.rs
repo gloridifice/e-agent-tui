@@ -132,7 +132,11 @@ impl Conversation {
                 Ok(None)
             }
             AppTaskAction::Cancel(id) => {
-                let lease = self.local().lease.clone();
+                let lease = self
+                    .local()
+                    .lease
+                    .clone()
+                    .context("No saved application tasks")?;
                 let task = delegation::lookup(&lease, &id).await?;
                 self.delegation.cancel(&lease, &task).await?;
                 Ok(None)
@@ -215,7 +219,7 @@ impl Conversation {
             instance: self.id.0,
             epoch: self.allocate_epoch()?,
         };
-        let lease = self.local().lease.clone();
+        let lease = self.local().lease().clone();
         let (result, started) = self
             .delegation
             .start(&lease, parent, launch, binding, id.clone(), prompt)
@@ -271,7 +275,7 @@ impl Conversation {
             }
         };
         if matches!(action, Action::Receive) {
-            let lease = self.local().lease.clone();
+            let lease = self.local().lease().clone();
             if let Err(error) = self.delegation.receive(&lease, &parent, reply).await {
                 self.error(format!("Application task delivery failed: {error}"));
             }
@@ -309,7 +313,7 @@ impl Conversation {
                     .as_ref()
                     .context("No active parent binding")?
                     .backend;
-                return delegation::capabilities(&self.local().lease, backend, targets).await;
+                return delegation::capabilities(self.local().lease(), backend, targets).await;
             }
             Action::Delegate {
                 agent,
@@ -346,7 +350,7 @@ impl Conversation {
             | Action::Receipt { ref task_id, .. } => task_id,
             Action::Receive => unreachable!(),
         };
-        let lease = self.local().lease.clone();
+        let lease = self.local().lease().clone();
         let task = delegation::lookup(&lease, task_id).await?;
         anyhow::ensure!(
             parent.owns(&task),
@@ -406,7 +410,7 @@ impl Conversation {
                 return;
             }
             Progress::ReceiptExpired => {
-                let lease = self.local().lease.clone();
+                let lease = self.local().lease().clone();
                 if let Err(error) = self.delegation.expire(&lease).await {
                     self.error(format!(
                         "Could not reconcile application task receipt: {error}"
@@ -421,7 +425,7 @@ impl Conversation {
             .sync_interactions(&mut self.state.lock().unwrap());
         if self.frontend == e_tui::FrontendKind::Pi {
             if let Ok(parent) = self.task_parent(None) {
-                let lease = self.local().lease.clone();
+                let lease = self.local().lease().clone();
                 if let Err(error) = self.delegation.offer(&lease, &parent).await {
                     self.error(format!("Application task delivery failed: {error}"));
                 }
@@ -449,7 +453,7 @@ impl Conversation {
         let parent = self.task_parent(None)?;
         let Some(task) = self
             .local()
-            .lease
+            .lease()
             .pending_task_result(parent.binding, parent.epoch as i64)
             .await?
         else {
@@ -458,7 +462,7 @@ impl Conversation {
         };
         let prompt = PromptInput::text(delegation::result_prompt(&task));
         self.local()
-            .lease
+            .lease()
             .transition_task_delivery(
                 task.id.clone(),
                 TaskDeliveryState::Pending,
@@ -542,7 +546,7 @@ impl Conversation {
         };
         if let Err(error) = self
             .local()
-            .lease
+            .lease()
             .transition_task_delivery(delivery.id, TaskDeliveryState::Delivered, state)
             .await
         {

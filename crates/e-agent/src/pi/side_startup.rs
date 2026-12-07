@@ -47,6 +47,7 @@ impl SideStartup {
                     .await
                     .context("Side preparation ended")?
                     .map_err(anyhow::Error::msg)?;
+                side.local_mut().materialize().await?;
                 let mut plan =
                     LaunchPlan::reserve(&mut side, &options, BackendId::Pi, true).await?;
                 plan.route = session.model.clone();
@@ -128,13 +129,22 @@ impl SideStartup {
                 worker.cancel_side(self.creation);
             }
         }
+        drop(self.seed);
         if let Some(job) = self.job {
-            job.abort();
             cleanup.spawn(async move {
-                if let Ok(Ok(launch)) = job.await {
-                    if let Ok(side) = launch.candidate {
-                        return retire(Some(side.candidate.worker), side.artifact, None).await;
-                    }
+                let Ok(Ok(launch)) = job.await else {
+                    return Ok(());
+                };
+                if let Ok(side) = launch.candidate {
+                    retire(Some(side.candidate.worker), side.artifact, None).await?;
+                }
+                if let Some(lease) = &launch.local.lease {
+                    lease.discard_if_empty().await.map_err(|error| {
+                        e_runtime::RuntimeError::new(
+                            e_runtime::RuntimeErrorKind::Uncertain,
+                            error.to_string(),
+                        )
+                    })?;
                 }
                 Ok(())
             });
@@ -144,10 +154,10 @@ impl SideStartup {
 
 impl SideLaunch {
     pub(super) fn install(self, side: &mut Conversation) -> anyhow::Result<()> {
-        side.ports.paste_files =
-            crate::composer_artifacts::ComposerArtifacts::new(self.local.lease.clone());
         side.local = Some(self.local);
         let launched = self.candidate.map_err(anyhow::Error::msg)?;
+        side.ports.paste_files =
+            crate::composer_artifacts::ComposerArtifacts::new(side.local().lease().clone());
         side.state.lock().unwrap().application_conversation = true;
         side.next_epoch = launched.candidate.plan.binding.epoch;
         side.artifact = launched.artifact;

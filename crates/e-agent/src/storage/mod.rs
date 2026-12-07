@@ -88,6 +88,26 @@ impl Store {
         .await
     }
 
+    pub async fn create_scratch_workspace(&self) -> Result<PathBuf> {
+        self.request(|db| root::create_scratch(&db.root)).await
+    }
+
+    pub async fn clean_scratch_workspace(&self, path: PathBuf) -> Result<()> {
+        let workspace = workspace_path(&path)?;
+        self.request(move |db| {
+            if !db.workspace_is_referenced(&workspace)? {
+                root::remove_empty_scratch(&db.root, &path)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn is_scratch_workspace(&self, path: PathBuf) -> Result<bool> {
+        self.request(move |db| Ok(root::is_scratch(&db.root, &path)))
+            .await
+    }
+
     pub async fn last_used_model(&self) -> Result<Option<UsedModel>> {
         self.request(|db| db.last_used_model()).await
     }
@@ -120,8 +140,40 @@ impl Store {
         title: String,
         checkout: Option<GitCheckout>,
     ) -> Result<Conversation> {
+        self.insert_conversation(id, workspace, title, checkout, None, true)
+            .await
+    }
+
+    pub async fn create_provisional(
+        &self,
+        id: ConversationId,
+        workspace: PathBuf,
+        checkout: Option<GitCheckout>,
+        previous: Option<&Path>,
+    ) -> Result<Conversation> {
+        self.insert_conversation(
+            id,
+            workspace,
+            DEFAULT_CONVERSATION_TITLE.into(),
+            checkout,
+            previous,
+            false,
+        )
+        .await
+    }
+
+    async fn insert_conversation(
+        &self,
+        id: ConversationId,
+        workspace: PathBuf,
+        title: String,
+        checkout: Option<GitCheckout>,
+        previous: Option<&Path>,
+        saved: bool,
+    ) -> Result<Conversation> {
         label(&title, 512)?;
         let workspace = workspace_path(&workspace)?;
+        let previous = previous.map(workspace_path).transpose()?;
         let (main, common, root) = checkout
             .as_ref()
             .map(checkout_paths)
@@ -134,8 +186,9 @@ impl Store {
             .request(move |db| {
                 let file = db.acquire(&key)?;
                 db.sql.execute(
-                    "INSERT INTO conversations (id, workspace, title, project_root, git_common_dir, worktree_root) VALUES (?, ?, ?, ?, ?, ?)",
-                    params![key, workspace, title, main, common, root],
+                    "INSERT INTO conversations (id, workspace, title, project_root, git_common_dir, worktree_root, previous_workspace, saved)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![key, workspace, title, main, common, root, previous, saved],
                 )?;
                 Ok(file)
             })
@@ -147,9 +200,9 @@ impl Store {
         let key = id.clone();
         let file = self
             .request(move |db| {
-                db.active(&key)?;
+                db.require_recoverable(&key)?;
                 let file = db.acquire(&key)?;
-                db.active(&key)?;
+                db.require_recoverable(&key)?;
                 db.reconcile(&key)?;
                 Ok(file)
             })
@@ -217,6 +270,24 @@ impl Conversation {
 
     pub fn id(&self) -> &ConversationId {
         &self.id
+    }
+
+    pub async fn is_recoverable(&self) -> Result<bool> {
+        self.request(|db, id| db.is_recoverable(id)).await
+    }
+
+    pub async fn keep_seeded_history(&self) -> Result<()> {
+        self.request(|db, id| db.mark_saved(id)).await
+    }
+
+    pub async fn discard_if_empty(&self) -> Result<()> {
+        self.request(|db, id| {
+            if !db.is_recoverable(id)? {
+                db.delete(id)?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     pub async fn info(&self) -> Result<ConversationInfo> {

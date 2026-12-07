@@ -100,8 +100,12 @@ impl Store {
     ) -> Result<Vec<AppTask>> {
         tokio::task::spawn_blocking(move || {
             let (db, version) = super::Database::open_read_only(root)?;
-            db.sql.query_row("SELECT 1 FROM conversations WHERE id = ? AND deleted = 0", [&id], |_| Ok(()))
-                .optional()?.ok_or(Error::Missing("conversation not found or pending deletion"))?;
+            if version >= 9 {
+                db.require_recoverable(&id)?;
+            } else {
+                db.sql.query_row("SELECT 1 FROM conversations WHERE id = ? AND deleted = 0", [&id], |_| Ok(()))
+                    .optional()?.ok_or(Error::Missing("conversation not found or pending deletion"))?;
+            }
             if version < 5 {
                 return Ok(Vec::new());
             }

@@ -24,7 +24,11 @@ impl NativeLaunch {
         }
     }
 
-    pub fn parse(backend: BackendId, args: Vec<String>) -> anyhow::Result<Self> {
+    pub fn parse(
+        backend: BackendId,
+        args: Vec<String>,
+        default_cwd: PathBuf,
+    ) -> anyhow::Result<Self> {
         let mut cwd = None;
         let mut executable = None;
         let mut args = args.into_iter();
@@ -42,7 +46,7 @@ impl NativeLaunch {
                     .with_context(|| format!("{arg} requires a path"))?,
             ));
         }
-        let cwd = std::path::absolute(cwd.unwrap_or(std::env::current_dir()?))?;
+        let cwd = std::path::absolute(cwd.unwrap_or(default_cwd))?;
         if !cwd.is_dir() {
             bail!("the workspace directory does not exist");
         }

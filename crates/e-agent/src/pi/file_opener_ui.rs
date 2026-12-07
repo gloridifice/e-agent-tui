@@ -23,7 +23,7 @@ impl ExecutionIdentity {
             local: slot
                 .local
                 .as_ref()
-                .map(|local| (local.lease.id().clone(), local.cwd.clone())),
+                .map(|local| (local.id().clone(), local.cwd.clone())),
             native: state.session.session_id.clone(),
             cwd: state.session.session_cwd.clone(),
             draft: state.session.new_conversation.is_some(),

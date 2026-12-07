@@ -37,8 +37,16 @@ use e_tui::runtime::{
 };
 use e_tui::{ui::TerminalSize, Config, EffectResult, PreviewContent, PreviewRequest, ThemeFile};
 
-fn parse_cli_from(mut args: impl Iterator<Item = String>) -> anyhow::Result<PiLaunchOptions> {
-    let mut launch = PiLaunchOptions::for_cwd(std::env::current_dir()?);
+#[cfg(test)]
+fn parse_cli_from(args: impl Iterator<Item = String>) -> anyhow::Result<PiLaunchOptions> {
+    parse_cli_at(args, std::env::current_dir()?)
+}
+
+fn parse_cli_at(
+    mut args: impl Iterator<Item = String>,
+    cwd: PathBuf,
+) -> anyhow::Result<PiLaunchOptions> {
+    let mut launch = PiLaunchOptions::for_cwd(cwd);
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--cwd" => {
@@ -242,11 +250,57 @@ struct LaunchOptions {
     dsh_url: String,
 }
 
+pub(crate) enum Launch {
+    Workspace,
+    Scratch,
+    Resume(e_agent::storage::ConversationId),
+}
+
 pub(crate) async fn entry(
     backend_override: Option<e_runtime::BackendId>,
     args: Vec<String>,
     state_dir: Option<PathBuf>,
+    launch: Launch,
+) -> anyhow::Result<()> {
+    use e_agent::storage::Store;
+    let store = Store::open(state_dir.clone()).await?;
+    let (cwd, resume, scratch) = match launch {
+        Launch::Workspace => (std::env::current_dir()?, None, None),
+        Launch::Scratch => {
+            let cwd = store
+                .create_scratch_workspace()
+                .await
+                .context("Create scratch workspace")?;
+            (cwd.clone(), None, Some(cwd))
+        }
+        Launch::Resume(id) => (PathBuf::new(), Some(id), None),
+    };
+    let result = open_frontend(
+        backend_override,
+        args,
+        cwd,
+        resume,
+        &store,
+        state_dir.as_deref(),
+    )
+    .await;
+    let cleanup = match scratch {
+        Some(path) => store
+            .clean_scratch_workspace(path)
+            .await
+            .context("Clean scratch workspace"),
+        None => Ok(()),
+    };
+    result.and(cleanup)
+}
+
+async fn open_frontend(
+    backend_override: Option<e_runtime::BackendId>,
+    args: Vec<String>,
+    cwd: PathBuf,
     resume: Option<e_agent::storage::ConversationId>,
+    store: &e_agent::storage::Store,
+    state_dir: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     use e_runtime::BackendId;
     let backend = backend_override.unwrap_or(BackendId::Pi);
@@ -256,34 +310,29 @@ pub(crate) async fn entry(
         _ => Some(backend),
     });
     let mut options = LaunchOptions {
-        pi: PiLaunchOptions::for_cwd(if resume.is_some() {
-            PathBuf::new()
-        } else {
-            std::env::current_dir()?
-        }),
+        pi: PiLaunchOptions::for_cwd(cwd.clone()),
         native: None,
         dsh_url: crate::dsh::DEFAULT_URL.into(),
     };
     if resume.is_none() {
         match backend {
-            BackendId::Pi => options.pi = parse_cli_from(args.into_iter())?,
+            BackendId::Pi => options.pi = parse_cli_at(args.into_iter(), cwd)?,
             BackendId::Dsh => options.dsh_url = crate::dsh::parse_url(args)?,
             _ => {
-                let native = crate::backends::NativeLaunch::parse(backend, args)?;
+                let native = crate::backends::NativeLaunch::parse(backend, args, cwd)?;
                 options.pi.cwd = native.cwd.clone();
                 options.native = Some(native);
             }
         }
     }
-    let store = e_agent::storage::Store::open(state_dir.clone()).await?;
     let config = config::load();
     let preferred = if resume.is_none() {
-        startup_model::choose(&store, &config, required_backend).await?
+        startup_model::choose(store, &config, required_backend).await?
     } else {
         None
     };
     let mut local = crate::local_conversation::LocalConversation::open(
-        &store,
+        store,
         resume,
         options.pi.cwd.clone(),
         backend,
@@ -293,7 +342,7 @@ pub(crate) async fn entry(
         local.set_startup_model(preferred);
     }
     options.pi.cwd = local.cwd.clone();
-    run_frontend(options, local, store, config, state_dir.as_deref()).await
+    run_frontend(options, local, store.clone(), config, state_dir).await
 }
 
 #[cfg(test)]

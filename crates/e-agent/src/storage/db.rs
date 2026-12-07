@@ -14,7 +14,7 @@ use crate::artifacts::{self, Artifact, ArtifactId, ArtifactKind};
 use super::{model::*, root, Error, Result};
 
 const APPLICATION_ID: i64 = 0x45414754;
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 pub(super) struct Database {
     pub(super) sql: Connection,
@@ -82,6 +82,15 @@ impl Database {
                         WHERE run IS NULL;",
                 )?;
             }
+            if version < 9 {
+                tx.execute_batch(
+                    "ALTER TABLE conversations ADD COLUMN saved INTEGER NOT NULL DEFAULT 1 CHECK (saved IN (0, 1));
+                     CREATE VIEW recoverable_conversations AS SELECT c.* FROM conversations c
+                     WHERE c.deleted = 0 AND (c.saved = 1
+                         OR EXISTS (SELECT 1 FROM deliveries d WHERE d.conversation = c.id AND d.state BETWEEN 1 AND 3)
+                         OR EXISTS (SELECT 1 FROM app_tasks t WHERE t.conversation = c.id));",
+                )?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             root::sync_parent(&root.join("history.sqlite3"))?;
@@ -127,13 +136,40 @@ impl Database {
         ).optional()?.ok_or(Error::Missing("conversation not found or pending deletion"))
     }
 
+    pub(super) fn is_recoverable(&self, id: &ConversationId) -> Result<bool> {
+        Ok(self.sql.query_row(
+            "SELECT EXISTS (SELECT 1 FROM recoverable_conversations WHERE id = ?)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(super) fn require_recoverable(&self, id: &ConversationId) -> Result<()> {
+        if !self.is_recoverable(id)? {
+            return Err(Error::Missing("conversation not found or pending deletion"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn workspace_is_referenced(&self, workspace: &str) -> Result<bool> {
+        Ok(self.sql.query_row(
+            "SELECT EXISTS (SELECT 1 FROM recoverable_conversations WHERE workspace = ? OR previous_workspace = ?)",
+            [workspace, workspace],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(super) fn mark_saved(&self, id: &ConversationId) -> Result<()> {
+        mark_saved(&self.sql, id)
+    }
+
     pub(super) fn conversations(
         &self,
         after: Option<ConversationId>,
     ) -> Result<Vec<ConversationInfo>> {
         let mut query = self.sql.prepare(
             "SELECT id, workspace, title, active_binding, project_root, git_common_dir, previous_workspace, worktree_root
-            FROM conversations WHERE deleted = 0 AND id > ? ORDER BY id LIMIT ?",
+            FROM recoverable_conversations WHERE id > ? ORDER BY id LIMIT ?",
         )?;
         let rows = query.query_map(
             params![
@@ -171,8 +207,8 @@ impl Database {
     pub(super) fn recent(&self) -> Result<Vec<ResumeSummary>> {
         let mut query = self.sql.prepare(
             "SELECT c.id, c.title, c.workspace, b.agent_instance, nullif(c.activity_ms, 0)
-             FROM conversations c LEFT JOIN bindings b ON b.conversation = c.id AND b.id = c.active_binding
-             WHERE c.deleted = 0 ORDER BY c.activity_ms DESC, c.id DESC LIMIT ?",
+             FROM recoverable_conversations c LEFT JOIN bindings b ON b.conversation = c.id AND b.id = c.active_binding
+             ORDER BY c.activity_ms DESC, c.id DESC LIMIT ?",
         )?;
         let rows = query.query_map([PAGE_SIZE as i64], |row| {
             Ok(ResumeSummary {
@@ -741,6 +777,14 @@ fn delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<Delivery> {
     })
 }
 
+fn mark_saved(sql: &Connection, id: &ConversationId) -> Result<()> {
+    sql.execute(
+        "UPDATE conversations SET saved = 1 WHERE id = ? AND saved = 0",
+        [id],
+    )?;
+    Ok(())
+}
+
 fn append_record(
     tx: &Transaction<'_>,
     dir: &Path,
@@ -776,6 +820,14 @@ fn append_record(
         artifacts::verify(&artifact)?;
         tx.execute("INSERT INTO record_artifacts (conversation, item, position, artifact) VALUES (?, ?, ?, ?)",
             params![id, record.id, position as i64, file])?;
+    }
+    if matches!(
+        record.content,
+        RecordContent::User { .. }
+            | RecordContent::Assistant { .. }
+            | RecordContent::ToolSummary { .. }
+    ) {
+        mark_saved(tx, id)?;
     }
     Ok(Watermark(mark))
 }

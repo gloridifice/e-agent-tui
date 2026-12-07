@@ -1,0 +1,42 @@
+[nvim]
+type = "pane"
+reuse = true
+[nvim.commands]
+launch = [["nvim", "--listen", "{endpoint}", "--", "{file}"]]
+# RPC expression fails closed if the server disappears; --remote-tab may fall back.
+open = [["nvim", "--server", "{endpoint}", "--remote-expr", "execute('tabedit ' . fnameescape({file:vim}))"]]
+check = [["nvim", "--server", "{endpoint}", "--remote-expr", "1"]]
+
+[vim]
+type = "pane"
+reuse = true
+[vim.commands]
+launch = [["vim", "--servername", "{session}", "--", "{file}"]]
+open = [["vim", "--servername", "{session}", "--remote-expr", "execute('tabedit ' . fnameescape({file:vim}))"]]
+check = [["vim", "--servername", "{session}", "--remote-expr", "1"]]
+
+[emacs]
+type = "pane"
+reuse = true
+[emacs.commands]
+launch = [["emacs", "-nw", "--eval", "(progn (require 'server) (setq server-name {session:lisp} server-socket-dir {session_dir:lisp}) (server-start) (tab-bar-mode 1))", "{file}"]]
+open = [["emacsclient", "--socket-name", "{session_dir}/{session}", "--eval", "(find-file-other-tab {file:lisp})"]]
+check = [["emacsclient", "--socket-name", "{session_dir}/{session}", "--eval", "t"]]
+[emacs.platform.windows.commands]
+launch = [["emacs", "-nw", "--eval", "(progn (require 'server) (setq server-use-tcp t server-name {session:lisp} server-auth-dir {session_dir:lisp}) (server-start) (tab-bar-mode 1))", "{file}"]]
+open = [["emacsclient", "--server-file", "{session_dir}/{session}", "--eval", "(find-file-other-tab {file:lisp})"]]
+check = [["emacsclient", "--server-file", "{session_dir}/{session}", "--eval", "t"]]
+
+[helix]
+type = "pane"
+reuse = true
+[helix.commands]
+launch = [["hx", "--", "{file}"]]
+open = [["@pane-keys", "esc", ":"], ["@pane-text", "open {file:helix}"], ["@pane-keys", "enter"]]
+
+[nano]
+type = "pane"
+reuse = true
+[nano.commands]
+launch = [["nano", "-F", "--", "{file}"]]
+open = [["@pane-keys", "ctrl+r"], ["@pane-text", "{file}"], ["@pane-keys", "enter"]]

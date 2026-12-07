@@ -34,6 +34,7 @@ impl InputLayout {
                     copy_rows.push(CopyRow {
                         content: 0..chunk.text.width(),
                         join_before: previous_end.map(|end| line[end..chunk.byte_start].to_owned()),
+                        ..Default::default()
                     });
                     previous_end = Some(chunk.byte_end);
                     chunk.start += offset;

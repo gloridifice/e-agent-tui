@@ -61,19 +61,34 @@ pub fn load() -> Config {
     config
 }
 
-pub fn save(config: &Config) -> Result<(), String> {
-    save_to(&config_path(), config)
+pub fn save(config: &Config, frontend: e_tui::FrontendKind) -> Result<(), String> {
+    let _guard = crate::file_opener::CONFIG_WRITE
+        .try_lock()
+        .map_err(|_| "Frontend config is being updated; try again shortly".to_owned())?;
+    let path = config_path();
+    if frontend == e_tui::FrontendKind::Dsh {
+        save_shared(&path, config, false)
+    } else {
+        save_to(&path, config)
+    }
 }
 
 fn save_to(path: &std::path::Path, config: &Config) -> Result<(), String> {
-    // Pi's runtime-only mode must not overwrite the shared DSH default.
+    save_shared(path, config, true)
+}
+
+fn save_shared(path: &Path, config: &Config, preserve_mode: bool) -> Result<(), String> {
     let persisted = match std::fs::read_to_string(path) {
         Ok(text) => Config::user_toml_or_default(&text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Config::default(),
         Err(error) => return Err(error.to_string()),
     };
     let mut config = config.clone();
-    config.default_mode = persisted.default_mode;
+    if preserve_mode {
+        // Pi's runtime-only mode must not overwrite the shared DSH default.
+        config.default_mode = persisted.default_mode;
+    }
+    config.file_opener = persisted.file_opener;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     }

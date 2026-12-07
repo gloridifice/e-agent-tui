@@ -283,7 +283,18 @@ fn render_main_pane_with_cursor(
             state.viewport.is_none_or(|view| view.focused),
             &mut state.render.selection_layout,
         );
-        region::status::render_input_header(frame, rect, state, theme);
+        let close = (state.owned_editor_panes > 0
+            && approval.is_none()
+            && state.viewport.is_none_or(|view| view.focused))
+        .then(|| format!("× {}", state.owned_editor_panes));
+        if let Some(x) =
+            region::status::render_composer_header(frame, rect, state, theme, close.as_deref())
+        {
+            state
+                .render
+                .selection_layout
+                .close_control(x, rect.y, close.as_deref().unwrap());
+        }
         y = y.saturating_add(plan.bottom_rows);
     }
     if y < end_y {

@@ -58,10 +58,12 @@ pub(super) fn render_transcript_impl(
         }
         display.truncate(bottom_y);
         for (index, row) in display.iter().enumerate() {
-            state
-                .render
-                .selection_layout
-                .push(area.x, area.y + index as u16, row);
+            state.render.selection_layout.push_transcript(
+                area.x,
+                area.y + index as u16,
+                area.width,
+                row,
+            );
         }
         frame.render_widget(
             Paragraph::new(Text::from(
@@ -166,9 +168,10 @@ pub(super) fn render_transcript_impl(
                     ));
                 }
             }
-            state.render.selection_layout.push(
+            state.render.selection_layout.push_transcript(
                 area.x,
                 area.y + (display.len() + visual_row_offset) as u16,
+                area.width,
                 &row,
             );
             display.push(row.line);

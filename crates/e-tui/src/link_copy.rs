@@ -140,6 +140,17 @@ fn resolve_group<'a>(
 
 /// Insert suffixes before wrapping while preserving the original styled spans.
 pub fn annotate(line: &mut Line<'static>, links: &[TaggedLink], style: Style) {
+    annotate_labelled(line, &mut [], links, style);
+}
+
+pub(crate) fn annotate_labelled(
+    line: &mut Line<'static>,
+    labels: &mut [crate::wrap::LinkCells],
+    links: &[TaggedLink],
+    style: Style,
+) {
+    use unicode_width::UnicodeWidthStr;
+
     if links.is_empty() {
         return;
     }
@@ -189,7 +200,34 @@ pub fn annotate(line: &mut Line<'static>, links: &[TaggedLink], style: Style) {
         .into_iter()
         .map(|(_, end, tag)| (end, tag))
         .collect::<Vec<_>>();
+    let mut column = 0;
+    for (byte, glyph) in
+        unicode_segmentation::UnicodeSegmentation::grapheme_indices(text.as_str(), true)
+    {
+        column += glyph.width();
+        for label in labels
+            .iter()
+            .filter(|label| label.ends_here && label.columns.end == column)
+        {
+            if let Some(link) = links
+                .iter()
+                .find(|link| link.target == label.destination.as_ref())
+            {
+                suffixes.push((byte + glyph.len(), link.tag));
+            }
+        }
+    }
     suffixes.sort_unstable();
+    suffixes.dedup();
+    let columns = suffixes
+        .iter()
+        .map(|(end, _)| text[..*end].width())
+        .collect::<Vec<_>>();
+    for label in labels {
+        let (start, end) = (label.columns.start, label.columns.end);
+        label.columns.start += 3 * columns.partition_point(|column| *column <= start);
+        label.columns.end += 3 * columns.partition_point(|column| *column < end);
+    }
     let mut suffixes = suffixes.into_iter().peekable();
     let mut spans = Vec::new();
     let mut offset = 0;

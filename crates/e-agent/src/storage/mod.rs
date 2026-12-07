@@ -78,6 +78,16 @@ impl Store {
         rx.await.map_err(|_| Error::Closed)?
     }
 
+    #[cfg(windows)]
+    pub async fn editor_pane_directory(&self) -> Result<PathBuf> {
+        self.request(|db| {
+            let path = db.root.join("editor-panes");
+            root::ensure_directory(&path)?;
+            Ok(path)
+        })
+        .await
+    }
+
     pub async fn last_used_model(&self) -> Result<Option<UsedModel>> {
         self.request(|db| db.last_used_model()).await
     }

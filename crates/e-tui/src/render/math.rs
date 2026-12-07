@@ -19,7 +19,7 @@ pub(super) fn render_display(
     raw: &str,
     unit: u64,
     theme: &crate::config::Theme,
-    options: &super::RenderOptions,
+    options: &super::MarkdownContext<'_>,
     out: &mut Vec<super::RenderLine>,
 ) -> bool {
     use pulldown_cmark::{Event as MdEvent, Options};
@@ -36,7 +36,7 @@ pub(super) fn render_display(
         theme,
         theme.markdown.text.style(),
         super::SoftBreak::NewLine,
-        &options.link_tags,
+        options,
     );
     let render_row = |line, copy, math_image| super::RenderLine {
         line,
@@ -54,7 +54,7 @@ pub(super) fn render_display(
                 builder
                     .take_lines()
                     .into_iter()
-                    .map(|line| render_row(line, None, None)),
+                    .map(|row| render_row(row.line, Some(row.copy), None)),
             );
             let block = render(&formula, true);
             let mut margin = 0;
@@ -89,7 +89,7 @@ pub(super) fn render_display(
                 }
                 let copy = (margin != 0).then(|| crate::wrap::CopyRow {
                     content: margin..margin + line.width(),
-                    join_before: None,
+                    ..Default::default()
                 });
                 if margin != 0 {
                     line.spans.insert(0, Span::raw(" ".repeat(margin)));
@@ -104,7 +104,7 @@ pub(super) fn render_display(
         builder
             .take_lines()
             .into_iter()
-            .map(|line| render_row(line, None, None)),
+            .map(|row| render_row(row.line, Some(row.copy), None)),
     );
     true
 }

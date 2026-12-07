@@ -623,6 +623,7 @@ fn weak_markdown_layout(
         &options,
         &mut units,
         requests,
+        false,
     )
     .into_iter()
     .flat_map(|render_line| {

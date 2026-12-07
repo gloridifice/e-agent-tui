@@ -62,6 +62,7 @@ impl MarkdownLayoutRegistry {
                 options,
                 units,
                 Some(&syntax),
+                true,
             );
             *next_unit = (*next_unit).max(local_next);
             self.entries.insert(
@@ -108,6 +109,7 @@ impl MarkdownLayoutRegistry {
             options,
             &mut HashMap::new(),
             Some(&syntax),
+            true,
         );
         for line in &mut lines {
             line.unit = unit;

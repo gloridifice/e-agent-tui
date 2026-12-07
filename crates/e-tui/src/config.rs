@@ -386,6 +386,7 @@ pub struct Config {
     pub prompt_macros: crate::prompt_macros::PromptMacros,
     pub runtime_models: Vec<RuntimeModelPreferences>,
     pub startup_model: StartupModelPreference,
+    pub file_opener: crate::file_opener::FileOpenerConfig,
     #[serde(skip)]
     pub model_scope: Option<RuntimeModelPreferences>,
     /// Agent-preset mode for bare `/new` and the session a fresh TUI process
@@ -443,7 +444,11 @@ fn overlay_known(base: &mut toml::Value, user: toml::Value) {
         (toml::Value::Table(base), toml::Value::Table(user)) => {
             for (key, value) in user {
                 if let Some(base_value) = base.get_mut(&key) {
-                    overlay_known(base_value, value);
+                    if key == "file_opener" {
+                        crate::file_opener::merge(base_value, value);
+                    } else {
+                        overlay_known(base_value, value);
+                    }
                 }
             }
         }

@@ -153,6 +153,10 @@ pub async fn execute_ui_actions(
                 },
                 ports.now(),
             ),
+            UiAction::FileOpener(_) => debug_assert!(
+                false,
+                "file opener effects are owned by the workspace runner"
+            ),
             UiAction::Quit => execution.quit = true,
             UiAction::Fatal(reason) => {
                 execution.fatal = Some(reason);

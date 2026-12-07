@@ -203,11 +203,7 @@ impl UiActionPorts for AppRuntimePorts {
     }
 
     fn persist_config(&mut self, config: &Config) -> Result<(), String> {
-        if self.frontend == e_tui::FrontendKind::Dsh {
-            e_agent::dsh_config::save(config)
-        } else {
-            self::config::save(config)
-        }
+        self::config::save(config, self.frontend)
     }
 
     fn persist_session_id(&mut self, _: String) {}

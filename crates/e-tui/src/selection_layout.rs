@@ -9,6 +9,7 @@ use crate::{
 pub(crate) struct SelectionLayout {
     previous: Option<PresentedRow>,
     joins: Vec<(PresentedRow, PresentedRow, String)>,
+    hits: Vec<(SelectionCellRange, String, crate::file_links::Target)>,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +47,87 @@ impl SelectionLayout {
             }
         }
         self.previous = Some(next);
+    }
+
+    pub fn push_transcript(&mut self, x: u16, y: u16, width: u16, row: &LayoutLine) {
+        use unicode_segmentation::UnicodeSegmentation;
+        use unicode_width::UnicodeWidthStr;
+
+        self.push(x, y, row);
+        if row.copy.links.is_empty() {
+            return;
+        }
+        let mut column = 0usize;
+        let mut links = row.copy.links.iter().peekable();
+        for glyph in row
+            .line
+            .spans
+            .iter()
+            .flat_map(|span| span.content.graphemes(true))
+        {
+            let cells = glyph.width();
+            let end = column + cells;
+            if end > usize::from(width) {
+                break;
+            }
+            while links
+                .peek()
+                .is_some_and(|range| range.columns.end <= column)
+            {
+                links.next();
+            }
+            if let Some(link) = links.peek().filter(|link| {
+                link.columns.contains(&column) && end <= link.columns.end && cells > 0
+            }) {
+                self.hits.push((
+                    SelectionCellRange {
+                        x: x + column as u16,
+                        y,
+                        width: cells as u16,
+                    },
+                    glyph.to_owned(),
+                    crate::file_links::Target::Link(link.destination.clone()),
+                ));
+            }
+            column = end;
+        }
+    }
+
+    pub fn close_control(&mut self, x: u16, y: u16, label: &str) {
+        for (offset, glyph) in label.chars().enumerate() {
+            self.hits.push((
+                SelectionCellRange {
+                    x: x + offset as u16,
+                    y,
+                    width: 1,
+                },
+                glyph.to_string(),
+                crate::file_links::Target::ClosePanes,
+            ));
+        }
+    }
+
+    pub fn collect_hits(
+        &self,
+        buffer: &Buffer,
+        owns: impl Fn(u16, u16) -> bool,
+    ) -> Vec<(SelectionCellRange, crate::file_links::Target)> {
+        use ratatui::style::Modifier;
+        self.hits
+            .iter()
+            .filter_map(|(range, glyph, target)| {
+                let cell = buffer.cell((range.x, range.y))?;
+                let expected = match target {
+                    crate::file_links::Target::ClosePanes => crate::wrap::NON_COPYABLE_MODIFIER,
+                    crate::file_links::Target::Link(_) => Modifier::UNDERLINED,
+                };
+                (cell.symbol() == glyph
+                    && !cell.modifier.contains(Modifier::HIDDEN)
+                    && cell.modifier.contains(expected)
+                    && (range.x..range.x + range.width).all(|x| owns(x, range.y)))
+                .then(|| (*range, target.clone()))
+            })
+            .collect()
     }
 
     pub fn append(&mut self, mut other: Self) {

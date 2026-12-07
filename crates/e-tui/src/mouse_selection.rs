@@ -27,6 +27,7 @@ pub struct SelectionFrame {
     pane_separator: Option<u16>,
     cells: Arc<[Cell]>,
     joins: Arc<[SelectionJoin]>,
+    hits: Arc<[(SelectionCellRange, crate::file_links::Target)]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +103,27 @@ impl SelectionFrame {
             && self.pane_separator == other.pane_separator
             && self.cells == other.cells
             && self.joins == other.joins
+            && self.hits == other.hits
+    }
+
+    pub(crate) fn set_hits(&mut self, hits: Vec<(SelectionCellRange, crate::file_links::Target)>) {
+        self.hits = hits.into();
+    }
+
+    pub fn has_link_at(&self, column: u16, row: u16) -> bool {
+        matches!(
+            self.hit(column, row),
+            Some(crate::file_links::Target::Link(_))
+        )
+    }
+
+    pub(crate) fn hit(&self, column: u16, row: u16) -> Option<&crate::file_links::Target> {
+        self.hits
+            .iter()
+            .find(|(range, _)| {
+                row == range.y && (range.x..range.x.saturating_add(range.width)).contains(&column)
+            })
+            .map(|(_, target)| target)
     }
 
     pub(crate) fn set_joins(&mut self, joins: Vec<SelectionJoin>) {
@@ -281,7 +303,9 @@ impl MouseSelection {
             self.clear();
         }
         match event {
-            PointerEvent::Wheel { .. } | PointerEvent::FocusLost => self.clear(),
+            PointerEvent::Wheel { .. }
+            | PointerEvent::FocusLost
+            | PointerEvent::MiddlePress { .. } => self.clear(),
             PointerEvent::PrimaryPress { column, row } => {
                 self.clear();
                 if frame.epoch() != 0 {

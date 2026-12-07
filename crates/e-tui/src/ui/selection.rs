@@ -81,6 +81,27 @@ impl Presentation {
         self
     }
 
+    pub fn clear_file_opener_hits(&mut self) {
+        self.selection_frame.set_hits(Vec::new());
+    }
+
+    pub(crate) fn with_hits(
+        mut self,
+        buffer: &Buffer,
+        layout: &SelectionLayout,
+        enabled: bool,
+    ) -> Self {
+        if enabled && self.selectable {
+            self.selection_frame
+                .set_hits(layout.collect_hits(buffer, |x, y| {
+                    self.viewport.is_none_or(|view| {
+                        view.main.is_some_and(|area| area.contains((x, y).into()))
+                    })
+                }));
+        }
+        self
+    }
+
     pub(crate) fn with_pane_separator(mut self, column: Option<u16>) -> Self {
         self.selection_frame.set_pane_separator(column);
         self

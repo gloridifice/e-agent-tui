@@ -5,6 +5,7 @@ mod command_port;
 mod composer_artifacts;
 mod delegation;
 mod dsh;
+mod file_opener;
 mod local_conversation;
 mod pi;
 mod transcript;
@@ -30,6 +31,12 @@ const HELP: &str = "e [--state-dir <path>] [--agent pi|dsh|codex|antigravity] [n
     Maintenance: e dsh setup | e dsh clean";
 
 fn main() -> anyhow::Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--internal-file-opener-pane")
+    {
+        return file_opener::run_pane_helper();
+    }
     // Nested frontend reducers and render state need more than the Windows
     // process entry thread's default stack, particularly in debug builds.
     std::thread::Builder::new()

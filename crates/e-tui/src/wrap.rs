@@ -45,12 +45,20 @@ pub struct WrapChunk {
     pub byte_end: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LinkCells {
+    pub columns: Range<usize>,
+    pub destination: std::sync::Arc<str>,
+    pub ends_here: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CopyRow {
     /// Cell bounds excluding layout-only prefixes and background fill.
     pub content: Range<usize>,
     /// Whitespace consumed by a soft wrap; `None` keeps a logical break.
     pub join_before: Option<String>,
+    pub links: Vec<LinkCells>,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +77,7 @@ impl From<Line<'static>> for LayoutLine {
             copy: CopyRow {
                 content: 0..end,
                 join_before: None,
+                links: Vec::new(),
             },
         }
     }
@@ -78,6 +87,16 @@ impl LayoutLine {
     pub fn indent(&mut self, width: usize) {
         self.copy.content.start += width;
         self.copy.content.end += width;
+        for link in &mut self.copy.links {
+            link.columns.start += width;
+            link.columns.end += width;
+        }
+    }
+
+    pub fn clip(mut self, width: usize) -> Self {
+        self.line = clip_line(self.line, width);
+        self.copy.clip(self.line.width());
+        self
     }
 
     pub fn wrap(self, width: usize) -> Vec<Self> {
@@ -139,10 +158,36 @@ impl LayoutLine {
                         content: self.copy.content.start.saturating_sub(start)
                             ..self.copy.content.end.min(end).saturating_sub(start),
                         join_before,
+                        links: self.copy.links_in(start..end),
                     },
                 }
             })
             .collect()
+    }
+}
+
+impl CopyRow {
+    fn links_in(&self, columns: Range<usize>) -> Vec<LinkCells> {
+        self.links
+            .iter()
+            .filter_map(|link| {
+                let start = link.columns.start.max(columns.start);
+                let end = link.columns.end.min(columns.end);
+                (start < end).then(|| LinkCells {
+                    columns: start - columns.start..end - columns.start,
+                    destination: link.destination.clone(),
+                    ends_here: link.ends_here && end == link.columns.end,
+                })
+            })
+            .collect()
+    }
+
+    pub fn clip(&mut self, width: usize) {
+        self.content.start = self.content.start.min(width);
+        self.content.end = self.content.end.min(width);
+        if self.links.iter().any(|link| link.columns.end > width) {
+            self.links = self.links_in(0..width);
+        }
     }
 }
 

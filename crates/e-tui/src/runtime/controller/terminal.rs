@@ -17,8 +17,18 @@ pub(super) fn apply_terminal_route(
     selection_frame: &SelectionFrame,
     ui: &mut TerminalUiState<'_>,
 ) -> Vec<UiAction> {
+    if matches!(
+        route,
+        TerminalRoute::Pointer(PointerEvent::FocusLost | PointerEvent::Wheel { .. })
+            | TerminalRoute::TranscriptPage { .. }
+    ) {
+        state.lock().unwrap().file_link_gesture.cancel();
+    }
     if !*ui.help_visible && !matches!(route, TerminalRoute::OpenHelp) {
         let mut app = state.lock().unwrap();
+        if app.mcp.is_some() {
+            app.file_link_gesture.cancel();
+        }
         if let Some(menu) = &mut app.mcp {
             ui.mouse_selection.clear();
             ui.pane_resize.cancel();
@@ -304,7 +314,7 @@ pub(super) fn apply_terminal_route(
             };
             let separator_hit = matches!(
                 pointer,
-                PointerEvent::PrimaryPress { column, .. }
+                PointerEvent::PrimaryPress { column, .. } | PointerEvent::MiddlePress { column, .. }
                     if crate::ui::screen::separator_hit(
                         area,
                         pane_percent,
@@ -314,6 +324,10 @@ pub(super) fn apply_terminal_route(
             );
 
             if separator_hit {
+                state.lock().unwrap().file_link_gesture.cancel();
+                if matches!(pointer, PointerEvent::MiddlePress { .. }) {
+                    return effects;
+                }
                 ui.mouse_selection.clear();
                 let collapsed = matches!(
                     crate::ui::screen::layout(area, pane_percent, preview_fullscreen),
@@ -375,8 +389,25 @@ pub(super) fn apply_terminal_route(
             if !selection_frame.matches_viewport(size.width, size.height)
                 || selection_frame.context() != context
             {
+                state.lock().unwrap().file_link_gesture.cancel();
                 ui.mouse_selection.clear();
                 return effects;
+            }
+            if !*ui.help_visible && ui.input_page.is_none() && ui.approval.is_none() {
+                let mut app = state.lock().unwrap();
+                let cwd = app.session.session_cwd.clone().unwrap_or_default();
+                let context = app.file_link_context(
+                    ui.input_page.as_ref(),
+                    ui.approval.as_ref(),
+                    *ui.help_visible,
+                );
+                effects.extend(app.file_link_gesture.pointer(
+                    pointer,
+                    selection_frame,
+                    context,
+                    &cwd,
+                    now,
+                ));
             }
             let update = ui.mouse_selection.handle(pointer, selection_frame);
             if let Some(text) = update.copy {

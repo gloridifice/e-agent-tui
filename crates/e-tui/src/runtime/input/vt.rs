@@ -656,7 +656,9 @@ impl VtInputParser {
             MouseEventKind::Up(crossterm::event::MouseButton::Left)
         } else if code & 32 != 0 && code & 3 == 0 {
             MouseEventKind::Drag(crossterm::event::MouseButton::Left)
-        } else if code & 3 == 0 {
+        } else if code == 1 && final_byte == b'M' {
+            MouseEventKind::Down(crossterm::event::MouseButton::Middle)
+        } else if code == 0 && final_byte == b'M' {
             MouseEventKind::Down(crossterm::event::MouseButton::Left)
         } else {
             return false;

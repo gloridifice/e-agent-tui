@@ -21,6 +21,9 @@ mod model_discovery;
 #[path = "delegation_tasks.rs"]
 mod delegation_tasks;
 
+#[path = "file_opener_ui.rs"]
+mod file_opener_ui;
+
 #[path = "resume_picker.rs"]
 mod resume_picker;
 
@@ -172,6 +175,9 @@ impl Conversation {
             }
             if let Some(error) = &config.key_mapping_error {
                 state.push_error_message(error.clone());
+            }
+            if let Err(error) = config.file_opener.routes() {
+                state.push_error_message(error);
             }
         }
         let mut ports = AppRuntimePorts {
@@ -1236,7 +1242,7 @@ impl Conversation {
         settings: Settings<'_>,
         options: &LaunchOptions,
         scheduler: &mut FrameScheduler,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, Vec<e_tui::file_links::FileOpenerAction>), String> {
         let Settings {
             config,
             themes,
@@ -1293,6 +1299,17 @@ impl Conversation {
             self.presentation.selection_frame(),
             &mut ui,
         );
+        let mut file_actions = Vec::new();
+        let actions = actions
+            .into_iter()
+            .filter_map(|action| match action {
+                e_tui::UiAction::FileOpener(action) => {
+                    file_actions.push(action);
+                    None
+                }
+                other => Some(other),
+            })
+            .collect();
         let task_action = {
             let mut state = self.state.lock().unwrap();
             state.interaction = interaction;
@@ -1358,7 +1375,7 @@ impl Conversation {
         if let Some(error) = execution.fatal {
             return Err(error);
         }
-        Ok(execution.quit)
+        Ok((execution.quit, file_actions))
     }
 
     fn finish_side(&mut self) {
@@ -1701,6 +1718,7 @@ pub(super) async fn run_frontend(
     let mut scheduler = FrameScheduler::new(Instant::now());
     let mut cleanup = tokio::task::JoinSet::new();
     let mut confirming: Option<SessionId> = None;
+    let mut file_opener = file_opener_ui::FileOpenerUi::start(&config);
     let mut side_startup = None::<SideStartup>;
     let mut preview_restore: Option<PreviewRestore> = None;
     let mut fatal = None;
@@ -1717,6 +1735,8 @@ pub(super) async fn run_frontend(
         };
         allocate(&mut workspace, &mut conversations, area, &config);
         let mut presentation_deadline = None;
+        let mut file_link_deadline = None;
+        let file_modal = file_opener.validate_origin(&conversations);
         let mut selection_held = false;
         for slot in &mut conversations {
             if let Some(Worker::Pi(worker)) = &slot.worker {
@@ -1747,6 +1767,14 @@ pub(super) async fn run_frontend(
                     !state.interaction.input.buf.is_empty() || !state.interaction.queue.is_empty();
             }
             let now = Instant::now();
+            state.owned_editor_panes = file_opener.count();
+            if file_modal || confirming.is_some() {
+                state.cancel_file_link_gesture();
+                state.interaction.mouse_selection.clear();
+                state.interaction.pane_resize.cancel();
+            }
+            file_link_deadline =
+                e_tui::reveal::earliest_deadline(file_link_deadline, state.file_link_deadline());
             if slot.spinner.is_none() && animation_active(&state, now) {
                 slot.spinner = Some(now);
             }
@@ -1783,7 +1811,35 @@ pub(super) async fn run_frontend(
         let mut command = None;
         let mut prepared = None;
         let mut update_started = None;
+        let file_opener_refresh = file_opener.refresh_deadline();
         tokio::select! {
+            result = file_opener.next() => {
+                file_opener.finish(result, &conversations, &mut config);
+                for slot in &conversations {
+                    let mut state = slot.state.lock().unwrap();
+                    state.owned_editor_panes = file_opener.count();
+                    if file_opener.prompt().is_some() {
+                        state.cancel_file_link_gesture();
+                        state.interaction.mouse_selection.clear();
+                        state.interaction.pane_resize.cancel();
+                    }
+                }
+                scheduler.request(DirtyReason::Interactive, Instant::now());
+            }
+            _ = wait_for_deadline(file_opener_refresh) => file_opener.refresh(),
+            _ = wait_for_deadline(file_link_deadline) => {
+                let now = Instant::now();
+                for slot in &mut conversations {
+                    let action = slot.state.lock().unwrap().take_file_link_copy(now);
+                    if let Some(action) = action {
+                        let execution = execute_ui_actions(vec![action], &mut slot.command_port, &mut scheduler, &mut slot.ports).await;
+                        for result in execution.completed {
+                            RuntimeController::apply_effect_result(result, &slot.state, now);
+                        }
+                        scheduler.request(DirtyReason::Interactive, Instant::now());
+                    }
+                }
+            }
             result = probes.join_next(), if !probes.is_empty() => {
                 if let Some(Ok(entry)) = result { discovered.push(entry); }
             }
@@ -1869,6 +1925,13 @@ pub(super) async fn run_frontend(
                     Some(Err(error)) => { fatal = Some(error); break 'running; }
                     None => break 'running,
                 };
+                if matches!(&event, Event::Resize(..) | Event::FocusLost) {
+                    for slot in &conversations {
+                        let mut state = slot.state.lock().unwrap();
+                        state.cancel_file_link_gesture();
+                        state.interaction.mouse_selection.clear();
+                    }
+                }
                 if let Event::Resize(width, height) = &event {
                     #[cfg(unix)]
                     terminal.refresh_math_cell_pixels(*width, *height);
@@ -1876,7 +1939,7 @@ pub(super) async fn run_frontend(
                     size = TerminalSize { width: *width, height: *height };
                 }
                 let resize_area = allocate(&mut workspace, &mut conversations, area, &config);
-                let divider_handled = if confirming.is_none() {
+                let divider_handled = if confirming.is_none() && !file_modal {
                     match route_terminal_event(event.clone(), TerminalFocus::default(), &config.key_mapping) {
                         e_tui::runtime::input::TerminalRoute::Pointer(pointer) => workspace.split.handle_pointer(pointer, resize_area),
                         _ => {
@@ -1902,9 +1965,13 @@ pub(super) async fn run_frontend(
                                     && state.reading.is_none() && state.history_page.is_none()
                             })
                     });
-                if divider_handled {
+                if file_modal && confirming.is_none() {
+                    file_opener.event(event, &conversations, &config);
+                } else if divider_handled {
                     for slot in &mut conversations {
-                        slot.state.lock().unwrap().interaction.mouse_selection.clear();
+                        let mut state = slot.state.lock().unwrap();
+                        state.cancel_file_link_gesture();
+                        state.interaction.mouse_selection.clear();
                     }
                 } else if cancel_creation {
                     close = Some(workspace.focused());
@@ -1917,30 +1984,44 @@ pub(super) async fn run_frontend(
                 } else {
                     let mut target = workspace.focused();
                     let mut focus_changed = false;
+                    let mut focus_after_release = false;
                     let modal = conversations.iter().find(|slot| slot.id == target).is_some_and(|slot| { let state = slot.state.lock().unwrap(); state.interaction.help_visible || state.mcp.is_some() });
                     if !modal {
                         if let Event::Mouse(mouse) = &event {
                             if let Some(slot) = conversations.iter().find(|slot| workspace.get(slot.id).is_some() && slot.state.lock().unwrap().viewport.and_then(|view| view.main).is_some_and(|area| area.contains((mouse.column, mouse.row).into()))) {
                                 target = slot.id;
                                 if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                                    focus_changed = target != workspace.focused();
-                                    let _ = workspace.focus(target);
+                                    let link_hit = slot.presentation.selection_frame().has_link_at(mouse.column, mouse.row);
+                                    if !link_hit {
+                                        focus_changed = target != workspace.focused();
+                                        let _ = workspace.focus(target);
+                                    }
                                 }
                             }
                         }
                     }
                     if matches!(&event, Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_) | MouseEventKind::Moved)) {
-                        if let Some(captured) = conversations.iter().find(|slot| { let state = slot.state.lock().unwrap(); state.interaction.mouse_selection.is_dragging() || state.interaction.pane_resize.is_active() }) { target = captured.id; }
+                        if let Some(captured) = conversations.iter().find(|slot| { let state = slot.state.lock().unwrap(); state.interaction.mouse_selection.is_dragging() || state.interaction.pane_resize.is_active() }) {
+                            target = captured.id;
+                            // Focusing a sibling changes its presentation context. Keep
+                            // the pressed link's frame until this capture releases.
+                            focus_after_release = !modal && matches!(&event, Event::Mouse(mouse) if mouse.kind == MouseEventKind::Up(MouseButton::Left));
+                        }
                     }
                     let slot = conversations.iter_mut().find(|slot| slot.id == target).unwrap();
                     let cancelled = matches!(&event, Event::Key(key) if key.code == KeyCode::Esc && key.kind != KeyEventKind::Release)
                         && slot.cancel_switch(&mut cleanup);
                     if !focus_changed && !cancelled {
                         match Box::pin(slot.terminal(event, size, Settings { config: &mut config, themes: &mut themes, theme: &mut theme }, &options, &mut scheduler)).await {
-                            Ok(true) => close = Some(target),
+                            Ok((quit, actions)) => {
+                                if quit { close = Some(target); }
+                                for action in actions { file_opener.action(action, slot, &config); }
+                            }
                             Err(error) => slot.fail(error).await,
-                            _ => {}
                         }
+                    }
+                    if focus_after_release {
+                        let _ = workspace.focus(target);
                     }
                     command = slot.state.lock().unwrap().side_commands.pop_front().map(|command| (target, command));
                 }
@@ -2392,6 +2473,7 @@ pub(super) async fn run_frontend(
                 ..Default::default()
             };
             let mut candidates = Vec::new();
+            let mut file_opener_hits = None;
             let transaction = terminal.draw(|frame| {
                 let area = frame.area();
                 allocate(&mut workspace, &mut conversations, area, &config);
@@ -2485,6 +2567,14 @@ pub(super) async fn run_frontend(
                         rect,
                     );
                     cursor = None;
+                } else if let Some(prompt) = file_opener.prompt() {
+                    file_opener_hits = Some(prompt.render(frame, &theme, config.language));
+                    cursor = None;
+                }
+                if confirming.is_some() || file_opener.prompt().is_some() {
+                    for (_, candidate) in &mut candidates {
+                        candidate.clear_file_opener_hits();
+                    }
                 }
                 cursor
             });
@@ -2495,6 +2585,7 @@ pub(super) async fn run_frontend(
                     break 'running;
                 }
             };
+            file_opener.present(file_opener_hits);
             sample.render = transaction.render;
             sample.draw = std::time::Duration::from_nanos(transaction.io.draw_ns);
             sample.flush = std::time::Duration::from_nanos(transaction.io.flush_ns);
@@ -2520,6 +2611,7 @@ pub(super) async fn run_frontend(
             scheduler.complete(Instant::now());
         }
     }
+    drop(file_opener);
     if let Some(startup) = side_startup.take() {
         startup.cancel(&conversations, &mut cleanup);
     }

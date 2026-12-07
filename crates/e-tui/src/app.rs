@@ -41,21 +41,47 @@ pub fn selection_context(
     help_visible: bool,
 ) -> u64 {
     let mut hash = DefaultHasher::new();
-    state.session.session_id.hash(&mut hash);
     state.viewport.hash(&mut hash);
-    state.session.new_conversation.is_some().hash(&mut hash);
-    page.map(|page| std::mem::discriminant(&page.page))
-        .hash(&mut hash);
-    page.and_then(InputPageSession::question_rpc_id)
-        .hash(&mut hash);
-    approval.map(|approval| &approval.id).hash(&mut hash);
-    help_visible.hash(&mut hash);
-    state.reading.is_some().hash(&mut hash);
-    state.history_page.is_some().hash(&mut hash);
-    state.mcp.is_some().hash(&mut hash);
-    state.message_pane_percent().hash(&mut hash);
-    state.preview_fullscreen().hash(&mut hash);
+    state.hash_selection_context(page, approval, help_visible, &mut hash);
     hash.finish()
+}
+
+impl TuiApp {
+    fn hash_selection_context(
+        &self,
+        page: Option<&InputPageSession>,
+        approval: Option<&ApprovalCard>,
+        help_visible: bool,
+        hash: &mut DefaultHasher,
+    ) {
+        self.session.session_id.hash(hash);
+        self.session.session_cwd.hash(hash);
+        self.session.new_conversation.is_some().hash(hash);
+        page.map(|page| std::mem::discriminant(&page.page))
+            .hash(hash);
+        page.and_then(InputPageSession::question_rpc_id).hash(hash);
+        approval.map(|approval| &approval.id).hash(hash);
+        help_visible.hash(hash);
+        self.reading.is_some().hash(hash);
+        self.history_page.is_some().hash(hash);
+        self.mcp.is_some().hash(hash);
+        self.message_pane_percent().hash(hash);
+        self.preview_fullscreen().hash(hash);
+    }
+
+    pub(crate) fn file_link_context(
+        &self,
+        page: Option<&InputPageSession>,
+        approval: Option<&ApprovalCard>,
+        help_visible: bool,
+    ) -> u64 {
+        let mut hash = DefaultHasher::new();
+        self.viewport
+            .map(|view| (view.main, view.resize_percent))
+            .hash(&mut hash);
+        self.hash_selection_context(page, approval, help_visible, &mut hash);
+        hash.finish()
+    }
 }
 
 pub const BREATH_CYCLE_MS: u128 = 1600;
@@ -380,6 +406,8 @@ pub struct TuiApp {
     pub session: SessionModel,
     pub shell: crate::shell::ShellState,
     pub link_copy: crate::link_copy::LinkCopyState,
+    pub(crate) file_link_gesture: crate::file_links::Gesture,
+    pub owned_editor_panes: usize,
     pub timeline: TimelineModel,
     pub catalogs: CatalogModel,
     pub tips: crate::tips::TipRegistry,
@@ -419,6 +447,23 @@ impl TuiApp {
             .as_ref()
             .filter(|intent| intent.backend == backend)
             .map(|intent| &intent.target)
+    }
+
+    pub fn file_link_deadline(&self) -> Option<Instant> {
+        self.file_link_gesture.deadline()
+    }
+
+    pub fn cancel_file_link_gesture(&mut self) {
+        self.file_link_gesture.cancel();
+    }
+
+    pub fn take_file_link_copy(&mut self, now: Instant) -> Option<UiAction> {
+        let context = self.file_link_context(
+            self.interaction.input_page.as_ref(),
+            self.interaction.approval.as_ref(),
+            self.interaction.help_visible,
+        );
+        self.file_link_gesture.tick(now, context)
     }
 
     pub fn theme(&self) -> Theme {

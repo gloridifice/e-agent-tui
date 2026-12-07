@@ -51,10 +51,11 @@ impl RenderLine {
             if source.code_body {
                 (None, Some(code::layout_body(line, width)))
             } else {
-                let copy = source.copy.clone().unwrap_or_else(|| crate::wrap::CopyRow {
+                let mut copy = source.copy.clone().unwrap_or_else(|| crate::wrap::CopyRow {
                     content: 0..source.line.width(),
-                    join_before: None,
+                    ..Default::default()
                 });
+                copy.clip(line.width());
                 (
                     Some(crate::wrap::LayoutLine {
                         line,
@@ -143,6 +144,7 @@ pub(crate) fn transcript_options(config: &Config, content_width: usize) -> Rende
 struct MarkdownContext<'a> {
     options: &'a RenderOptions,
     syntax: Option<&'a SyntaxRequests>,
+    transcript_links: bool,
 }
 
 impl std::ops::Deref for MarkdownContext<'_> {
@@ -163,7 +165,7 @@ pub fn render_markdown(
     options: &RenderOptions,
     units: &mut HashMap<u64, String>,
 ) -> Vec<RenderLine> {
-    render_markdown_with_syntax(text, theme, next_unit, options, units, None)
+    render_markdown_with_syntax(text, theme, next_unit, options, units, None, false)
 }
 
 pub(crate) fn render_markdown_with_syntax(
@@ -173,8 +175,13 @@ pub(crate) fn render_markdown_with_syntax(
     options: &RenderOptions,
     units: &mut HashMap<u64, String>,
     syntax: Option<&SyntaxRequests>,
+    transcript_links: bool,
 ) -> Vec<RenderLine> {
-    let options = &MarkdownContext { options, syntax };
+    let options = &MarkdownContext {
+        options,
+        syntax,
+        transcript_links,
+    };
     // Keep the renderer's existing single `theme.markdown` access path while
     // selecting the surface-specific semantic group once per materialization.
     let mut selected_theme = *theme;
@@ -425,17 +432,16 @@ fn render_block(
             if math::render_display(raw, unit, theme, options, out) {
                 return;
             }
-            let inlines =
-                collect_inlines(theme, raw, theme.markdown.text.style(), &options.link_tags);
-            for (i, line) in inlines.into_iter().enumerate() {
+            let inlines = collect_inlines(theme, raw, theme.markdown.text.style(), options);
+            for (i, row) in inlines.into_iter().enumerate() {
                 out.push(RenderLine {
-                    line,
+                    line: row.line,
                     unit,
                     raw_line: Some(i),
                     atomic: false,
                     fill: false,
                     code_body: false,
-                    copy: None,
+                    copy: Some(row.copy),
                     math_image: None,
                 });
             }
@@ -452,39 +458,31 @@ fn render_block(
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            let inlines = collect_inlines(theme, &stripped, base, &[]);
-            for (i, line) in inlines.into_iter().enumerate() {
-                let mut rendered = if level == 1 {
-                    // h1 keeps horizontal padding; the semantic style decides
-                    // whether that becomes a background bar.
-                    let mut spans = vec![Span::styled(" ", base)];
-                    spans.extend(
-                        line.spans
-                            .into_iter()
-                            .map(|s| Span::styled(s.content.into_owned(), base)),
-                    );
-                    spans.push(Span::styled(" ", base));
-                    Line::from(spans)
-                } else {
-                    let mut spans = line.spans;
-                    for s in spans.iter_mut() {
-                        s.style = base.patch(s.style);
+            let inlines = collect_inlines(theme, &stripped, base, options);
+            for (i, mut row) in inlines.into_iter().enumerate() {
+                if level == 1 {
+                    use ratatui::style::Modifier;
+                    for span in &mut row.line.spans {
+                        if !span
+                            .style
+                            .add_modifier
+                            .intersects(Modifier::UNDERLINED | crate::wrap::NON_COPYABLE_MODIFIER)
+                        {
+                            span.style = base;
+                        }
                     }
-                    Line::from(spans)
-                };
-                crate::link_copy::annotate(
-                    &mut rendered,
-                    &options.link_tags,
-                    Style::default().fg(theme.activity.label.fg),
-                );
+                    row.line.spans.insert(0, Span::styled(" ", base));
+                    row.line.push_span(Span::styled(" ", base));
+                    row.indent(1);
+                }
                 out.push(RenderLine {
-                    line: rendered,
+                    line: row.line,
                     unit,
                     raw_line: Some(i),
                     atomic: false,
                     fill: false,
                     code_body: false,
-                    copy: None,
+                    copy: Some(row.copy),
                     math_image: None,
                 });
             }
@@ -585,17 +583,11 @@ fn render_quote(
                 &options.link_tags,
                 Style::default().fg(theme.activity.label.fg),
             );
-            vec![line]
+            vec![line.into()]
         } else {
-            collect_inlines(
-                theme,
-                content,
-                theme.markdown.text.style(),
-                &options.link_tags,
-            )
+            collect_inlines(theme, content, theme.markdown.text.style(), options)
         };
-        for line in inlines {
-            let row = crate::wrap::LayoutLine::from(line);
+        for row in inlines {
             let rows = match body_width {
                 Some(width) => row.wrap(width),
                 None => vec![row],
@@ -752,7 +744,7 @@ fn render_list(
                         theme,
                         theme.markdown.text.style(),
                         SoftBreak::Space,
-                        &options.link_tags,
+                        options,
                     ),
                     task: None,
                     number,
@@ -815,7 +807,7 @@ impl ListRenderer<'_> {
     /// back to the page edge.
     fn emit_item(
         &mut self,
-        inlines: Vec<Line<'static>>,
+        inlines: Vec<crate::wrap::LayoutLine>,
         task: Option<bool>,
         number: Option<u64>,
         depth: usize,
@@ -832,8 +824,7 @@ impl ListRenderer<'_> {
             .width
             .map(|width| width.saturating_sub(hang))
             .filter(|width| *width > 0);
-        for (li, line) in inlines.into_iter().enumerate() {
-            let row = crate::wrap::LayoutLine::from(line);
+        for (li, row) in inlines.into_iter().enumerate() {
             let rows = match body_width {
                 Some(width) => row.wrap(width),
                 None => vec![row],

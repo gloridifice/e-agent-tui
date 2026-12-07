@@ -28,6 +28,27 @@
 - Built-in and user themes use the same parser. A valid user theme wins by name; an invalid file MUST NOT shadow the embedded fallback.
 - Theme references and fixed semantic roles MUST validate as a complete unit. Presentation caches MUST invalidate when resolved styling changes.
 
+## Local file associations
+
+The shared `config.toml` accepts a `[file_opener]` table. Define `[[file_opener.rules]]` entries in priority order: the first matching entry selects its `handler`. A rule may combine case-insensitive last-component `extensions`, exact `filenames` and case-sensitive basename glob `patterns`; any selector can match. Define a named handler under `[file_opener.handlers.<name>]` with type `pane`, `external`, `system` or `disabled`. External commands use argv arrays; shell evaluation is not implicit.
+
+Inside Herdr, the opener defaults to preparing one shell in an unfocused background tab. The tab can appear in Herdr's tab bar, but it is not an open editor and does not count toward the managed-pane close control. Prewarming does not select an editor. Set `prewarm = false` under `[file_opener]` to avoid this startup work; ordinary on-demand opening remains available.
+
+For example, to open logs in a dedicated Neovim pane without changing the editor preference for other text:
+
+```toml
+[[file_opener.rules]]
+extensions = ["log"]
+handler = "logs"
+
+[file_opener.handlers.logs]
+type = "pane"
+preset = "nvim"
+reuse = true
+```
+
+Explicit rules take precedence over fallback. Without one, potentially executable files are protected. Within Herdr a bounded content sample identifies text even without a known extension. Such text uses `preferred_editor` (`nvim`, `vim`, `emacs`, `helix` or `nano`); if unset, choosing an editor saves the preference in shared user config. Other unmatched files use `default` (`system` out of the box). Explicit pane routes require Herdr and do not silently fall back. Helix and Nano use experimental terminal-input reuse; Vim requires client-server support. Presets do not install editors.
+
 ## External effects
 
 - The application owns clipboard, path completion, theme discovery/installation, config writes and Preview file resolution. Native authentication and its related browser actions belong to the adapter. Effects execute outside frontend locks.

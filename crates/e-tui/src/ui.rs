@@ -217,6 +217,7 @@ pub fn render_with_cursor_and_selection(
             .viewport
             .is_some_and(|view| view.resize_percent.is_some());
     let help_visible = overlays.help_visible;
+    let link_hits = !help_visible && overlays.input_page.is_none() && overlays.approval.is_none();
     let review_open = overlays.approval.is_some_and(|card| card.review.is_some());
     let suppress_images =
         resizing || help_visible || review_open || state.mcp.is_some() || selection.is_dragging();
@@ -266,7 +267,12 @@ pub fn render_with_cursor_and_selection(
     )
     .with_pane_separator(pane_separator)
     .with_viewport(state.viewport)
-    .with_selection_layout(frame.buffer_mut(), &state.render.selection_layout);
+    .with_selection_layout(frame.buffer_mut(), &state.render.selection_layout)
+    .with_hits(
+        frame.buffer_mut(),
+        &state.render.selection_layout,
+        link_hits,
+    );
     selection::clear_non_copyable_markers(frame.buffer_mut());
     if !resizing
         && presentation

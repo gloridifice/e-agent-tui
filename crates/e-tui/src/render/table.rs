@@ -9,10 +9,11 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     config::Theme,
-    render::{RenderLine, RenderOptions},
+    render::RenderLine,
+    wrap::{CopyRow, LayoutLine},
 };
 
-use super::{collect_inlines, MAX_CELL_WIDTH};
+use super::{collect_inlines, MarkdownContext, MAX_CELL_WIDTH};
 
 // ---------------------------------------------------------------------------
 // Table
@@ -22,7 +23,7 @@ pub(super) fn render_table(
     raw: &str,
     unit: u64,
     theme: &Theme,
-    options: &RenderOptions,
+    options: &MarkdownContext<'_>,
     out: &mut Vec<RenderLine>,
 ) {
     // Parse cells line-by-line from the raw markdown (keeps the source map
@@ -83,7 +84,7 @@ pub(super) fn render_table(
         let mut row_layouts = Vec::with_capacity(cols);
         for c in 0..cols {
             let cell = row.get(c).map(String::as_str).unwrap_or("");
-            let layout = TableCellLayout::new(theme, cell, base, &options.link_tags);
+            let layout = TableCellLayout::new(theme, cell, base, options);
             widths[c] = widths[c].max(layout.width);
             min_widths[c] = min_widths[c].max(layout.min_width);
             row_layouts.push(layout);
@@ -104,29 +105,23 @@ pub(super) fn render_table(
     let body_rows: Vec<usize> = (0..rows.len())
         .filter(|r| !(*r == 1 && has_header))
         .collect();
-    let push_row = |out: &mut Vec<RenderLine>, row_idx: usize, header: bool| {
+    let push_row = |out: &mut Vec<RenderLine>, row_idx: usize| {
         if row_idx != 0 {
             push_plain(out, unit, table_border("├", "┼", "┤", &widths), dim_style);
         }
-        if options.content_width.is_some() {
-            push_table_cell_rows(out, unit, dim_style, &widths, &layouts[row_idx]);
-        } else {
-            push_table_cells(
-                out,
-                unit,
-                dim_style,
-                &widths,
-                &rows[row_idx],
-                header,
-                theme,
-                &options.link_tags,
-            );
-        }
+        push_table_cell_rows(
+            out,
+            unit,
+            dim_style,
+            &widths,
+            &layouts[row_idx],
+            options.content_width.is_some(),
+        );
     };
 
     push_plain(out, unit, table_border("┌", "┬", "┐", &widths), dim_style);
     for &r in &body_rows {
-        push_row(out, r, r == 0);
+        push_row(out, r);
     }
     push_plain(out, unit, table_border("└", "┴", "┘", &widths), dim_style);
 }
@@ -145,94 +140,6 @@ fn push_plain(out: &mut Vec<RenderLine>, unit: u64, s: String, style: Style) {
     });
 }
 
-/// One table body row: `│` bars dim, header cells bold (glamour keeps the
-/// ┼│─ separator set and bolds the header). Cell content goes through the
-/// inline renderer, so `**bold**` / `code` / links inside cells render
-/// styled instead of leaking their markdown markers.
-#[allow(clippy::too_many_arguments)]
-fn push_table_cells(
-    out: &mut Vec<RenderLine>,
-    unit: u64,
-    dim_style: Style,
-    widths: &[usize],
-    cells: &[String],
-    header: bool,
-    theme: &Theme,
-    link_tags: &[crate::link_copy::TaggedLink],
-) {
-    let cell_base = if header {
-        theme.markdown.table_header.style()
-    } else {
-        theme.markdown.text.style()
-    };
-    let mut spans = vec![Span::styled("│", dim_style)];
-    for (i, w) in widths.iter().enumerate() {
-        let cell = cells.get(i).map(String::as_str).unwrap_or("");
-        spans.push(Span::styled(" ", dim_style));
-        spans.extend(cell_spans(theme, cell, cell_base, *w, link_tags));
-        spans.push(Span::styled(" │", dim_style));
-    }
-    out.push(RenderLine {
-        line: Line::from(spans),
-        unit,
-        raw_line: None, // atomic block
-        atomic: true,
-        fill: false,
-        code_body: false,
-        copy: None,
-        math_image: None,
-    });
-}
-
-/// One table cell rendered with inline markdown (bold/code/links/…),
-/// truncated and padded to exactly `width` display columns.
-fn cell_spans(
-    theme: &Theme,
-    text: &str,
-    base: Style,
-    width: usize,
-    link_tags: &[crate::link_copy::TaggedLink],
-) -> Vec<Span<'static>> {
-    let mut lines = collect_inlines(theme, text, base, link_tags);
-    let line = if lines.is_empty() {
-        Line::default()
-    } else {
-        lines.remove(0)
-    };
-    let mut spans = Vec::new();
-    let mut budget = width;
-    for span in line.spans {
-        let full = UnicodeWidthStr::width(span.content.as_ref());
-        if budget >= full {
-            budget -= full;
-            spans.push(span);
-        } else if budget > 0 {
-            // Partial fit: cut the span at the display-column boundary.
-            let mut shown = String::new();
-            let mut used = 0;
-            for ch in span.content.chars() {
-                let cw = UnicodeWidthStr::width(ch.to_string().as_str());
-                if used + cw > budget {
-                    break;
-                }
-                used += cw;
-                shown.push(ch);
-            }
-            budget -= used;
-            if !shown.is_empty() {
-                spans.push(Span::styled(shown, span.style));
-            }
-            break;
-        } else {
-            break;
-        }
-    }
-    if budget > 0 {
-        spans.push(Span::styled(" ".repeat(budget), Style::default()));
-    }
-    spans
-}
-
 fn table_border(left: &str, mid: &str, right: &str, widths: &[usize]) -> String {
     let mut s = String::from(left);
     for (i, w) in widths.iter().enumerate() {
@@ -248,20 +155,15 @@ fn table_border(left: &str, mid: &str, right: &str, widths: &[usize]) -> String 
 /// Cached inline rendering for one table cell, used both for column sizing
 /// and for wrapping the cell body to the chosen column width.
 struct TableCellLayout {
-    lines: Vec<Line<'static>>,
+    lines: Vec<LayoutLine>,
     width: usize,
     min_width: usize,
 }
 
 impl TableCellLayout {
-    fn new(
-        theme: &Theme,
-        text: &str,
-        base: Style,
-        link_tags: &[crate::link_copy::TaggedLink],
-    ) -> Self {
-        let lines = collect_inlines(theme, text, base, link_tags);
-        let rendered_width = lines.iter().map(|line| line.width()).max().unwrap_or(0);
+    fn new(theme: &Theme, text: &str, base: Style, options: &MarkdownContext<'_>) -> Self {
+        let lines = collect_inlines(theme, text, base, options);
+        let rendered_width = lines.iter().map(|row| row.line.width()).max().unwrap_or(0);
         let width = rendered_width.max(1);
         let min_width = max_grapheme_width(text).max(1).min(width);
         Self {
@@ -333,60 +235,58 @@ fn push_table_cell_rows(
     dim_style: Style,
     widths: &[usize],
     row_layouts: &[TableCellLayout],
+    wrap: bool,
 ) {
-    let mut cell_lines: Vec<Vec<Line<'static>>> = Vec::with_capacity(row_layouts.len());
+    let mut cell_lines = Vec::with_capacity(row_layouts.len());
     let mut height = 1usize;
     for (i, layout) in row_layouts.iter().enumerate() {
         let width = widths.get(i).copied().unwrap_or(1);
         let mut lines = Vec::new();
-        for line in &layout.lines {
-            if line.width() <= width {
-                lines.push(line.clone());
-            } else {
-                lines.extend(wrap_styled_line(line.clone(), width));
-            }
-        }
-        if lines.is_empty() {
-            lines.push(Line::default());
+        if wrap {
+            lines.extend(layout.lines.iter().flat_map(|row| row.clone().wrap(width)));
+        } else if let Some(row) = layout.lines.first() {
+            lines.push(row.clone().clip(width));
         }
         height = height.max(lines.len());
         cell_lines.push(lines);
     }
 
     for row in 0..height {
-        let mut spans = vec![Span::styled("\u{2502}", dim_style)];
+        let mut spans = vec![Span::styled("│", dim_style)];
+        let mut column = 1;
+        let mut links = Vec::new();
         for (i, w) in widths.iter().enumerate() {
             spans.push(Span::styled(" ", dim_style));
-            if let Some(lines) = cell_lines.get(i) {
-                if let Some(line) = lines.get(row) {
-                    spans.extend(line.spans.iter().cloned());
-                    let used = line.width();
-                    if used < *w {
-                        spans.push(Span::styled(" ".repeat(*w - used), Style::default()));
-                    }
-                } else {
-                    spans.push(Span::styled(" ".repeat(*w), Style::default()));
-                }
-            } else {
-                spans.push(Span::styled(" ".repeat(*w), Style::default()));
+            let mut used = 0;
+            if let Some(cell) = cell_lines.get(i).and_then(|lines| lines.get(row)) {
+                spans.extend(cell.line.spans.iter().cloned());
+                used = cell.line.width();
+                links.extend(cell.copy.links.iter().cloned().map(|mut link| {
+                    link.columns.start += column + 1;
+                    link.columns.end += column + 1;
+                    link
+                }));
             }
-            spans.push(Span::styled(" \u{2502}", dim_style));
+            spans.push(Span::styled(
+                " ".repeat(w.saturating_sub(used)),
+                Style::default(),
+            ));
+            spans.push(Span::styled(" │", dim_style));
+            column += (*w).max(used) + 3;
         }
         out.push(RenderLine {
             line: Line::from(spans),
             unit,
-            raw_line: None, // atomic block
+            raw_line: None,
             atomic: true,
             fill: false,
             code_body: false,
-            copy: None,
+            copy: Some(CopyRow {
+                content: 0..column,
+                links,
+                ..Default::default()
+            }),
             math_image: None,
         });
     }
-}
-
-/// Split one styled table-cell line with the shared greedy word wrapper,
-/// preserving span styles and keeping grapheme clusters intact.
-pub(super) fn wrap_styled_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
-    crate::wrap::wrap_line(line, width)
 }

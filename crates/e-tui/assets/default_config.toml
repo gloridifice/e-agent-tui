@@ -53,3 +53,5 @@ reading_message_pane_percent = 40.0
 page_max_width = 0
 # Horizontal alignment of the capped content page: center | left | right.
 page_align = "center"
+
+file_opener = { enabled = true, prewarm = true, default = "system", rules = [], handlers = {}, pane = { direction = "right", ratio = 0.5, focus_on_launch = false, focus_on_open = false }, execution = { command_timeout_ms = 3000, startup_timeout_ms = 10000, check_interval_ms = 150 } }

@@ -91,6 +91,12 @@ pub fn route_terminal_event_with_mapping(
                     row: mouse.row,
                 })
             }
+            MouseEventKind::Down(MouseButton::Middle) => {
+                TerminalRoute::Pointer(PointerEvent::MiddlePress {
+                    column: mouse.column,
+                    row: mouse.row,
+                })
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 TerminalRoute::Pointer(PointerEvent::PrimaryPress {
                     column: mouse.column,

@@ -7,6 +7,7 @@ use crossterm::event::KeyEvent;
 pub enum PointerEvent {
     Wheel { up: bool, column: u16, row: u16 },
     PrimaryPress { column: u16, row: u16 },
+    MiddlePress { column: u16, row: u16 },
     PrimaryDrag { column: u16, row: u16 },
     PrimaryRelease { column: u16, row: u16 },
     FocusLost,

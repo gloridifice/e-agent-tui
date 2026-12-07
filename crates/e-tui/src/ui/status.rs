@@ -37,11 +37,23 @@ pub(super) fn render_input_header(
     state: &TuiApp,
     theme: &Theme,
 ) {
+    render_composer_header(frame, area, state, theme, None);
+}
+
+pub(super) fn render_composer_header(
+    frame: &mut Frame,
+    area: ratatui::layout::Rect,
+    state: &TuiApp,
+    theme: &Theme,
+    close: Option<&str>,
+) -> Option<u16> {
     crate::ui::component::rule::render(frame, area, theme);
     let available = usize::from(area.width.saturating_sub(6));
     if available == 0 || area.height == 0 {
-        return;
+        return None;
     }
+    let close = close.filter(|text| text.width() + 8 <= available);
+    let available = available - close.map_or(0, |text| text.width() + 2);
     let dim = status::dim(theme);
     // The italic frontend label carries a left-to-right sine wave while the
     // agent is working and stays dim while idle.
@@ -168,7 +180,21 @@ pub(super) fn render_input_header(
     spans.push(Span::styled(" ", dim));
     frame
         .buffer_mut()
-        .set_line(area.x + 2, area.y, &Line::from(spans), area.width - 4);
+        .set_line(area.x + 2, area.y, &Line::from(spans), available as u16 + 2);
+    close.map(|label| {
+        let x = area.right() - label.width() as u16 - 2;
+        frame.buffer_mut().set_string(
+            x,
+            area.y,
+            label,
+            theme
+                .activity
+                .label
+                .style()
+                .add_modifier(crate::wrap::NON_COPYABLE_MODIFIER),
+        );
+        x
+    })
 }
 
 pub(super) fn render_status(

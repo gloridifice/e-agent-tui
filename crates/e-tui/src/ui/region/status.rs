@@ -6,6 +6,16 @@ pub(crate) fn render_input_header(frame: &mut Frame, area: Rect, state: &TuiApp,
     super::super::status::render_input_header(frame, area, state, theme);
 }
 
+pub(crate) fn render_composer_header(
+    frame: &mut Frame,
+    area: Rect,
+    state: &TuiApp,
+    theme: &Theme,
+    close: Option<&str>,
+) -> Option<u16> {
+    super::super::status::render_composer_header(frame, area, state, theme, close)
+}
+
 pub(crate) fn render(
     frame: &mut Frame,
     area: Rect,

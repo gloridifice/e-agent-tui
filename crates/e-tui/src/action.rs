@@ -144,6 +144,7 @@ pub enum DrawPriority {
 
 #[derive(Debug, Clone)]
 pub enum UiAction {
+    FileOpener(crate::file_links::FileOpenerAction),
     SaveTempPaste(String),
     PasteFile(PasteEffect),
     StartShell(crate::shell::ShellRequest),

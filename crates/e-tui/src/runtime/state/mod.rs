@@ -777,6 +777,7 @@ impl RuntimeState {
         self.session.last_usage_sample = None;
         self.session.context_usage_unknown = false;
         self.link_copy.clear();
+        self.cancel_file_link_gesture();
         self.session_state_events.clear();
         self.render.units.clear();
         self.render.next_unit = 0;

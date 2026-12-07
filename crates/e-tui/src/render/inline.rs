@@ -1,6 +1,10 @@
 //! Event-driven Markdown inline styling shared by block renderers.
 
-use pulldown_cmark::{Event, Options, Tag, TagEnd};
+use std::sync::Arc;
+
+use pulldown_cmark::{Event, LinkType, Options, Tag, TagEnd};
+
+use crate::wrap::{LayoutLine, LinkCells};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -19,9 +23,8 @@ pub(super) enum SoftBreak {
 
 /// Event-driven inline styling shared by paragraphs, headings, quotes, table
 /// cells, and list items. Inline styling follows glamour dark: strong/emph turn
-/// pink, inline code is a padded pink-on-soft chip, links render `text` (bold
-/// pink) followed by the underlined URL, and a style stack keeps nesting
-/// correct.
+/// pink, inline code is a padded chip, and explicit inline links underline
+/// their labels. A style stack keeps nesting correct.
 ///
 /// Callers feed the events of the block they are already parsing. Never
 /// re-parse a block's flattened text: the parser has consumed the markers by
@@ -29,10 +32,11 @@ pub(super) enum SoftBreak {
 /// leading `3.`/`#` in the text is eaten as a block marker.
 pub(super) struct InlineBuilder<'a> {
     theme: &'a Theme,
-    link_tags: &'a [crate::link_copy::TaggedLink],
+    options: &'a super::MarkdownContext<'a>,
     base: Style,
     soft_break: SoftBreak,
-    lines: Vec<Line<'static>>,
+    lines: Vec<LayoutLine>,
+    active_link: Option<ActiveLink>,
     code_rows: Vec<usize>,
     style: Style,
     stack: Vec<Style>,
@@ -40,19 +44,25 @@ pub(super) struct InlineBuilder<'a> {
     pending: Option<(String, usize)>,
 }
 
+struct ActiveLink {
+    destination: Arc<str>,
+    last_fragment: Option<(usize, usize)>,
+}
+
 impl<'a> InlineBuilder<'a> {
     pub(super) fn new(
         theme: &'a Theme,
         base: Style,
         soft_break: SoftBreak,
-        link_tags: &'a [crate::link_copy::TaggedLink],
+        options: &'a super::MarkdownContext<'a>,
     ) -> Self {
         Self {
             theme,
-            link_tags,
+            options,
             base,
             soft_break,
-            lines: vec![Line::default()],
+            lines: vec![Line::default().into()],
+            active_link: None,
             code_rows: Vec::new(),
             style: base,
             stack: Vec::new(),
@@ -80,13 +90,20 @@ impl<'a> InlineBuilder<'a> {
                 let code_style = inline.style();
                 let left = inline.padding.left();
                 let right = inline.padding.right();
-                let line = self.lines.last_mut().unwrap();
                 if left > 0 {
-                    line.push_span(Span::styled(" ".repeat(left), code_style));
+                    self.lines
+                        .last_mut()
+                        .unwrap()
+                        .line
+                        .push_span(Span::styled(" ".repeat(left), code_style));
                 }
-                line.push_span(Span::styled(code.to_string(), code_style));
+                self.push_label_segment(code, code_style);
                 if right > 0 {
-                    line.push_span(Span::styled(" ".repeat(right), code_style));
+                    self.lines
+                        .last_mut()
+                        .unwrap()
+                        .line
+                        .push_span(Span::styled(" ".repeat(right), code_style));
                 }
             }
             Event::Html(html) | Event::InlineHtml(html) => self.push_text(html),
@@ -118,10 +135,21 @@ impl<'a> InlineBuilder<'a> {
                     .patch(self.theme.markdown.strikethrough.style())
                     .add_modifier(Modifier::CROSSED_OUT);
             }
-            Tag::Link { dest_url, .. } => {
+            Tag::Link {
+                dest_url,
+                link_type,
+                ..
+            } => {
                 self.stack.push(self.style);
-                self.pending = Some((dest_url.to_string(), self.span_count()));
                 self.style = self.style.patch(self.theme.markdown.link_text.style());
+                if self.options.transcript_links && *link_type == LinkType::Inline {
+                    self.active_link = Some(ActiveLink {
+                        destination: Arc::from(dest_url.as_ref()),
+                        last_fragment: None,
+                    });
+                } else {
+                    self.pending = Some((dest_url.to_string(), self.span_count()));
+                }
             }
             Tag::Image { dest_url, .. } => {
                 self.stack.push(self.style);
@@ -138,17 +166,25 @@ impl<'a> InlineBuilder<'a> {
                 self.style = self.stack.pop().unwrap_or(self.base);
             }
             TagEnd::Link | TagEnd::Image => {
-                // glamour renders the URL after the link text, underlined.
+                if *tag == TagEnd::Link {
+                    if let Some(link) = self.active_link.take() {
+                        if let Some((row, index)) = link.last_fragment {
+                            self.lines[row].copy.links[index].ends_here = true;
+                        }
+                        self.style = self.stack.pop().unwrap_or(self.base);
+                        return;
+                    }
+                }
                 if let Some((url, start_idx)) = self.pending.take() {
                     if !url.is_empty() {
-                        let spans = &self.lines.last().unwrap().spans;
+                        let spans = &self.lines.last().unwrap().line.spans;
                         let text: String = spans[start_idx.min(spans.len())..]
                             .iter()
                             .map(|s| s.content.as_ref())
                             .collect();
                         if text != url {
                             let url_style = self.theme.markdown.link_url.style();
-                            let line = self.lines.last_mut().unwrap();
+                            let line = &mut self.lines.last_mut().unwrap().line;
                             line.push_span(Span::styled(" ", self.base));
                             line.push_span(Span::styled(url, url_style));
                         }
@@ -176,68 +212,99 @@ impl<'a> InlineBuilder<'a> {
     fn push_segment(&mut self, text: &str) {
         // A stray carriage return would move the terminal cursor, so drop it
         // with the row break that produced it.
-        let text = text.trim_end_matches('\r');
+        self.push_label_segment(text.trim_end_matches('\r'), self.style);
+    }
+
+    fn push_label_segment(&mut self, text: &str, mut style: Style) {
         if text.is_empty() {
             return;
         }
-        let span = Span::styled(text.to_string(), self.style);
-        self.lines.last_mut().unwrap().push_span(span);
+        let row_index = self.lines.len() - 1;
+        let row = &mut self.lines[row_index];
+        if let Some(link) = &mut self.active_link {
+            style = style.add_modifier(Modifier::UNDERLINED);
+            let start = row.line.width();
+            let end = start + unicode_width::UnicodeWidthStr::width(text);
+            if let Some((existing_row, index)) =
+                link.last_fragment.filter(|(existing_row, index)| {
+                    *existing_row == row_index && row.copy.links[*index].columns.end == start
+                })
+            {
+                debug_assert_eq!(existing_row, row_index);
+                row.copy.links[index].columns.end = end;
+            } else if start < end {
+                link.last_fragment = Some((row_index, row.copy.links.len()));
+                row.copy.links.push(LinkCells {
+                    columns: start..end,
+                    destination: link.destination.clone(),
+                    ends_here: false,
+                });
+            }
+        }
+        row.line.push_span(Span::styled(text.to_string(), style));
     }
 
     pub(super) fn push_code_lines(&mut self, lines: Vec<Line<'static>>) {
         if lines.is_empty() {
             return;
         }
-        if self.lines.last().is_some_and(|line| line.spans.is_empty()) {
+        if self
+            .lines
+            .last()
+            .is_some_and(|row| row.line.spans.is_empty())
+        {
             self.lines.pop();
         }
         let start = self.lines.len();
         self.code_rows.extend(start..start + lines.len());
-        self.lines.extend(lines);
+        self.lines.extend(lines.into_iter().map(LayoutLine::from));
         self.break_line();
     }
 
     /// Start a new logical row (hard break, or a loose list item's next
     /// paragraph).
     pub(super) fn break_line(&mut self) {
-        self.lines.push(Line::default());
+        self.lines.push(Line::default().into());
     }
 
     fn span_count(&self) -> usize {
-        self.lines.last().map_or(0, |line| line.spans.len())
+        self.lines.last().map_or(0, |row| row.line.spans.len())
     }
 
     /// True while nothing but empty rows has been collected.
     pub(super) fn is_empty(&self) -> bool {
-        self.code_rows.is_empty() && self.lines.iter().all(|line| line.width() == 0)
+        self.code_rows.is_empty() && self.lines.iter().all(|row| row.line.width() == 0)
     }
 
-    pub(super) fn take_lines(&mut self) -> Vec<Line<'static>> {
-        let mut lines = std::mem::replace(&mut self.lines, vec![Line::default()]);
+    pub(super) fn take_lines(&mut self) -> Vec<LayoutLine> {
+        let mut lines = std::mem::replace(&mut self.lines, vec![Line::default().into()]);
         let code_rows = std::mem::take(&mut self.code_rows);
         let mut code = code_rows.iter().copied().peekable();
-        for (index, line) in lines.iter_mut().enumerate() {
+        for (index, row) in lines.iter_mut().enumerate() {
             if code.next_if_eq(&index).is_none() {
-                trim_line_end(line);
+                trim_line_end(&mut row.line);
             }
-            crate::link_copy::annotate(
-                line,
-                self.link_tags,
+            row.copy.clip(row.line.width());
+            crate::link_copy::annotate_labelled(
+                &mut row.line,
+                &mut row.copy.links,
+                &self.options.link_tags,
                 Style::default().fg(self.theme.activity.label.fg),
             );
+            row.copy.content = 0..row.line.width();
         }
         // Drop trailing empty line artifacts, not literal code rows.
         let keep = code_rows.last().map_or(0, |row| row + 1);
-        while lines.len() > keep && lines.last().is_some_and(|line| line.width() == 0) {
+        while lines.len() > keep && lines.last().is_some_and(|row| row.line.width() == 0) {
             lines.pop();
         }
         lines
     }
 
-    pub(super) fn finish(mut self) -> Vec<Line<'static>> {
+    pub(super) fn finish(mut self) -> Vec<LayoutLine> {
         let lines = self.take_lines();
         if lines.is_empty() {
-            vec![Line::default()]
+            vec![Line::default().into()]
         } else {
             lines
         }
@@ -251,11 +318,11 @@ pub(super) fn collect_inlines(
     theme: &Theme,
     raw: &str,
     base: Style,
-    link_tags: &[crate::link_copy::TaggedLink],
-) -> Vec<Line<'static>> {
-    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
-    let mut builder = InlineBuilder::new(theme, base, SoftBreak::NewLine, link_tags);
-    let source = super::math_source::MathSource::new(raw, options);
+    options: &super::MarkdownContext<'_>,
+) -> Vec<LayoutLine> {
+    let mut builder = InlineBuilder::new(theme, base, SoftBreak::NewLine, options);
+    let parser = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
+    let source = super::math_source::MathSource::new(raw, parser);
     for (event, range) in source.events() {
         builder.push_event(&event, &raw[range]);
     }

@@ -314,13 +314,13 @@ async fn inbound_link_validation_renders_tag_and_copies_without_suffix() {
         Some("https://www.rust-lang.org/learn")
     );
     h.render();
-    let target = "https://www.rust-lang.org/learn";
-    let tagged = format!("{target} ~1");
+    let label = "Rust 文档";
+    let tagged = format!("{label} ~1");
     let (x, y) = h.locate(&tagged);
     h.press((x, y));
     let selection_copy = h.release((x + tagged.cell_width() - 1, y));
     assert!(
-        matches!(selection_copy.as_slice(), [UiAction::WriteClipboard(text)] if text == target),
+        matches!(selection_copy.as_slice(), [UiAction::WriteClipboard(text)] if text == label),
         "wrong selection copy: {selection_copy:?}"
     );
 

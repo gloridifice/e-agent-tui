@@ -23,6 +23,8 @@ pub mod display;
 pub mod event;
 pub mod execution_capture;
 pub mod execution_history;
+pub mod file_links;
+pub mod file_opener;
 mod help;
 pub mod history_page;
 pub mod i18n;

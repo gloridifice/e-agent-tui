@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use e_tui::Config;
 use e_tui::{
+    agent::timeline::{TimelineFact, TimelineRecord},
     display::{
         CardRole, ContentCard, DisplayId, DisplayItem, DisplayTone, TranscriptBlock,
         TranscriptFormat,
@@ -140,6 +141,19 @@ fn fixture() -> (AppState, Config) {
         }
     }
     state.start_thinking();
+    state.apply_host_event(&TimelineRecord {
+        sequence: None,
+        time_ms: None,
+        surface: None,
+        source_sequences: Vec::new(),
+        fact: TimelineFact::AssistantChunk {
+            text: String::new(),
+            reasoning: "Considering the next step".into(),
+            turn: Some(1),
+            step: Some(0),
+            usage: None,
+        },
+    });
     let stream_id = DisplayId::correlated("benchmark-assistant", "stream");
     state.transcript.append(
         DisplayItem::Block(TranscriptBlock {

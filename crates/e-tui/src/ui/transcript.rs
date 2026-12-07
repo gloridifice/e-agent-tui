@@ -240,9 +240,7 @@ fn reasoning_content_lines(content: &str, state: &TuiApp, area_width: usize) -> 
     out
 }
 
-/// Render the merged Thinking node: a yellow Braille `Thinking... xN`
-/// spinner in `compact` (or while no reasoning has streamed in yet);
-/// the accumulated reasoning content in `lines`/`full`.
+/// Show the reasoning activity in compact mode or its text in lines/full mode.
 fn thinking_node_lines(node: &ThinkingNode, state: &TuiApp, area_width: usize) -> Vec<LayoutLine> {
     if state.config.thinking_display_mode().shows_reasoning() && !node.content.is_empty() {
         reasoning_content_lines(&node.content, state, area_width)

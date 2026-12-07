@@ -261,12 +261,8 @@ pub struct ContentCard {
     pub copy_source: String,
 }
 
-/// One merged Thinking-phase node. The animated indicator row (activity
-/// semantics: `Thinking...` and `xN` counting) and the streamed reasoning
-/// content are a single transcript node, so every surface
-/// agrees on what "thinking" is: the main transcript renders the indicator
-/// in `compact` and the content in `lines`/`full`; Reading and Preview
-/// always surface the accumulated reasoning content.
+/// Received reasoning and its activity row share one transcript node.
+/// Compact mode renders the indicator; Reading and Preview retain the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThinkingNode {
     /// Animated indicator row (id `thinking:N`, label `Thinking...`).
@@ -278,10 +274,7 @@ pub struct ThinkingNode {
     pub copy_source: String,
     /// Whether reasoning chunks are still streaming into this node.
     pub streaming: bool,
-    /// Turn this node's reasoning belongs to. Live nodes created by
-    /// `start_thinking` start with `None` and adopt the first reasoning
-    /// chunk's turn; replay-created nodes carry it from creation, so
-    /// reasoning from later turns never merges into an earlier turn's node.
+    /// Turn reported with this node's reasoning, if available.
     pub turn: Option<u64>,
 }
 

@@ -166,9 +166,6 @@ impl RuntimeState {
             self.apply_host_event(event);
         }
         self.replaying = false;
-        if self.session.working {
-            self.start_thinking();
-        }
         self.session.history_exhausted = !truncated;
         self.session.history_loading = false;
     }

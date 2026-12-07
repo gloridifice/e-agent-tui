@@ -62,15 +62,16 @@ fn submission_is_visible_and_working_before_echo_then_reconciles_once() {
 }
 
 #[test]
-fn skill_echo_replaces_local_card_before_thinking_and_keeps_full_copy_source() {
+fn skill_echo_replaces_local_card_and_keeps_full_copy_source_without_thinking() {
     let mut state = RuntimeState::default();
     state.admit_submission(&PromptInput::text("/skill:review"), true);
+    assert_eq!(state.transcript.len(), 1);
     assert!(
         matches!(&state.transcript.nodes()[0].item, DisplayItem::Card(card)
         if card.role == CardRole::Skill && card.content == "review")
     );
     state.apply_host_event(&echo(1, "full skill instructions", Some("review")));
-    assert_eq!(state.transcript.len(), 2);
+    assert_eq!(state.transcript.len(), 1);
     let DisplayItem::Card(card) = &state.transcript.nodes()[0].item else {
         panic!("skill first")
     };
@@ -83,25 +84,35 @@ fn skill_echo_replaces_local_card_before_thinking_and_keeps_full_copy_source() {
             .map(String::as_str),
         Some("full skill instructions")
     );
-    assert!(
-        matches!(&state.transcript.nodes()[1].item, DisplayItem::Thinking(node) if node.row.state.is_active())
-    );
     assert!(state.pending_submissions.is_empty());
     assert!(state.preview_refs.contains_key(&card.id));
 }
 
 #[test]
-fn non_optimistic_skill_echo_is_inserted_before_running_thinking() {
+fn late_skill_echo_is_inserted_before_streamed_reasoning() {
     let mut state = RuntimeState::default();
     state.session.status = crate::SessionStatus::Running;
-    state.start_thinking();
-    state.apply_host_event(&echo(1, "instructions", Some("review")));
-    assert!(
-        matches!(&state.transcript.nodes()[0].item, DisplayItem::Card(card) if card.role == CardRole::Skill)
-    );
+    state.apply_host_event(&TimelineRecord {
+        sequence: Some(1),
+        time_ms: None,
+        surface: None,
+        source_sequences: Vec::new(),
+        fact: TimelineFact::AssistantChunk {
+            text: String::new(),
+            reasoning: "Checking the scope".into(),
+            turn: Some(1),
+            step: Some(0),
+            usage: None,
+        },
+    });
+    state.apply_host_event(&echo(2, "instructions", Some("review")));
+    let [first, second] = state.transcript.nodes() else {
+        panic!("expected a skill card and a reasoning row");
+    };
+    assert!(matches!(&first.item, DisplayItem::Card(card) if card.role == CardRole::Skill));
     assert!(matches!(
-        &state.transcript.nodes()[1].item,
-        DisplayItem::Thinking(_)
+        &second.item,
+        DisplayItem::Thinking(node) if node.content == "Checking the scope"
     ));
 }
 

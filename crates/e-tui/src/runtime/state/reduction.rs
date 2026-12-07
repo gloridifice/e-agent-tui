@@ -5,7 +5,7 @@ use crate::agent::tool::ToolPreviewExt;
 #[cfg(test)]
 use super::{
     breathing_color, exit_marker, legacy_file_action, settle_group, DisplayTone, FileGroup,
-    FileItem, Msg, ThinkState, ThinkingCard, ToolCard, ToolState,
+    FileItem, Msg, ThinkingCard, ToolCard, ToolState,
 };
 use super::{
     host_event_time, is_surface_node, mutation_id, relativize_tool_preview, tool_preview_result,
@@ -235,63 +235,6 @@ impl RuntimeState {
         true
     }
 
-    #[cfg(test)]
-    pub(super) fn upsert_reasoning(&mut self, text: &str, streaming: bool) {
-        if text.is_empty() {
-            return;
-        }
-        let reasoning_visible = self.config.thinking_display_mode().shows_reasoning();
-        let updated = self
-            .msgs
-            .iter_mut()
-            .rev()
-            .find(|msg| matches!(msg, Msg::Thinking(_)))
-            .and_then(|msg| {
-                let Msg::Thinking(card) = msg else {
-                    return None;
-                };
-                if streaming {
-                    card.content.push_str(text);
-                } else {
-                    card.content = text.to_owned();
-                }
-                Some((card.unit, card.content.clone()))
-            });
-        if let Some((unit, content)) = updated {
-            if let Some(unit) = unit {
-                self.render.units.insert(unit, content);
-            } else {
-                let unit = self.allocate_copy_unit(&content);
-                if let Some(Msg::Thinking(card)) = self
-                    .msgs
-                    .iter_mut()
-                    .rev()
-                    .find(|msg| matches!(msg, Msg::Thinking(_)))
-                {
-                    card.unit = Some(unit);
-                }
-                self.render.units.insert(unit, content);
-            }
-            if reasoning_visible && !self.replaying {
-                self.render.transcript_cache.mark_tail_dirty();
-            }
-            return;
-        }
-        let unit = self.allocate_copy_unit(text);
-        self.msgs.push(Msg::Thinking(ThinkingCard {
-            state: ThinkState::Running,
-            count: 1,
-            done_since: None,
-            done_from: None,
-            content: text.to_owned(),
-            unit: Some(unit),
-        }));
-        if reasoning_visible && !self.replaying {
-            // Structural append: the previous tail was not a Thinking card,
-            // so tail splicing would drop it. Rebuild the cache instead.
-            self.render.transcript_cache.invalidate();
-        }
-    }
     pub(super) fn reduce_assistant_event(
         &mut self,
         event: &TimelineRecord,
@@ -345,17 +288,12 @@ impl RuntimeState {
                     self.render.transcript_cache.invalidate();
                 }
                 AssistantMutation::UpsertReasoning(block) => {
-                    // Turn identity keeps per-turn reasoning in its own
-                    // merged Thinking node; `None` (e.g. replay of events
-                    // without a turn) falls back to the trailing node.
-                    let turn = match &event.fact {
-                        TimelineFact::AssistantChunk { turn, .. }
-                        | TimelineFact::AssistantMessage { turn, .. } => *turn,
-                        _ => None,
+                    let (turn, live) = match &event.fact {
+                        TimelineFact::AssistantChunk { turn, text, .. } => (*turn, text.is_empty()),
+                        TimelineFact::AssistantMessage { turn, .. } => (*turn, false),
+                        _ => unreachable!("reasoning projects from assistant output"),
                     };
-                    self.upsert_reasoning_store(block.clone(), turn);
-                    #[cfg(test)]
-                    self.upsert_reasoning(&block.content, block.streaming);
+                    self.upsert_reasoning_store(block, turn, live && !self.replaying);
                 }
                 AssistantMutation::UpsertAnswer(block) => {
                     self.upsert_answer_store(event, block);
@@ -488,86 +426,77 @@ impl RuntimeState {
         }
     }
 
-    pub(super) fn upsert_reasoning_store(&mut self, incoming: TranscriptBlock, turn: Option<u64>) {
-        // Reasoning chunks accumulate into the merged Thinking+Reasoning
-        // node. The target node is the trailing one whose turn matches (live
-        // nodes created by `start_thinking` carry `turn: None` and adopt the
-        // first chunk's turn). When no node exists for this turn — history
-        // replay suppresses the animated indicator — a settled one is
-        // created so the content still travels with a node; per-turn keying
-        // keeps later turns from merging into an earlier turn's node.
-        let tail_id = self.transcript.nodes().iter().rev().find_map(|node| {
-            matches!(&node.item, DisplayItem::Thinking(node)
-                if node.turn == turn || node.turn.is_none())
-            .then(|| node.id().clone())
+    fn upsert_reasoning_store(&mut self, incoming: TranscriptBlock, turn: Option<u64>, live: bool) {
+        let state = if live {
+            ActivityState::Running
+        } else {
+            ActivityState::Success
+        };
+        let matching_id = self.transcript.nodes().iter().rev().find_map(|node| {
+            matches!(&node.item, DisplayItem::Thinking(node) if node.turn == turn)
+                .then(|| node.id().clone())
         });
-        let Some(id) = tail_id else {
+        let Some(id) = matching_id else {
             let mut row = ActivityRow::root(
                 DisplayId::correlated("thinking", &self.next_thinking_id.to_string()),
                 crate::i18n::tr(self.config.language, "transcript.thinking"),
             );
             self.next_thinking_id = self.next_thinking_id.wrapping_add(1);
-            row.count = 1;
-            row.state = ActivityState::Success;
+            row.state = state;
             let node = ThinkingNode {
                 row,
                 unit: Some(self.allocate_copy_unit(&incoming.copy_source)),
                 content: incoming.content,
                 copy_source: incoming.copy_source,
-                streaming: false,
+                streaming: live,
                 turn,
             };
+            #[cfg(test)]
+            self.msgs
+                .push(Msg::Thinking(ThinkingCard::from_node(&node)));
             self.insert_transcript_item(DisplayItem::Thinking(node), None, None);
-            if self.config.thinking_display_mode().shows_reasoning() && !self.replaying {
-                self.render.transcript_cache.invalidate();
-            }
+            self.render.transcript_cache.invalidate();
             return;
         };
-        let existed = self.transcript.get(&id).is_some();
-        let mut existing_unit = None;
-        let mut updated_source = None;
+        let Some(DisplayItem::Thinking(thinking)) = self
+            .tui
+            .timeline
+            .transcript
+            .get_mut(&id)
+            .map(|node| &mut node.item)
+        else {
+            return;
+        };
+        let state_changed = thinking.row.state != state;
+        thinking.row.state = state;
+        thinking.streaming = live;
+        if incoming.streaming {
+            thinking.content.push_str(&incoming.content);
+            thinking.copy_source.push_str(&incoming.copy_source);
+        } else {
+            thinking.content = incoming.content;
+            thinking.copy_source = incoming.copy_source;
+        }
+        if let Some(unit) = thinking.unit {
+            self.tui
+                .render
+                .units
+                .insert(unit, thinking.copy_source.clone());
+            #[cfg(test)]
+            if let Some(Msg::Thinking(card)) = self
+                .msgs
+                .iter_mut()
+                .rev()
+                .find(|msg| matches!(msg, Msg::Thinking(card) if card.unit == Some(unit)))
+            {
+                *card = ThinkingCard::from_node(thinking);
+            }
+        }
+        self.transcript.touch(&id);
+        if !self.replaying
+            && (state_changed || self.config.thinking_display_mode().shows_reasoning())
         {
-            let mut node = self.transcript.get_mut(&id);
-            if let Some(node) = node.as_deref_mut() {
-                if let DisplayItem::Thinking(thinking) = &mut node.item {
-                    if incoming.streaming {
-                        thinking.content.push_str(&incoming.content);
-                        thinking.copy_source.push_str(&incoming.copy_source);
-                        thinking.streaming = true;
-                    } else {
-                        thinking.content = incoming.content;
-                        thinking.copy_source = incoming.copy_source;
-                        thinking.streaming = false;
-                    }
-                    if thinking.turn.is_none() {
-                        thinking.turn = turn;
-                    }
-                    existing_unit = thinking.unit;
-                    updated_source = Some(thinking.copy_source.clone());
-                }
-            }
-        }
-        // A live node created by `start_thinking` has no copy unit yet;
-        // allocate one once reasoning exists so the accumulated content is
-        // selectable/copyable like any other surface.
-        if let Some(source) = &updated_source {
-            if existing_unit.is_none() && !source.is_empty() {
-                let unit = self.allocate_copy_unit(source);
-                existing_unit = Some(unit);
-                if let Some(node) = self.transcript.get_mut(&id) {
-                    if let DisplayItem::Thinking(thinking) = &mut node.item {
-                        thinking.unit = Some(unit);
-                    }
-                }
-            }
-        }
-        if let (Some(unit), Some(source)) = (existing_unit, updated_source) {
-            self.render.units.insert(unit, source);
-            self.transcript.touch(&id);
-        }
-        if self.config.thinking_display_mode().shows_reasoning() && !self.replaying {
-            let is_tail = self.transcript.position(&id) == self.transcript.len().checked_sub(1);
-            if existed && is_tail {
+            if self.transcript.position(&id) == self.transcript.len().checked_sub(1) {
                 self.render.transcript_cache.mark_tail_dirty();
             } else {
                 self.render.transcript_cache.invalidate();

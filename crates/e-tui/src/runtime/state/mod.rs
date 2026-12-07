@@ -291,75 +291,9 @@ impl RuntimeState {
         self.session.record_usage(turn, step, usage);
     }
 
-    /// The model started thinking (or the user sent a message before the
-    /// turn exists): show a yellow Braille `Thinking...` spinner. Only
-    /// ADJACENT thinking phases collapse into one row with a count (`xN`) — any
-    /// visible activity in between starts a fresh row. History replays
-    /// update the flag without pushing rows.
+    /// Mark the session busy; only received reasoning creates a Thinking row.
     pub fn start_thinking(&mut self) {
         self.session.working = true;
-        if self.replaying {
-            return;
-        }
-        let adjacent_id = self.transcript.nodes().last().and_then(|node| {
-            matches!(&node.item, DisplayItem::Thinking(node)
-                if node.row.id.0.starts_with("thinking:"))
-            .then(|| node.id().clone())
-        });
-        if let Some(id) = adjacent_id {
-            if let Some(node) = self.transcript.get_mut(&id) {
-                if let DisplayItem::Thinking(thinking) = &mut node.item {
-                    if thinking.row.state != ActivityState::Running {
-                        thinking.row.state = ActivityState::Running;
-                        thinking.row.count += 1;
-                    }
-                }
-            }
-            self.transcript.touch(&id);
-        } else {
-            let id = DisplayId::correlated("thinking", &self.next_thinking_id.to_string());
-            self.next_thinking_id = self.next_thinking_id.wrapping_add(1);
-            let mut row = ActivityRow::root(
-                id,
-                crate::i18n::tr(self.config.language, "transcript.thinking"),
-            );
-            row.count = 1;
-            self.insert_transcript_item(
-                DisplayItem::Thinking(ThinkingNode {
-                    row,
-                    unit: None,
-                    content: String::new(),
-                    copy_source: String::new(),
-                    streaming: false,
-                    turn: None,
-                }),
-                None,
-                None,
-            );
-        }
-
-        #[cfg(test)]
-        match self.msgs.last_mut() {
-            Some(Msg::Thinking(card)) if card.state == ThinkState::Running => {}
-            Some(Msg::Thinking(card)) => {
-                card.state = ThinkState::Running;
-                card.done_since = None;
-                card.done_from = None;
-                card.count += 1;
-                self.render.transcript_cache.valid = false;
-            }
-            _ => {
-                self.msgs.push(Msg::Thinking(ThinkingCard {
-                    state: ThinkState::Running,
-                    count: 1,
-                    done_since: None,
-                    done_from: None,
-                    content: String::new(),
-                    unit: None,
-                }));
-                self.render.transcript_cache.valid = false;
-            }
-        }
     }
 
     /// The thinking phase ended (visible activity took over, the turn
@@ -379,6 +313,7 @@ impl RuntimeState {
             if let Some(node) = self.transcript.get_mut(&id) {
                 if let DisplayItem::Thinking(thinking) = &mut node.item {
                     thinking.row.state = ActivityState::Success;
+                    thinking.streaming = false;
                 }
             }
             self.transcript.touch(&id);
@@ -1352,7 +1287,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_tool_result_waits_for_the_following_turn_start() {
+    fn thinking_starts_on_reasoning_not_on_tool_result_or_turn_start() {
         let mut state = RuntimeState::default();
         state.apply_host_event(&record(1, TimelineFact::ToolCall(edit_call())));
         state.apply_host_event(&record(
@@ -1363,26 +1298,28 @@ mod tests {
                 state: AgentActivityState::Success,
                 output_truncated: false,
                 execution_metrics: None,
-                starts_thinking: false,
+                starts_thinking: true,
                 mutation_diff: None,
                 mutation_hunks: Vec::new(),
             },
         ));
-        state.apply_host_event(&record(
-            3,
-            TimelineFact::TurnEnd {
-                reason: None,
-                error_message: None,
-                error_code: None,
-            },
-        ));
+        state.apply_host_event(&record(3, TimelineFact::TurnStart));
         assert!(state
             .transcript
             .nodes()
             .iter()
             .all(|node| !matches!(node.item, DisplayItem::Thinking(_))));
 
-        state.apply_host_event(&record(4, TimelineFact::TurnStart));
+        state.apply_host_event(&record(
+            4,
+            TimelineFact::AssistantChunk {
+                text: String::new(),
+                reasoning: "Reviewing the tool result".into(),
+                turn: Some(2),
+                step: Some(0),
+                usage: None,
+            },
+        ));
         let thinking = state
             .transcript
             .nodes()
@@ -1391,8 +1328,8 @@ mod tests {
                 DisplayItem::Thinking(node) => Some(node),
                 _ => None,
             })
-            .expect("turn start creates one Thinking row");
-        assert_eq!(thinking.row.count, 1);
+            .expect("a live reasoning chunk creates a Thinking row");
+        assert_eq!(thinking.content, "Reviewing the tool result");
         assert_eq!(thinking.row.state, ActivityState::Running);
     }
 }

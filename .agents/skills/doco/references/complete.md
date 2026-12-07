@@ -29,11 +29,13 @@ Update proposal Result with delivered scope, material adjustments and verificati
 conclusion. Keep it concise and independently readable without work/. Do not copy
 implementation detail or task logs into the historical summary.
 
-Run `doco check <id>`. Only when semantic review is complete and completion was
-requested, run `doco complete <id>`. CLI success means mechanical checks and the
-whole-directory move succeeded; it does not certify semantic acceptance. completed/
-retains the complete work package as a delivery snapshot, not current truth. After
-`doco complete`, no need to re-list or read completed/ to confirm the move.
+For completion, run `doco check <id>` in the selected library. If it passes and
+semantic review confirms acceptance, run `doco complete <id>` for the same change.
+Execution includes this step by default; review alone does not. CLI success means
+mechanical checks and the whole-directory move succeeded; it does not certify
+semantic acceptance. completed/ retains the complete work package as a delivery
+snapshot, not current truth. After `doco complete`, no need to re-list or read
+completed/ to confirm the move.
 Completion does not commit, merge or publish and does not authorize archiving.
 
 If corrections are needed later, use `doco reopen <id>` with approval, then reset

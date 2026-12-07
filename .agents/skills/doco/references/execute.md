@@ -41,7 +41,10 @@ plans in work/. Update implement only for approved substantive design changes, n
 every local refactor. No document change is needed for purely
 internal edits that do not affect documented facts or contracts.
 
-Do not complete or archive automatically. To fix a completed delivery, obtain
-permission to `doco reopen <id>`, then add/reset relevant tasks and reverify. For an
-archived change, create a new change referencing its stable ID; do not resurrect
-and directly execute the discarded old design.
+After verifying acceptance, follow `references/complete.md` for the same change
+unless the user asks to keep it active. Do not archive automatically.
+
+To fix a completed delivery, obtain permission to `doco reopen <id>`, then
+add/reset relevant tasks and reverify. For an archived change, create a new
+change referencing its stable ID; do not resurrect and directly execute the
+discarded old design.

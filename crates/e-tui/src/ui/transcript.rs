@@ -16,6 +16,10 @@ const MAX_INJECTION_DISPLAY_LINES: usize = 2;
 const ACTIVITY_RIGHT_PAD: usize = 1;
 const USER_MESSAGE_EDGE_ROWS: usize = 10;
 
+fn activity_indent(row: &ActivityRow) -> usize {
+    2 + usize::from(row.depth) * 2
+}
+
 /// First-seen-ordered per-file counts over full paths.
 /// `foo.rs x2, bar.rs` — the `xN` suffix appears only for repeats.
 fn activity_row_parts(
@@ -33,7 +37,7 @@ fn activity_row_parts(
         ),
     };
     let mut spans = vec![
-        Span::styled(" ".repeat(2 + usize::from(row.depth) * 2), detail_style),
+        Span::styled(" ".repeat(activity_indent(row)), detail_style),
         Span::styled(
             working::activity_indicator(state, row),
             Style::default().fg(color),
@@ -120,10 +124,12 @@ fn fitted_activity_row_line(
     label_override: Option<Vec<Span<'static>>>,
     width: usize,
 ) -> Line<'static> {
+    let retry_indent = activity_indent(row).min(width.saturating_sub(1));
+    let retry_body_width = (width - retry_indent).saturating_sub(2);
     if let Some((attempt, info)) = row.retry_text(
         state.config.language,
         Some(std::time::Instant::now()),
-        width.saturating_sub(2),
+        retry_body_width,
     ) {
         if width == 0 {
             return Line::default();
@@ -142,8 +148,11 @@ fn fitted_activity_row_line(
                 working::activity_color(&theme, row, None),
             )
         };
-        let mut line = Line::from(Span::styled(icon, Style::default().fg(color)));
-        if width > 2 {
+        let mut line = Line::from(vec![
+            Span::styled(" ".repeat(retry_indent), theme.activity.detail.style()),
+            Span::styled(icon, Style::default().fg(color)),
+        ]);
+        if retry_body_width > 0 {
             line.push_span(Span::raw(" "));
             let mut body = Line::default();
             if let Some(attempt) = attempt {
@@ -152,7 +161,7 @@ fn fitted_activity_row_line(
             }
             body.push_span(Span::styled(info, theme.activity.detail.style()));
             line.spans
-                .extend(truncate_activity_line(body, width - 2).spans);
+                .extend(truncate_activity_line(body, retry_body_width).spans);
         }
         return line;
     }

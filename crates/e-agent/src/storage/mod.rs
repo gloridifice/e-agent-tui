@@ -4,6 +4,8 @@ pub(crate) mod error;
 pub(crate) mod model;
 pub(crate) mod root;
 mod tasks;
+#[cfg(test)]
+mod tests;
 
 pub use error::{Error, Result};
 pub use model::*;
@@ -116,8 +118,15 @@ impl Store {
         self.request(|db| db.recent()).await
     }
 
-    pub async fn recent_for_picker(&self) -> Result<Vec<ResumePickerEntry>> {
-        self.request(|db| db.recent_for_picker()).await
+    pub async fn recent_for_picker(
+        &self,
+        workspace: &Path,
+        project: Option<&GitProject>,
+    ) -> Result<Vec<ResumePickerEntry>> {
+        let workspace = workspace_path(workspace)?;
+        let common_dir = project.map(|p| workspace_path(&p.common_dir)).transpose()?;
+        self.request(move |db| db.recent_for_picker(&workspace, common_dir.as_deref()))
+            .await
     }
 
     pub async fn list(&self, after: Option<ConversationId>) -> Result<Vec<ConversationInfo>> {

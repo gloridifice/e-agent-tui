@@ -222,10 +222,27 @@ impl Database {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(super) fn recent_for_picker(&self) -> Result<Vec<ResumePickerEntry>> {
+    pub(super) fn recent_for_picker(
+        &self,
+        workspace: &str,
+        common_dir: Option<&str>,
+    ) -> Result<Vec<ResumePickerEntry>> {
         // Allow for activation and other records ahead of the first prompt without scanning a long transcript.
         const TITLE_HEAD_RECORDS: i64 = 128;
-        let recent = self.recent()?;
+        let mut query = self.sql.prepare(
+            "SELECT id, title, workspace, nullif(activity_ms, 0)
+             FROM recoverable_conversations
+             WHERE git_common_dir = ?1 OR (git_common_dir IS NULL AND workspace = ?2)
+             ORDER BY activity_ms DESC, id DESC LIMIT ?3",
+        )?;
+        let recent = query.query_map(params![common_dir, workspace, PAGE_SIZE as i64], |row| {
+            Ok(ResumePickerEntry {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                workspace: row.get(2)?,
+                activity_unix_ms: row.get(3)?,
+            })
+        })?;
         let mut first_user = self.sql.prepare(
             "SELECT body FROM (
                 SELECT seq, body FROM records WHERE conversation = ? ORDER BY seq LIMIT ?
@@ -233,10 +250,10 @@ impl Database {
              ORDER BY seq LIMIT 1",
         )?;
         recent
-            .into_iter()
             .map(|row| {
+                let mut row = row?;
                 let saved_title = row.title.trim();
-                let title = if saved_title.is_empty() || saved_title == DEFAULT_CONVERSATION_TITLE {
+                row.title = if saved_title.is_empty() || saved_title == DEFAULT_CONVERSATION_TITLE {
                     let body: Option<String> = first_user
                         .query_row(params![row.id, TITLE_HEAD_RECORDS], |record| record.get(0))
                         .optional()?;
@@ -257,12 +274,7 @@ impl Database {
                 } else {
                     saved_title.to_owned()
                 };
-                Ok(ResumePickerEntry {
-                    id: row.id,
-                    title,
-                    workspace: row.workspace,
-                    activity_unix_ms: row.activity_unix_ms,
-                })
+                Ok(row)
             })
             .collect()
     }

@@ -15,13 +15,17 @@ impl Conversation {
         if !requested {
             return false;
         }
-        let list = store.recent_for_picker().await.map(|rows| {
+        let local = self.local();
+        let recent = store
+            .recent_for_picker(&local.cwd, local.checkout.as_ref().map(|c| &c.project))
+            .await;
+        let list = recent.map(|rows| {
             rows.into_iter()
                 .map(|row| ApplicationResumeRow {
                     session: SessionSummary {
                         id: row.id.as_str().into(),
                         title: row.title,
-                        live: &row.id == self.local().id(),
+                        live: &row.id == local.id(),
                         created_at: 0,
                         modified_at: row.activity_unix_ms.and_then(|ms| {
                             let elapsed = Duration::from_millis(ms.try_into().ok()?);

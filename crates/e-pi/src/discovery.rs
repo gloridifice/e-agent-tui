@@ -1,13 +1,15 @@
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{path::Path, process::Stdio};
 
-use e_runtime::{agent::ModelProvider, RuntimeError, RuntimeErrorKind};
+use e_runtime::{
+    agent::{ModelProvider, MODEL_DISCOVERY_TIMEOUT},
+    RuntimeError, RuntimeErrorKind,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
 use crate::{adapter::normalize_model_providers, process::PiLaunchOptions};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const HELPER: &str = include_str!("model_discovery.mjs");
 
@@ -28,7 +30,7 @@ enum Reply {
 pub async fn discover_models(
     options: &PiLaunchOptions,
 ) -> Result<Vec<ModelProvider>, RuntimeError> {
-    timeout(PROBE_TIMEOUT, probe(options))
+    timeout(MODEL_DISCOVERY_TIMEOUT, probe(options))
         .await
         .map_err(|_| failure("Pi model discovery timed out"))?
 }

@@ -429,14 +429,24 @@ impl Conversation {
         }
         let status = discovered
             .iter()
+            .rev()
             .find(|(agent, _)| *agent == backend)
             .map(|(_, status)| status);
-        if status.is_none() && probes_pending {
+        if probes_pending
+            && matches!(
+                status,
+                None | Some(ModelDiscovery::Cached {
+                    refresh_error: None,
+                    ..
+                })
+            )
+        {
             return;
         }
         local.resolve_startup_effort = false;
-        if let Some(ModelDiscovery::Available { providers, .. }) = status {
-            if let Some(model) = providers
+        if let Some(status) = status {
+            if let Some(model) = status
+                .providers()
                 .iter()
                 .find(|p| p.id == route.provider)
                 .and_then(|p| p.models.iter().find(|model| model.id == route.model))
@@ -1716,17 +1726,18 @@ pub(super) async fn run_frontend(
     e_tui::syntax::start_gpu_worker();
     phases.mark("syntax warm-up");
     let mut workspace = SessionWorkspace::new(());
-    let mut discovered = Vec::<(BackendId, e_tui::model_picker::ModelDiscovery)>::new();
+    let mut discovered = model_discovery::cached(&store).await;
     let mut conversations = vec![Conversation::open(
         workspace.focused(),
         local,
         &config,
         true,
     )?];
-    let mut probes = if conversations[0].state.lock().unwrap().workspace_unavailable {
-        tokio::task::JoinSet::new()
+    let mut probes_started = !conversations[0].state.lock().unwrap().workspace_unavailable;
+    let mut probes = if probes_started {
+        model_discovery::start(&options, conversations[0].local().cwd.clone(), &store)
     } else {
-        model_discovery::start(&options, conversations[0].local().cwd.clone())
+        tokio::task::JoinSet::new()
     };
     let mut herdr = None;
     let sync_output = std::env::var("DSHE_DISABLE_SYNC_OUTPUT").as_deref() != Ok("1");
@@ -1884,7 +1895,9 @@ pub(super) async fn run_frontend(
                 }
             }
             result = probes.join_next(), if !probes.is_empty() => {
-                if let Some(Ok(entry)) = result { discovered.push(entry); }
+                if let Some(Ok((backend, result))) = result {
+                    model_discovery::publish(&mut discovered, backend, result);
+                }
             }
             result = SideStartup::next(&mut side_startup) => {
                 if let Some(creation) = workspace.pending() {
@@ -2349,11 +2362,10 @@ pub(super) async fn run_frontend(
                 {
                     Ok(Some(replacement)) => {
                         cleanup.spawn(std::mem::replace(slot, replacement).shutdown());
-                        if probes.is_empty()
-                            && discovered.is_empty()
-                            && !slot.state.lock().unwrap().workspace_unavailable
-                        {
-                            probes = model_discovery::start(&options, slot.local().cwd.clone());
+                        if !probes_started && !slot.state.lock().unwrap().workspace_unavailable {
+                            probes =
+                                model_discovery::start(&options, slot.local().cwd.clone(), &store);
+                            probes_started = true;
                         }
                     }
                     Ok(None) => {}
@@ -2375,8 +2387,10 @@ pub(super) async fn run_frontend(
                         let recovered = workspace_unavailable && !state.workspace_unavailable;
                         state.push_system_message(message);
                         drop(state);
-                        if recovered && probes.is_empty() && discovered.is_empty() {
-                            probes = model_discovery::start(&options, slot.local().cwd.clone());
+                        if recovered && !probes_started {
+                            probes =
+                                model_discovery::start(&options, slot.local().cwd.clone(), &store);
+                            probes_started = true;
                         }
                     }
                     Err(error) => slot.error(format!("{error:#}")),

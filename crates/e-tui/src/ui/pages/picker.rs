@@ -78,7 +78,7 @@ pub(super) fn render_picker(
             let focused = browsed && page.column == Column::Agent;
             let style = browse_style(theme, browsed, focused, selected);
             let dot = match page.status(backend) {
-                ModelDiscovery::Checking => Color::Gray,
+                ModelDiscovery::Checking | ModelDiscovery::Cached { .. } => Color::Gray,
                 ModelDiscovery::Unavailable { .. } => theme.err,
                 ModelDiscovery::Available { .. } => theme.ok,
             };
@@ -201,6 +201,14 @@ pub(super) fn render_picker(
                 "input_page.picker.available"
             },
             note.as_deref(),
+        ),
+        ModelDiscovery::Cached { refresh_error, .. } => (
+            if refresh_error.is_some() {
+                "input_page.picker.cached_failed"
+            } else {
+                "input_page.picker.cached"
+            },
+            refresh_error.as_deref(),
         ),
         ModelDiscovery::Unavailable { reason } => {
             ("input_page.picker.unavailable", Some(reason.as_str()))

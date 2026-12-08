@@ -66,10 +66,8 @@ impl ModelPicker {
         for backend in BACKENDS {
             let providers = if backend == current_backend {
                 page.providers.as_slice()
-            } else if let ModelDiscovery::Available { providers, .. } = page.status(backend) {
-                providers.as_slice()
             } else {
-                continue;
+                page.status(backend).providers()
             };
             let mut rows = providers
                 .iter()
@@ -108,10 +106,7 @@ impl ModelPicker {
     }
 
     fn providers_for(&self, backend: BackendId) -> Vec<ModelProvider> {
-        let mut providers = match self.status(backend) {
-            ModelDiscovery::Available { providers, .. } => providers.clone(),
-            _ => Vec::new(),
-        };
+        let mut providers = self.status(backend).providers().to_vec();
         if backend == self.current_backend && !self.detached {
             for live in &self.live_providers {
                 if let Some(provider) = providers.iter_mut().find(|item| item.id == live.id) {

@@ -140,7 +140,7 @@ async function discover(kind, entry) {
       allowModelNetwork: false,
       refreshOnCreate: false,
     });
-    const models = await runtime.getAvailable(undefined, { signal: AbortSignal.timeout(6_000) });
+    const models = await runtime.getAvailable();
     if (runtime.getError()) return { status: "invalid_config" };
     if (!models.length) return { status: "no_models" };
     if (models.length > MAX_MODELS) return { status: "too_large" };

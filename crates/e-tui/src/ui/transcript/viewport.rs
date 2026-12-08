@@ -170,7 +170,12 @@ pub(super) fn render_transcript_impl(
             .find_map(|(range, node)| range.map(|r| r.owns_gap && node.item.is_activity()))
             .unwrap_or(false);
     let len = len.saturating_sub(usize::from(join_activity));
-    let transcript_height = content_height.saturating_sub(usize::from(show_response_indicator));
+    let response_rows = if show_response_indicator {
+        content_height.min(2)
+    } else {
+        0
+    };
+    let transcript_height = content_height - response_rows;
     let available = transcript_height.saturating_sub(usize::from(show_hint));
     let start = if follow {
         len.saturating_sub(transcript_height)

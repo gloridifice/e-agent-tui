@@ -203,6 +203,8 @@ command.worktree.workspace_unavailable: "保存的工作区不可用。请恢复
 input_page.picker.active: "[当前]"
 input_page.picker.pending: "[待启动]"
 input_page.picker.checking: "正在检查可用性…"
+input_page.picker.cached: "已缓存的模型 · 刷新中…"
+input_page.picker.cached_failed: "已缓存的模型 · 刷新失败"
 input_page.picker.available: "可尝试使用"
 input_page.picker.unavailable: "不可用"
 input_page.picker.no_catalog: "可用，但无法列出模型"

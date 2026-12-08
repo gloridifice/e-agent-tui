@@ -209,7 +209,10 @@ pub struct ProxyRoute {
     pub model: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Time budget for a detached, metadata-only model probe.
+pub const MODEL_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelDescriptor {
     pub id: String,
     pub name: String,
@@ -219,21 +222,21 @@ pub struct ModelDescriptor {
 }
 
 /// Selectable reasoning metadata for one exact provider/model route.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelReasoning {
     pub efforts: Vec<ReasoningEffort>,
     pub default_effort: Option<String>,
 }
 
 /// One adapter-owned reasoning effort.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReasoningEffort {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelProvider {
     pub id: String,
     pub name: String,

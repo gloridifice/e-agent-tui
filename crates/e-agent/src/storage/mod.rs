@@ -19,6 +19,7 @@ use std::{
     thread,
 };
 
+use e_runtime::{agent::ModelProvider, BackendId};
 use rusqlite::{params, OptionalExtension};
 use tokio::sync::{mpsc, oneshot};
 
@@ -112,6 +113,45 @@ impl Store {
 
     pub async fn last_used_model(&self) -> Result<Option<UsedModel>> {
         self.request(|db| db.last_used_model()).await
+    }
+
+    pub async fn detached_model_catalogs(&self) -> Result<Vec<(BackendId, Vec<ModelProvider>)>> {
+        self.request(|db| {
+            let mut stmt = db
+                .sql
+                .prepare("SELECT backend, catalog FROM detached_model_catalogs")?;
+            let mut rows = stmt.query([])?;
+            let mut catalogs = Vec::new();
+            while let Some(row) = rows.next()? {
+                let backend: String = row.get(0)?;
+                let catalog: Vec<u8> = row.get(1)?;
+                if let (Some(backend), Ok(providers)) = (
+                    BackendId::from_name(&backend),
+                    serde_json::from_slice(&catalog),
+                ) {
+                    catalogs.push((backend, providers));
+                }
+            }
+            Ok(catalogs)
+        })
+        .await
+    }
+
+    pub async fn save_detached_model_catalog(
+        &self,
+        backend: BackendId,
+        providers: &[ModelProvider],
+    ) -> Result<()> {
+        let catalog = serde_json::to_vec(providers)?;
+        self.request(move |db| {
+            db.sql.execute(
+                "INSERT INTO detached_model_catalogs (backend, catalog) VALUES (?, ?)
+                 ON CONFLICT(backend) DO UPDATE SET catalog=excluded.catalog",
+                params![backend.name(), catalog],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn recent(&self) -> Result<Vec<ResumeSummary>> {

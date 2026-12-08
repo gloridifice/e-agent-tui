@@ -1,6 +1,60 @@
 use super::*;
 
 #[tokio::test]
+async fn empty_catalog_replaces_only_its_own_backend_after_reopen() -> Result<()> {
+    use e_runtime::agent::{ModelDescriptor, ModelReasoning, ReasoningEffort};
+
+    let dir = tempfile::tempdir()?;
+    #[cfg(unix)]
+    let root = dir.path().canonicalize()?;
+    #[cfg(not(unix))]
+    let root = dir.path().to_owned();
+    let state = root.join("state");
+    let directory = vec![ModelProvider {
+        id: "provider".into(),
+        name: "Provider".into(),
+        models: vec![ModelDescriptor {
+            id: "model".into(),
+            name: "Model".into(),
+            description: None,
+            context_window: Some(128_000),
+            reasoning: Some(ModelReasoning {
+                efforts: vec![ReasoningEffort {
+                    id: "low".into(),
+                    name: "Low".into(),
+                    description: None,
+                }],
+                default_effort: Some("low".into()),
+            }),
+        }],
+    }];
+    let store = Store::open(Some(state.clone())).await?;
+    for backend in [BackendId::Pi, BackendId::Codex] {
+        store
+            .save_detached_model_catalog(backend, &directory)
+            .await?;
+    }
+    store
+        .save_detached_model_catalog(BackendId::Pi, &[])
+        .await?;
+    drop(store);
+
+    let reopened = Store::open(Some(state)).await?;
+    let saved: HashMap<_, _> = reopened
+        .detached_model_catalogs()
+        .await?
+        .into_iter()
+        .collect();
+    assert_eq!(saved.len(), 2);
+    assert!(
+        saved[&BackendId::Pi].is_empty(),
+        "the old Pi route was removed"
+    );
+    assert_eq!(saved[&BackendId::Codex], directory);
+    Ok(())
+}
+
+#[tokio::test]
 async fn resume_picker_scopes_workspace_before_recent_limit() -> Result<()> {
     let dir = tempfile::tempdir()?;
     #[cfg(unix)]

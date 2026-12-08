@@ -13,9 +13,22 @@ pub enum ModelDiscovery {
         /// Safe user-facing detail, e.g. why the catalog could not be listed.
         note: Option<String>,
     },
+    Cached {
+        providers: Vec<ModelProvider>,
+        refresh_error: Option<String>,
+    },
     Unavailable {
         reason: String,
     },
+}
+
+impl ModelDiscovery {
+    pub fn providers(&self) -> &[ModelProvider] {
+        match self {
+            Self::Available { providers, .. } | Self::Cached { providers, .. } => providers,
+            Self::Checking | Self::Unavailable { .. } => &[],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

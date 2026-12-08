@@ -185,11 +185,9 @@ impl RuntimeState {
         provider_id: &str,
         model_id: &str,
     ) -> Option<&crate::agent::ModelDescriptor> {
-        let ModelDiscovery::Available { providers, .. } = self.model_discovery.get(&backend)?
-        else {
-            return None;
-        };
-        providers
+        self.model_discovery
+            .get(&backend)?
+            .providers()
             .iter()
             .find(|provider| provider.id == provider_id)?
             .models
@@ -224,7 +222,7 @@ impl RuntimeState {
                 return Err("command.effort.choose_model_first");
             };
             let reasoning = match self.model_discovery.get(&backend) {
-                Some(ModelDiscovery::Available { .. }) => self
+                Some(ModelDiscovery::Available { .. } | ModelDiscovery::Cached { .. }) => self
                     .discovered_model(backend, &route.provider, &route.model)
                     .and_then(|model| model.reasoning.as_ref()),
                 Some(ModelDiscovery::Unavailable { .. }) => None,

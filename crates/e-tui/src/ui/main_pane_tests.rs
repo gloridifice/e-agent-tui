@@ -46,6 +46,10 @@ fn transient_response_indicator_hands_off_without_becoming_a_transcript_row() {
     let mut state = RuntimeState::default();
     state.config.language = crate::Language::English;
     state.config.thinking_display = "compact".into();
+    force_message_only(&mut state.tui);
+    for row in 0..24 {
+        state.push_system_message(format!("Earlier line {row}"));
+    }
     let theme = state.theme();
     let input = InputState::new(&state.config);
     let mut terminal = Terminal::new(TestBackend::new(88, 20)).unwrap();
@@ -67,8 +71,17 @@ fn transient_response_indicator_hands_off_without_becoming_a_transcript_row() {
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
+        let responding = find_text(buffer, "Responding...");
+        if let Some((_, y)) = responding {
+            let (_, composer) = find_text(buffer, "e·").expect("the composer header is visible");
+            assert_eq!(composer, y + 2, "one blank row separates wait and composer");
+            assert!(
+                (0..buffer.area.width).all(|x| buffer[(x, y + 1)].symbol() == " "),
+                "the row after the wait label is blank"
+            );
+        }
         (
-            find_text(buffer, "Responding..."),
+            responding,
             result.unwrap().presentation,
             find_text(buffer, "Thinking...").is_some(),
             find_text(buffer, "b.rs"),
@@ -111,6 +124,7 @@ fn transient_response_indicator_hands_off_without_becoming_a_transcript_row() {
         mutation_hunks: Vec::new(),
     };
 
+    let prior_rows = state.transcript.len();
     state.admit_submission(&crate::PromptInput::text("inspect these files"), true);
     let (position, presentation, thinking, _) = draw(&mut state, &mut scroll);
     assert!(!thinking, "waiting alone does not show Thinking");
@@ -126,7 +140,11 @@ fn transient_response_indicator_hands_off_without_becoming_a_transcript_row() {
         !selection.is_dragging(),
         "the fallback cannot anchor selection"
     );
-    assert_eq!(state.transcript.len(), 1, "only the prompt is semantic");
+    assert_eq!(
+        state.transcript.len(),
+        prior_rows + 1,
+        "only the prompt is added"
+    );
     scroll.follow = false;
     assert!(
         draw(&mut state, &mut scroll).0.is_none(),

@@ -203,6 +203,8 @@ command.worktree.workspace_unavailable: "The saved workspace is unavailable. Res
 input_page.picker.active: "[active]"
 input_page.picker.pending: "[pending]"
 input_page.picker.checking: "Checking availability…"
+input_page.picker.cached: "Saved models · Refreshing…"
+input_page.picker.cached_failed: "Saved models · Refresh failed"
 input_page.picker.available: "Available to try"
 input_page.picker.unavailable: "Unavailable"
 input_page.picker.no_catalog: "Available; no model catalog"

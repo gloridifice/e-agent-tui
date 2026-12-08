@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use e_runtime::{RuntimeError, RuntimeErrorKind};
+use e_runtime::{agent::MODEL_DISCOVERY_TIMEOUT, RuntimeError, RuntimeErrorKind};
 use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -21,7 +21,6 @@ pub(crate) const MAX_FRAME: usize = 8 * 1024 * 1024;
 const INBOX: usize = 8;
 const WRITE_LIMIT: Duration = Duration::from_secs(5);
 const CLOSE_LIMIT: Duration = Duration::from_secs(5);
-const DISCOVERY_LIMIT: Duration = Duration::from_secs(12);
 const MAX_MODELS_OUTPUT: u64 = 64 * 1024;
 
 pub(crate) fn error(kind: RuntimeErrorKind, text: impl Into<String>) -> RuntimeError {
@@ -45,7 +44,7 @@ pub(crate) async fn list_models(program: &Path, cwd: &Path) -> Result<Vec<u8>, R
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let (mut child, mut tree) = spawn_owned(cmd, "models")?;
-    let result = timeout(DISCOVERY_LIMIT, async {
+    let result = timeout(MODEL_DISCOVERY_TIMEOUT, async {
         let mut output = Vec::new();
         child
             .stdout

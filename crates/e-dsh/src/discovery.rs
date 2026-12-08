@@ -1,6 +1,7 @@
-use std::time::Duration;
-
-use e_runtime::{agent::ModelProvider, RuntimeError, RuntimeErrorKind};
+use e_runtime::{
+    agent::{ModelProvider, MODEL_DISCOVERY_TIMEOUT},
+    RuntimeError, RuntimeErrorKind,
+};
 use futures_util::{SinkExt, StreamExt};
 use tokio::time::timeout;
 use tokio_tungstenite::{
@@ -14,7 +15,6 @@ use crate::{
     setup::{read_limited_text, require_ready},
 };
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_FRAME: usize = 4096;
 
 /// Probe the configured bridge and dedicated profile without attaching any
@@ -22,7 +22,7 @@ const MAX_FRAME: usize = 4096;
 /// catalog on this connection. The pong is unauthenticated; token acceptance
 /// and the session's actual default route are verified only on activation.
 pub async fn discover_models(url: &str) -> Result<Vec<ModelProvider>, RuntimeError> {
-    timeout(PROBE_TIMEOUT, probe(url))
+    timeout(MODEL_DISCOVERY_TIMEOUT, probe(url))
         .await
         .map_err(|_| unavailable("DSH model discovery timed out"))?
 }

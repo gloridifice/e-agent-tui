@@ -14,7 +14,7 @@ use crate::artifacts::{self, Artifact, ArtifactId, ArtifactKind};
 use super::{model::*, root, Error, Result};
 
 const APPLICATION_ID: i64 = 0x45414754;
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 pub(super) struct Database {
     pub(super) sql: Connection,
@@ -89,6 +89,14 @@ impl Database {
                      WHERE c.deleted = 0 AND (c.saved = 1
                          OR EXISTS (SELECT 1 FROM deliveries d WHERE d.conversation = c.id AND d.state BETWEEN 1 AND 3)
                          OR EXISTS (SELECT 1 FROM app_tasks t WHERE t.conversation = c.id));",
+                )?;
+            }
+            if version < 10 {
+                tx.execute_batch(
+                    "CREATE TABLE detached_model_catalogs (
+                        backend TEXT PRIMARY KEY CHECK (backend IN ('pi', 'dsh', 'codex', 'antigravity')),
+                        catalog BLOB NOT NULL CHECK (length(catalog) <= 2097152)
+                    ) STRICT;",
                 )?;
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

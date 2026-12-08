@@ -1,6 +1,9 @@
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{collections::HashSet, path::Path};
 
-use e_runtime::{agent::ModelProvider, RuntimeError};
+use e_runtime::{
+    agent::{ModelProvider, MODEL_DISCOVERY_TIMEOUT},
+    RuntimeError,
+};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::time::timeout;
@@ -10,7 +13,6 @@ use crate::{
     wire::{decode_value, fault, Wire},
 };
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_PROVIDERS: usize = 32;
 const PAGE_SIZE: usize = 64;
 const MAX_PAGES: usize = 8;
@@ -32,7 +34,7 @@ pub(crate) async fn discover(
     cwd: &Path,
 ) -> Result<Vec<ModelProvider>, RuntimeError> {
     let mut wire = Wire::spawn(executable, cwd)?;
-    let result = timeout(PROBE_TIMEOUT, probe(&mut wire))
+    let result = timeout(MODEL_DISCOVERY_TIMEOUT, probe(&mut wire))
         .await
         .map_err(|_| fault("Codex model discovery deadline elapsed"))
         .and_then(|result| result);

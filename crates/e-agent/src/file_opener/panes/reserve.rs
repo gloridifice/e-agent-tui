@@ -133,7 +133,7 @@ impl Reserve {
                 "type": "pane", "cwd": cwd, "command": command,
                 "env": {
                     (SESSION_ENV): &session.id, (SPEC_ENV): session.spec(), (BINARY_ENV): binary,
-                    "E_FILE_OPENER_OWNER_PID": process::id().to_string(), "BASH_ENV": ""
+                    "EAGENT_FILE_OPENER_OWNER_PID": process::id().to_string(), "BASH_ENV": ""
                 }
             }
         });

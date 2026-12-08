@@ -345,7 +345,9 @@ impl Conversation {
                     options.dsh_url.clone(),
                     config.default_mode.clone(),
                     crate::dsh::wire_frame_limit(
-                        std::env::var("DSHE_LEGACY_MAX_FRAME_MB").ok().as_deref(),
+                        std::env::var("EAGENT_DSH_LEGACY_MAX_FRAME_MB")
+                            .ok()
+                            .as_deref(),
                     ),
                 );
                 Worker::Native(factory.open(LaunchRequest {
@@ -1715,10 +1717,10 @@ pub(super) async fn run_frontend(
     mut config: Config,
     state_dir: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let timing_enabled = std::env::var("DSH_TUI_TIMING").as_deref() == Ok("1");
+    let timing_enabled = std::env::var("EAGENT_TIMING").as_deref() == Ok("1");
     let mut phases = e_tui::profile::PhaseTimers::new(timing_enabled);
     #[allow(unused_variables)]
-    let _tracy = e_tui::profile::start_tracy(std::env::var("DSH_TUI_TRACY").as_deref() == Ok("1"));
+    let _tracy = e_tui::profile::start_tracy(std::env::var("EAGENT_TRACY").as_deref() == Ok("1"));
     let mut themes = crate::pi::effects::load_themes(&crate::pi::config::themes_dir());
     config.resolved_theme = e_tui::theme::resolve(&config.theme, &themes);
     let mut theme = config.theme();
@@ -1741,7 +1743,7 @@ pub(super) async fn run_frontend(
         tokio::task::JoinSet::new()
     };
     let mut herdr = None;
-    let sync_output = std::env::var("DSHE_DISABLE_SYNC_OUTPUT").as_deref() != Ok("1");
+    let sync_output = std::env::var("EAGENT_DISABLE_SYNC_OUTPUT").as_deref() != Ok("1");
     #[cfg(windows)]
     let mut terminal =
         TerminalOwner::new_with_options(platform_input::enable_virtual_terminal_input, sync_output)
@@ -1764,7 +1766,7 @@ pub(super) async fn run_frontend(
     phases.mark("terminal graphics negotiation");
 
     let mut frame_metrics = e_tui::profile::FrameMetrics::new(
-        std::env::var("DSHE_FRAME_TIMING").as_deref() == Ok("1"),
+        std::env::var("EAGENT_FRAME_TIMING").as_deref() == Ok("1"),
         240,
         120,
     );

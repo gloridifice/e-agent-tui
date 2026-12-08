@@ -83,6 +83,7 @@ impl GraphicsProbe {
         let stdout = io::stdout();
         if !stdin.is_terminal()
             || !stdout.is_terminal()
+            || std::env::var("EAGENT_DISABLE_GRAPHICS").as_deref() == Ok("1")
             || std::env::var_os("TMUX").is_some()
             || std::env::var_os("STY").is_some()
             || std::env::var("TERM_PROGRAM").is_ok_and(|s| matches!(s.as_str(), "tmux" | "screen"))

@@ -140,10 +140,10 @@ fn contended_registry_lock_fails_without_replacing_metadata_and_releases() {
 
 #[test]
 fn registration_child_process() {
-    let Some(root) = std::env::var_os("E_HISTORY_REGISTRY_TEST_ROOT") else {
+    let Some(root) = std::env::var_os("EAGENT_HISTORY_REGISTRY_TEST_ROOT") else {
         return;
     };
-    let cwd = std::env::var_os("E_HISTORY_REGISTRY_TEST_CWD").unwrap();
+    let cwd = std::env::var_os("EAGENT_HISTORY_REGISTRY_TEST_CWD").unwrap();
     register(Path::new(&root), &identity(Path::new(&cwd))).unwrap();
 }
 
@@ -159,8 +159,8 @@ fn concurrent_process_registration_preserves_both_mappings() {
             std::process::Command::new(std::env::current_exe().unwrap())
                 .arg(&helper)
                 .arg("--exact")
-                .env("E_HISTORY_REGISTRY_TEST_ROOT", &root)
-                .env("E_HISTORY_REGISTRY_TEST_CWD", temp.path().join(name))
+                .env("EAGENT_HISTORY_REGISTRY_TEST_ROOT", &root)
+                .env("EAGENT_HISTORY_REGISTRY_TEST_CWD", temp.path().join(name))
                 .spawn()
                 .unwrap(),
         );

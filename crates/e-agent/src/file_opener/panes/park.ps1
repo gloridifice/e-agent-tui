@@ -1,14 +1,14 @@
 $ErrorActionPreference = 'Stop'
-$dir = [IO.Path]::GetDirectoryName($env:E_FILE_OPENER_SPEC)
+$dir = [IO.Path]::GetDirectoryName($env:EAGENT_FILE_OPENER_SPEC)
 $ready = Join-Path $dir 'ready'
 $go = Join-Path $dir 'handoff'
 $retire = Join-Path $dir 'retire'
 function Leave-Reserve {
     Remove-Item -LiteralPath $dir -Recurse -Force
-    Remove-Item Env:E_FILE_OPENER_SPEC,Env:E_FILE_OPENER_SESSION,Env:E_FILE_OPENER_BINARY,Env:E_FILE_OPENER_OWNER_PID
+    Remove-Item Env:EAGENT_FILE_OPENER_SPEC,Env:EAGENT_FILE_OPENER_SESSION,Env:EAGENT_FILE_OPENER_BINARY,Env:EAGENT_FILE_OPENER_OWNER_PID
 }
 try {
-    $owner = Get-Process -Id $env:E_FILE_OPENER_OWNER_PID -ErrorAction SilentlyContinue
+    $owner = Get-Process -Id $env:EAGENT_FILE_OPENER_OWNER_PID -ErrorAction SilentlyContinue
     [Console]::WriteLine('e editor reserve. Press a key to take over this shell.')
     [IO.File]::WriteAllText($ready, [string]$PID)
     while ($true) {
@@ -30,8 +30,8 @@ try {
         if ([IO.File]::Exists($go)) {
             $env:HERDR_TAB_ID = [IO.File]::ReadAllText($go)
             if ([Console]::KeyAvailable) { continue }
-            Remove-Item Env:E_FILE_OPENER_OWNER_PID
-            & $env:E_FILE_OPENER_BINARY --internal-file-opener-pane
+            Remove-Item Env:EAGENT_FILE_OPENER_OWNER_PID
+            & $env:EAGENT_FILE_OPENER_BINARY --internal-file-opener-pane
             exit $LASTEXITCODE
         }
         [Threading.Thread]::Sleep(30)

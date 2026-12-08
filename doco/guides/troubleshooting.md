@@ -34,6 +34,10 @@ e dsh clean
 
 This force-stops only the project-managed DSH process recorded by the launcher and removes stale `%DSH_HOME%\e.lock` state. It does not stop a DSH service started outside the application.
 
+## Image captions appear but thumbnails are blank
+
+A multiplexer can answer the graphics probe even if the outer terminal does not display the pixels. Compare the same image outside the multiplexer. To use text instead of reserving space for thumbnails, set `$env:EAGENT_DISABLE_GRAPHICS='1'` in PowerShell before starting `e` (on Unix: `EAGENT_DISABLE_GRAPHICS=1 e`). This also uses the character grid for math. Unset the variable and restart to restore automatic negotiation.
+
 ## Inline images leave rows of `A` or other Base64 text on Windows
 
 If this happens inside Herdr, open `e` directly in the same Rio terminal and display the same images. If direct rendering is clean, use that route for image-heavy sessions. A console query during a graphics upload can interrupt the Kitty escape sequence and expose the remaining data as text. Moving an already visible image does not require `e` to upload it again, but the outer terminal still has to handle initial uploads and host repaints.
@@ -45,7 +49,7 @@ If this happens inside Herdr, open `e` directly in the same Rio terminal and dis
 Enable per-stage startup timing:
 
 ```powershell
-$env:DSH_TUI_TIMING='1'
+$env:EAGENT_TIMING='1'
 e --agent dsh
 ```
 

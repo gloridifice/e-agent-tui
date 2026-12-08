@@ -179,8 +179,8 @@ fn codex() {
                     assert_eq!(params["ephemeral"], true);
                     assert!(params["dynamicTools"].as_array().is_none_or(Vec::is_empty));
                     assert_eq!(params["config"]["features.multi_agent"], false);
-                    assert!(std::env::var_os("PIE_APP_BRIDGE_URL").is_none());
-                    assert!(std::env::var_os("PIE_APP_BRIDGE_TOKEN").is_none());
+                    assert!(std::env::var_os("EAGENT_APP_BRIDGE_URL").is_none());
+                    assert!(std::env::var_os("EAGENT_APP_BRIDGE_TOKEN").is_none());
                     log("codex", json!({"constrained_env_ok": true}));
                 }
                 let kind = if constrained && Path::new("widen-child").exists() {

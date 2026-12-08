@@ -8,7 +8,7 @@
  * same-socket session swap.
  *
  * Usage: node tools/test-new-swap.mjs
- * Optional: DSH_TUI_SMOKE_PROFILE=e node tools/test-new-swap.mjs
+ * Optional: EAGENT_DSH_SMOKE_PROFILE=e node tools/test-new-swap.mjs
  */
 import { createServer } from 'node:http'
 import { readFileSync } from 'node:fs'
@@ -16,7 +16,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const home = process.env.DSH_HOME ?? join(process.env.USERPROFILE ?? '.', '.dsh')
-const profile = process.env.DSH_TUI_SMOKE_PROFILE ?? 'web'
+const profile = process.env.EAGENT_DSH_SMOKE_PROFILE ?? 'web'
 const bridgeEntry = join(home, 'profiles', profile, 'packages', 'dsh-tui-bridge', 'src', 'index.js')
 const { apply } = await import(pathToFileURL(bridgeEntry).href)
 const token = readFileSync(join(home, 'dsh-tui.token'), 'utf8').trim()

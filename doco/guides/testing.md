@@ -69,12 +69,12 @@ Protocol changes require contract-driven coverage on both the Rust and Node.js s
 After a DSH upgrade or a compatibility-sensitive bridge change, first deploy the bridge to the profile under test by following [DSH integration](dsh-integration.md), run `dsh plugin --profile <p> install`, and restart DSH. Then run the gate against that deployed copy:
 
 ```powershell
-$env:DSH_TUI_SMOKE_PROFILE = 'e'
+$env:EAGENT_DSH_SMOKE_PROFILE = 'e'
 cd bridge
 npm run verify-dsh-upgrade
 ```
 
-Set `DSH_TUI_SMOKE_PROFILE` to another deployed profile, such as `web`, when appropriate. The gate verifies public exports, helper compatibility, `/new`, cold resume, and `/model` routing; it must not be replaced by testing only the source checkout.
+Set `EAGENT_DSH_SMOKE_PROFILE` to another deployed profile, such as `web`, when appropriate. The gate verifies public exports, helper compatibility, `/new`, cold resume, and `/model` routing; it must not be replaced by testing only the source checkout.
 
 ## Terminal compatibility gate
 

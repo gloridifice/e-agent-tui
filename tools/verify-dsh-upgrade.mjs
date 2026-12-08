@@ -12,7 +12,7 @@ import { syncProtocolContract } from './sync-protocol-contract.mjs'
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const packageJson = JSON.parse(readFileSync(join(root, 'bridge', 'package.json'), 'utf8'))
 const compatibility = packageJson.dshCompatibility?.modelSelection
-const profile = process.env.DSH_TUI_SMOKE_PROFILE ?? 'web'
+const profile = process.env.EAGENT_DSH_SMOKE_PROFILE ?? 'web'
 const home = process.env.DSH_HOME ?? join(process.env.USERPROFILE ?? '.', '.dsh')
 const deployedAdapter = join(home, 'profiles', profile, 'packages', 'dsh-tui-bridge', 'src', 'model-selection.js')
 
@@ -58,7 +58,7 @@ if (typeof upstream[compatibility.export] !== 'function') {
 for (const script of ['smoke-bridge.mjs', 'test-new-swap.mjs']) {
   const smoke = spawnSync(process.execPath, [join(root, 'tools', script)], {
     cwd: root,
-    env: { ...process.env, DSH_TUI_SMOKE_PROFILE: profile },
+    env: { ...process.env, EAGENT_DSH_SMOKE_PROFILE: profile },
     stdio: 'inherit',
   })
   if (smoke.status !== 0) process.exit(smoke.status ?? 1)

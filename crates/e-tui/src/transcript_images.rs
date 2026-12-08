@@ -25,6 +25,20 @@ pub(crate) struct ImageReference {
 }
 
 impl ImageReference {
+    pub(crate) fn filename(&self) -> &str {
+        let target = self.target.as_ref();
+        let path = match self.kind {
+            PathKind::Markdown => target
+                .split_once(['?', '#'])
+                .map_or(target, |(path, _)| path),
+            PathKind::File => target,
+        };
+        path.rsplit(['/', '\\'])
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(target)
+    }
+
     pub(crate) fn new(target: &str, kind: PathKind) -> Self {
         Self {
             target: Arc::from(target),

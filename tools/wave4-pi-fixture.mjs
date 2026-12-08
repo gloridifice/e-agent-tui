@@ -17,7 +17,7 @@ if (args.includes("--no-session")) {
 }
 const sessionFile = args.includes("--session") ? args[args.indexOf("--session") + 1]
   : join(args[args.indexOf("--session-dir") + 1], "pi-fixture.jsonl");
-const url = process.env.PIE_APP_BRIDGE_URL, token = process.env.PIE_APP_BRIDGE_TOKEN;
+const url = process.env.EAGENT_APP_BRIDGE_URL, token = process.env.EAGENT_APP_BRIDGE_TOKEN;
 assert.match(url, /^http:\/\/127\.0\.0\.1:/);
 assert.match(token, /^[a-f0-9]{64}$/);
 const nativeAsset = args.find((arg) => arg.endsWith("pie-auth-companion.mjs"));
@@ -29,7 +29,7 @@ assert.match(guidance, /spawn_agent/);
 assert.match(guidance, /e_capabilities/);
 assert.match(guidance, /Never poll e_task_status/);
 const { createDelegation } = await import(pathToFileURL(join(dirname(nativeAsset), "pie-subagents.mjs")));
-assert(!process.env.PIE_APP_BRIDGE_URL && !process.env.PIE_APP_BRIDGE_TOKEN);
+assert(!process.env.EAGENT_APP_BRIDGE_URL && !process.env.EAGENT_APP_BRIDGE_TOKEN);
 
 const model = { id: "pi-model", name: "Pi Fixture Model", provider: "pi-fixture", contextWindow: 65536 };
 let turn = 0, busy = false;
@@ -212,7 +212,7 @@ async function constrainedChild() {
   for (const flag of ["--no-session", "--no-approve", "--no-extensions", "--no-mcp", "--no-prompt-templates", "--no-themes", "--offline"]) assert(args.includes(flag));
   assert.deepEqual(args.slice(args.indexOf("--tools") + 1), ["read,grep,find,ls"]);
   for (const flag of ["--approve", "--extension", "--append-system-prompt", "--session", "--session-dir"]) assert(!args.includes(flag));
-  for (const key of ["PIE_APP_BRIDGE_URL", "PIE_APP_BRIDGE_TOKEN", "PIE_MODEL_ALIASES_FILE"]) assert(!process.env[key]);
+  for (const key of ["EAGENT_APP_BRIDGE_URL", "EAGENT_APP_BRIDGE_TOKEN", "EAGENT_MODEL_ALIASES_FILE"]) assert(!process.env[key]);
   let started = false;
   for await (const line of createInterface({ input: process.stdin })) {
     const msg = JSON.parse(line);

@@ -1015,7 +1015,7 @@ mod tests {
     /// test run the environment variable is absent and this exits.
     #[test]
     fn reap_timeout_child() {
-        if std::env::var_os("DSHE_LAUNCHER_REAP_TEST_CHILD").is_none() {
+        if std::env::var_os("EAGENT_DSH_LAUNCHER_REAP_TEST_CHILD").is_none() {
             return;
         }
         loop {
@@ -1033,7 +1033,7 @@ mod tests {
                     "launcher::tests::reap_timeout_child",
                     "--nocapture",
                 ])
-                .env("DSHE_LAUNCHER_REAP_TEST_CHILD", "1")
+                .env("EAGENT_DSH_LAUNCHER_REAP_TEST_CHILD", "1")
                 .spawn()
                 .expect("spawn reap timeout child"),
         ));
@@ -1058,7 +1058,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_process_tree_server_child() {
-        let Ok(port) = std::env::var("DSHE_LAUNCHER_TEST_PORT") else {
+        let Ok(port) = std::env::var("EAGENT_DSH_LAUNCHER_TEST_PORT") else {
             return;
         };
         let port: u16 = port.parse().expect("test port");
@@ -1087,7 +1087,7 @@ mod tests {
                 "launcher::tests::windows_process_tree_server_child",
                 "--nocapture",
             ])
-            .env("DSHE_LAUNCHER_TEST_PORT", port.to_string())
+            .env("EAGENT_DSH_LAUNCHER_TEST_PORT", port.to_string())
             .spawn()
             .expect("spawn cmd-wrapped child server");
         let wrapper_pid = child.id();

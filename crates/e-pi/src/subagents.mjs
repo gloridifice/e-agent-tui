@@ -8,11 +8,11 @@ import { setTimeout as delay } from "node:timers/promises";
 
 // Survive a companion reload without exporting the capability to subprocesses.
 const bridgeKey = Symbol.for("pie.app-task-bridge");
-if (process.env.PIE_APP_BRIDGE_URL && process.env.PIE_APP_BRIDGE_TOKEN) {
-  globalThis[bridgeKey] = Object.freeze({ url: process.env.PIE_APP_BRIDGE_URL, token: process.env.PIE_APP_BRIDGE_TOKEN });
+if (process.env.EAGENT_APP_BRIDGE_URL && process.env.EAGENT_APP_BRIDGE_TOKEN) {
+  globalThis[bridgeKey] = Object.freeze({ url: process.env.EAGENT_APP_BRIDGE_URL, token: process.env.EAGENT_APP_BRIDGE_TOKEN });
 }
-delete process.env.PIE_APP_BRIDGE_URL;
-delete process.env.PIE_APP_BRIDGE_TOKEN;
+delete process.env.EAGENT_APP_BRIDGE_URL;
+delete process.env.EAGENT_APP_BRIDGE_TOKEN;
 const { url: bridgeUrl, token: bridgeToken } = globalThis[bridgeKey] ?? {};
 const sessionKey = (ctx) => ctx.sessionManager.getSessionFile() ?? ctx.sessionManager.getSessionId();
 
@@ -223,7 +223,7 @@ function modelAliasTool(isEnabled = () => true) {
     },
     async execute(_call, { letter }, signal, _update, ctx) {
       if (!isEnabled() || signal?.aborted) throw new Error("Model alias lookup is disabled or interrupted.");
-      const path = process.env.PIE_MODEL_ALIASES_FILE;
+      const path = process.env.EAGENT_MODEL_ALIASES_FILE;
       if (!path) throw new Error("Model aliases are unavailable.");
       const aliases = JSON.parse(await readFile(path, { encoding: "utf8", signal }));
       const alias = aliases.find((entry) => entry.letter === letter);

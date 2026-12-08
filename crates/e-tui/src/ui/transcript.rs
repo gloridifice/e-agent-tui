@@ -771,13 +771,15 @@ fn picture_rows(
 
     let width = u16::try_from(width).unwrap_or(u16::MAX);
     let height = cache.picture_height;
-    let single_max_rows = (pictures.len() == 1).then_some(height);
+    let single_max_rows = (pictures.len() == 1).then_some(height.saturating_sub(1));
     let mut tiles = collage(width, height, pictures.len());
-    if let ([tile], [(source, _)]) = (tiles.as_mut_slice(), pictures.as_slice()) {
-        tile.height = cache
+    if let (Some(max), [tile], [(source, _)]) =
+        (single_max_rows, tiles.as_mut_slice(), pictures.as_slice())
+    {
+        tile.height = 1 + cache
             .picture_layout
             .as_ref()
-            .map_or(1, |layout| layout.rows(source, tile.width, height));
+            .map_or(1, |layout| layout.rows(source, tile.width, max));
     }
     let mut rows = vec![
         LayoutLine::from(Line::default());
@@ -788,12 +790,20 @@ fn picture_rows(
         rect.x += indent.min(width / 2);
         let pad = usize::from(rect.x).saturating_sub(row.line.width());
         row.line.push_span(Span::raw(" ".repeat(pad)));
+        let columns = usize::from(rect.width);
+        let caption = if label.width() > columns {
+            Line::styled(source.reference.filename().to_owned(), label.style)
+        } else {
+            label
+        };
         row.line
             .spans
-            .extend(crate::wrap::ellipsize_line(label, usize::from(rect.width)).spans);
+            .extend(crate::wrap::ellipsize_line(caption, columns).spans);
         row.copy.content.end = row.line.width();
+        let first_image_row = usize::from(rect.y) + 1;
         rect.y = 0;
-        row.pictures.push(PictureTile {
+        rect.height -= 1;
+        rows[first_image_row].pictures.push(PictureTile {
             source,
             rect,
             single_max_rows,
@@ -813,9 +823,10 @@ fn display_item_lines(item: &DisplayItem, state: &TuiApp, area_width: usize) -> 
                     .read_images
                     .iter()
                     .map(|source| {
-                        let target = &source.reference.target;
-                        let filename = target.rsplit(['/', '\\']).next().unwrap_or(target);
-                        (source.clone(), Line::styled(filename.to_owned(), style))
+                        (
+                            source.clone(),
+                            Line::styled(source.reference.filename().to_owned(), style),
+                        )
                     })
                     .collect();
                 lines.extend(picture_rows(
@@ -1210,6 +1221,49 @@ pub fn scroll_page(scroll: &mut ScrollState, area_height: usize, lines_total: us
 mod tests {
     use super::*;
     use crate::display::{ActivityState, DisplayId};
+
+    #[test]
+    fn transcript_images_keep_filenames_outside_the_pixel_placements() {
+        use crate::transcript_images::ImageSource;
+
+        let mut state = TuiApp::default();
+        state.render.transcript_cache.picture_height = 8;
+        for count in [1, 3, 4] {
+            let names = ["one.png", "two.png", "three.png", "four.png"];
+            let mut row = ActivityRow::tool(DisplayId::correlated("tool", "images"), "read");
+            row.read_images = names[..count]
+                .iter()
+                .map(|name| ImageSource::file("workspace", name).unwrap())
+                .collect();
+            let lines = display_item_lines(&DisplayItem::Activity(row), &state, 80);
+            let mut pixels = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(
+                0,
+                0,
+                80,
+                lines.len() as u16,
+            ));
+            for (y, row) in lines.iter().enumerate() {
+                pixels.set_line(0, y as u16, &row.line, 80);
+            }
+            assert_eq!(
+                lines.iter().map(|row| row.pictures.len()).sum::<usize>(),
+                count
+            );
+            for (y, row) in lines.iter().enumerate() {
+                for tile in &row.pictures {
+                    for dy in 0..tile.rect.height {
+                        for x in tile.rect.left()..tile.rect.right() {
+                            pixels[(x, y as u16 + dy)].set_symbol(" ");
+                        }
+                    }
+                }
+            }
+            let text: String = pixels.content.iter().map(|cell| cell.symbol()).collect();
+            for name in &names[..count] {
+                assert!(text.contains(name), "lost {name}");
+            }
+        }
+    }
 
     #[test]
     fn skill_read_row_is_compact_and_retains_failure_feedback() {

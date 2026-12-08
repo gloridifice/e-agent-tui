@@ -12,9 +12,9 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub(super) const SESSION_ENV: &str = "E_FILE_OPENER_SESSION";
-pub(super) const SPEC_ENV: &str = "E_FILE_OPENER_SPEC";
-pub(super) const BINARY_ENV: &str = "E_FILE_OPENER_BINARY";
+pub(super) const SESSION_ENV: &str = "EAGENT_FILE_OPENER_SESSION";
+pub(super) const SPEC_ENV: &str = "EAGENT_FILE_OPENER_SPEC";
+pub(super) const BINARY_ENV: &str = "EAGENT_FILE_OPENER_BINARY";
 const SPEC_MAX: u64 = 128 * 1024;
 const POLL: Duration = Duration::from_millis(15);
 

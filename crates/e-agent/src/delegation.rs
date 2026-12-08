@@ -456,7 +456,7 @@ pub(crate) const DSH_UNAVAILABLE: &str =
 
 pub(crate) fn missing_executable(backend: BackendId) -> &'static str {
     match backend {
-        BackendId::Pi => "Pi executable not found; install Pi or configure --pi or PIE_PI_COMMAND before delegating",
+        BackendId::Pi => "Pi executable not found; install Pi or configure --pi or EAGENT_PI_EXECUTABLE before delegating",
         BackendId::Codex => "Codex executable not found; install Codex or set EAGENT_CODEX_EXECUTABLE to its absolute path before delegating",
         BackendId::Antigravity => "Antigravity executable not found; install agy or set EAGENT_ANTIGRAVITY_EXECUTABLE to its absolute path before delegating",
         BackendId::Dsh => DSH_UNAVAILABLE,

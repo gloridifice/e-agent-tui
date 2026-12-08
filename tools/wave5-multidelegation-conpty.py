@@ -22,11 +22,11 @@ class App:
         self.cwd.mkdir()
         self.log = root / "wire.jsonl"
         self.session = "eagent-wave5-" + uuid.uuid4().hex[:8]
-        self.env = {"PIE_PI_COMMAND": fixture, "EAGENT_CODEX_EXECUTABLE": fixture,
+        self.env = {"EAGENT_PI_EXECUTABLE": fixture, "EAGENT_CODEX_EXECUTABLE": fixture,
                     "EAGENT_ANTIGRAVITY_EXECUTABLE": fixture, "WAVE3_WIRE": self.log,
                     "WAVE4_PI_JS": ROOT / "tools" / "wave4-pi-fixture.mjs",
                     "PI_CODING_AGENT_DIR": root / "pi-profile", "CODEX_HOME": root / "codex-profile",
-                    "PIE_APP_BRIDGE_URL": "not-a-bridge", "PIE_APP_BRIDGE_TOKEN": "not-a-token",
+                    "EAGENT_APP_BRIDGE_URL": "not-a-bridge", "EAGENT_APP_BRIDGE_TOKEN": "not-a-token",
                     "DSH_HOME": root / "dsh-profile", "EAGENT_CONFIG_DIR": root / "config"}
 
     def tui(self, *args, **kw):

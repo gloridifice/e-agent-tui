@@ -29,8 +29,9 @@ pub enum ProjectTrust {
     Reject,
 }
 
-const APP_BRIDGE_URL: &str = "PIE_APP_BRIDGE_URL";
-const APP_BRIDGE_TOKEN: &str = "PIE_APP_BRIDGE_TOKEN";
+const APP_BRIDGE_URL: &str = "EAGENT_APP_BRIDGE_URL";
+const APP_BRIDGE_TOKEN: &str = "EAGENT_APP_BRIDGE_TOKEN";
+const MODEL_ALIASES_FILE: &str = "EAGENT_MODEL_ALIASES_FILE";
 
 #[derive(Clone)]
 pub struct PiAppBridge {
@@ -75,7 +76,7 @@ impl PiLaunchOptions {
             session_dir: None,
             initial_route: None,
             trust: ProjectTrust::Native,
-            executable: std::env::var("PIE_PI_COMMAND").unwrap_or_else(|_| "pi".into()),
+            executable: std::env::var("EAGENT_PI_EXECUTABLE").unwrap_or_else(|_| "pi".into()),
             executable_args: Vec::new(),
             extension_paths: Vec::new(),
             model_aliases_file: None,
@@ -209,6 +210,10 @@ impl PiProcess {
         command
             .env_remove(APP_BRIDGE_URL)
             .env_remove(APP_BRIDGE_TOKEN)
+            .env_remove(MODEL_ALIASES_FILE)
+            // Stale parent environments must not pass retired bridge credentials to tools.
+            .env_remove("PIE_APP_BRIDGE_URL")
+            .env_remove("PIE_APP_BRIDGE_TOKEN")
             .env_remove("PIE_MODEL_ALIASES_FILE");
         if let Some(bridge) = &options.app_bridge {
             command
@@ -216,7 +221,7 @@ impl PiProcess {
                 .env(APP_BRIDGE_TOKEN, &bridge.token);
         }
         if let Some(path) = &options.model_aliases_file {
-            command.env("PIE_MODEL_ALIASES_FILE", path);
+            command.env(MODEL_ALIASES_FILE, path);
         }
         #[cfg(unix)]
         command.process_group(0);

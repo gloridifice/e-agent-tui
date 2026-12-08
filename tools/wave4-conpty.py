@@ -27,7 +27,7 @@ def main(root):
     config.mkdir()
     (config / "config.toml").write_text('language = "en"\n', encoding="utf-8")
     db_path, log = state / "history.sqlite3", root / "wire.jsonl"
-    env = {"PIE_PI_COMMAND": fixture, "EAGENT_CODEX_EXECUTABLE": fixture,
+    env = {"EAGENT_PI_EXECUTABLE": fixture, "EAGENT_CODEX_EXECUTABLE": fixture,
            "PI_CODING_AGENT_DIR": root / "pi-profile", "CODEX_HOME": root / "codex-profile",
            "DSH_HOME": root / "dsh-profile", "EAGENT_CONFIG_DIR": config, "WAVE3_WIRE": log}
     session = "eagent-wave4-" + uuid.uuid4().hex[:8]

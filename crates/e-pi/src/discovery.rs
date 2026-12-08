@@ -45,7 +45,7 @@ async fn probe(options: &PiLaunchOptions) -> Result<Vec<ModelProvider>, RuntimeE
     .await
     .map_err(|_| failure("Could not resolve the configured Pi executable"))?
     .ok_or_else(|| {
-        rejected("Pi executable not found; install Pi or configure --pi or PIE_PI_COMMAND")
+        rejected("Pi executable not found; install Pi or configure --pi or EAGENT_PI_EXECUTABLE")
     })?;
     let (node, entry, kind) = match options.executable_args.as_slice() {
         [] => (Path::new("node"), executable.as_path(), "launcher"),

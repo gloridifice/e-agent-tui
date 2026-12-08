@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const home = process.env.DSH_HOME ?? join(process.env.USERPROFILE ?? '.', '.dsh')
-const profile = process.env.DSH_TUI_SMOKE_PROFILE ?? 'web'
+const profile = process.env.EAGENT_DSH_SMOKE_PROFILE ?? 'web'
 const bridgeRoot = join(home, 'profiles', profile, 'packages', 'dsh-tui-bridge')
 const entry = join(bridgeRoot, 'src', 'index.js')
 const modelSelectionEntry = join(bridgeRoot, 'src', 'model-selection.js')

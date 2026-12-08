@@ -291,12 +291,7 @@ impl TerminalOwner {
         let mut cursor_anchor = None;
         let mut render_elapsed = Duration::ZERO;
         let graphics = &mut self.graphics;
-        let images = crate::math_graphics::FrameImages::begin(
-            graphics.is_some(),
-            graphics
-                .as_ref()
-                .is_some_and(|graphics| graphics.pictures_enabled()),
-        );
+        let images = crate::math_graphics::FrameImages::begin(graphics.as_ref());
         let draw_result = self
             .terminal
             .draw(|frame| {

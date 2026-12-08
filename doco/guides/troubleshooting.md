@@ -34,6 +34,12 @@ e dsh clean
 
 This force-stops only the project-managed DSH process recorded by the launcher and removes stale `%DSH_HOME%\e.lock` state. It does not stop a DSH service started outside the application.
 
+## Inline images leave rows of `A` or other Base64 text on Windows
+
+If this happens inside Herdr, open `e` directly in the same Rio terminal and display the same images. If direct rendering is clean, use that route for image-heavy sessions. A console query during a graphics upload can interrupt the Kitty escape sequence and expose the remaining data as text. Moving an already visible image does not require `e` to upload it again, but the outer terminal still has to handle initial uploads and host repaints.
+
+[Rio issue #2074](https://github.com/raphamorim/rio/issues/2074) reports this with Rio 0.5.32 and its bundled ConPTY. When comparing installations, check the ConPTY version **used by the outer terminal**, not only the copy shipped with Herdr. See also the [ConPTY reproducer](https://github.com/microsoft/terminal/issues/19621).
+
 ## Startup is unexpectedly slow
 
 Enable per-stage startup timing:

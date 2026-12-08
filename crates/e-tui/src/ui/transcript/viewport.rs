@@ -75,7 +75,8 @@ pub(super) fn render_transcript_impl(
         );
         return bottom_y;
     }
-    let picture_workspace = if crate::math_graphics::pictures_enabled() {
+    let picture_layout = crate::math_graphics::picture_layout();
+    let picture_workspace = if picture_layout.is_some() {
         state.session.session_cwd.as_deref()
     } else {
         None
@@ -90,6 +91,18 @@ pub(super) fn render_transcript_impl(
         0
     };
     let cache = &mut state.render.transcript_cache;
+    if cache.picture_layout != picture_layout {
+        if picture_layout.as_ref().is_some_and(|layout| {
+            cache.pictures.values().flatten().any(|tile| {
+                tile.single_max_rows.is_some_and(|max| {
+                    layout.rows(&tile.source, tile.rect.width, max) != tile.rect.height
+                })
+            })
+        }) {
+            cache.invalidate();
+        }
+        cache.picture_layout = picture_layout;
+    }
     if cache.picture_height != picture_height
         || cache.picture_workspace.as_deref() != picture_workspace
     {
@@ -276,7 +289,7 @@ pub(super) fn render_transcript_impl(
             }
         }
     }
-    if crate::math_graphics::pictures_enabled() && first_base < base_index {
+    if state.render.transcript_cache.picture_layout.is_some() && first_base < base_index {
         let cache = &state.render.transcript_cache;
         for (&base, pictures) in cache.pictures.range(first_base..base_index) {
             let row = cache.layout.prefix[base];
@@ -297,6 +310,7 @@ pub(super) fn render_transcript_impl(
                     );
                     crate::math_graphics::offer_picture(
                         &picture.source,
+                        picture.single_max_rows,
                         screen,
                         frame.buffer_mut(),
                     );

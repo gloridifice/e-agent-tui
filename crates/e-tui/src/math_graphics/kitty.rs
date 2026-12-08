@@ -1,6 +1,6 @@
 use std::{
     io::{self, Write},
-    sync::{Arc, Weak},
+    sync::Arc,
 };
 
 use image::RgbaImage;
@@ -28,18 +28,7 @@ impl KittyImage {
         self.0.rgba.capacity()
     }
 
-    fn matches(&self, old: &Weak<Payload>) -> bool {
-        std::ptr::eq(old.as_ptr(), Arc::as_ptr(&self.0))
-    }
-
-    fn place(&self, out: &mut impl Write, area: Rect) -> io::Result<()> {
-        let id = placement_id(area);
-        write!(
-            out,
-            "\x1b[{};{}H",
-            u32::from(area.y) + 1,
-            u32::from(area.x) + 1
-        )?;
+    fn upload(&self, out: &mut impl Write, id: u32) -> io::Result<()> {
         let mut chunks = self.0.rgba.as_bytes().chunks(4096).peekable();
         let mut first = true;
         while let Some(chunk) = chunks.next() {
@@ -47,8 +36,8 @@ impl KittyImage {
             if first {
                 write!(
                     out,
-                    "a=T,t=d,f=32,i={id},C=1,z=1,s={},v={},c={},r={},",
-                    self.0.width, self.0.height, area.width, area.height
+                    "a=t,t=d,f=32,i={id},s={},v={},",
+                    self.0.width, self.0.height
                 )?;
                 first = false;
             }
@@ -60,79 +49,128 @@ impl KittyImage {
     }
 }
 
-fn placement_id(area: Rect) -> u32 {
-    // A nonempty viewport placement cannot start at (65535, 65535).
-    1 + (u32::from(area.y) << 16 | u32::from(area.x))
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PlacementId {
+    image: u32,
+    placement: u32,
 }
 
-fn delete(out: &mut impl Write, area: Rect) -> io::Result<()> {
-    write!(out, "\x1b_Ga=d,d=I,i={},q=2\x1b\\", placement_id(area))
+struct Placement {
+    id: PlacementId,
+    area: Rect,
+    image: KittyImage,
+}
+
+impl Placement {
+    fn put(&self, out: &mut impl Write) -> io::Result<()> {
+        write!(
+            out,
+            "\x1b[{};{}H\x1b_Ga=p,i={},p={},c={},r={},C=1,z=1,q=2\x1b\\",
+            u32::from(self.area.y) + 1,
+            u32::from(self.area.x) + 1,
+            self.id.image,
+            self.id.placement,
+            self.area.width,
+            self.area.height
+        )
+    }
 }
 
 #[derive(Default)]
 pub(super) struct KittyFrame {
-    pending: Vec<(Rect, KittyImage)>,
-    visible: Vec<(Rect, Weak<Payload>)>,
+    pending: Vec<Placement>,
+    visible: Vec<Placement>,
     viewport: Rect,
+    last_id: u32,
 }
 
 impl KittyFrame {
-    pub(super) fn needs_upload(&self, area: Rect, image: &KittyImage, viewport: Rect) -> bool {
-        self.viewport != viewport
-            || !self
-                .visible
-                .iter()
-                .any(|(rect, old)| *rect == area && image.matches(old))
+    pub(super) fn upload_bytes(&self, image: &KittyImage) -> usize {
+        if self.resident_id(image).is_some() {
+            0
+        } else {
+            image.bytes()
+        }
+    }
+
+    fn resident_id(&self, image: &KittyImage) -> Option<u32> {
+        self.visible
+            .iter()
+            .chain(&self.pending)
+            .find(|p| Arc::ptr_eq(&p.image.0, &image.0))
+            .map(|p| p.id.image)
     }
 
     pub(super) fn offer(&mut self, area: Rect, image: &KittyImage) {
-        self.pending.push((area, image.clone()));
+        let id = self.resident_id(image).unwrap_or_else(|| loop {
+            self.last_id = self.last_id.wrapping_add(1).max(1);
+            if !self
+                .visible
+                .iter()
+                .chain(&self.pending)
+                .any(|p| p.id.image == self.last_id)
+            {
+                break self.last_id;
+            }
+        });
+        let ordinal = 1 + self.pending.iter().filter(|p| p.id.image == id).count() as u32;
+        self.pending.push(Placement {
+            id: PlacementId {
+                image: id,
+                placement: ordinal,
+            },
+            area,
+            image: image.clone(),
+        });
     }
 
     pub(super) fn submit(&mut self, out: &mut impl Write, viewport: Rect) -> io::Result<()> {
-        let resized = self.viewport != viewport;
-        for (area, old) in &self.visible {
-            if resized
-                || !self
-                    .pending
-                    .iter()
-                    .any(|(rect, image)| rect == area && image.matches(old))
-            {
-                delete(out, *area)?;
+        for old in &self.visible {
+            if !self.pending.iter().any(|p| p.id == old.id) {
+                write!(
+                    out,
+                    "\x1b_Ga=d,d=I,i={},p={},q=2\x1b\\",
+                    old.id.image, old.id.placement
+                )?;
             }
         }
         let mut moved = false;
-        for (area, image) in &self.pending {
-            if self.needs_upload(*area, image, viewport) {
-                if !moved {
-                    out.write_all(b"\x1b7")?;
-                    moved = true;
-                }
-                image.place(out, *area)?;
+        for p in &self.pending {
+            if self.viewport == viewport
+                && self
+                    .visible
+                    .iter()
+                    .any(|old| old.id == p.id && old.area == p.area)
+            {
+                continue;
             }
+            if p.id.placement == 1 && !self.visible.iter().any(|old| old.id.image == p.id.image) {
+                p.image.upload(out, p.id.image)?;
+            }
+            if !moved {
+                out.write_all(b"\x1b7")?;
+                moved = true;
+            }
+            p.put(out)?;
         }
         if moved {
             out.write_all(b"\x1b8")?;
         }
         self.viewport = viewport;
-        self.visible.clear();
-        self.visible.extend(
-            self.pending
-                .drain(..)
-                .map(|(area, image)| (area, Arc::downgrade(&image.0))),
-        );
+        std::mem::swap(&mut self.visible, &mut self.pending);
+        self.pending.clear();
         Ok(())
     }
 
     pub(super) fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
-        // Pending IDs also cover a partially written frame.
-        for area in self
+        // An interrupted frame can have uploaded pixels without placing them.
+        for p in self
             .visible
             .iter()
-            .map(|(area, _)| *area)
-            .chain(self.pending.iter().map(|(area, _)| *area))
+            .chain(&self.pending)
+            .filter(|p| p.id.placement == 1)
         {
-            delete(out, area)?;
+            write!(out, "\x1b_Ga=d,d=I,i={},q=2\x1b\\", p.id.image)?;
         }
         self.visible.clear();
         self.pending.clear();

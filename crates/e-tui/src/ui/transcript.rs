@@ -724,7 +724,7 @@ fn markdown_block_lines<'a>(
                                 line.clone(),
                             )],
                             area_width,
-                            cache.picture_height,
+                            cache,
                             0,
                         ))
                     }
@@ -764,13 +764,21 @@ fn centered_notice_lines(text: &str, state: &TuiApp, width: usize) -> Vec<Layout
 fn picture_rows(
     pictures: Vec<(crate::transcript_images::ImageSource, Line<'static>)>,
     width: usize,
-    height: u16,
+    cache: &crate::cache::TranscriptRenderCache,
     indent: u16,
 ) -> Vec<LayoutLine> {
     use crate::transcript_images::{collage, PictureTile};
 
     let width = u16::try_from(width).unwrap_or(u16::MAX);
-    let tiles = collage(width, height, pictures.len());
+    let height = cache.picture_height;
+    let single_max_rows = (pictures.len() == 1).then_some(height);
+    let mut tiles = collage(width, height, pictures.len());
+    if let ([tile], [(source, _)]) = (tiles.as_mut_slice(), pictures.as_slice()) {
+        tile.height = cache
+            .picture_layout
+            .as_ref()
+            .map_or(1, |layout| layout.rows(source, tile.width, height));
+    }
     let mut rows = vec![
         LayoutLine::from(Line::default());
         usize::from(tiles.iter().map(|tile| tile.bottom()).max().unwrap_or(0))
@@ -785,7 +793,11 @@ fn picture_rows(
             .extend(crate::wrap::ellipsize_line(label, usize::from(rect.width)).spans);
         row.copy.content.end = row.line.width();
         rect.y = 0;
-        row.pictures.push(PictureTile { source, rect });
+        row.pictures.push(PictureTile {
+            source,
+            rect,
+            single_max_rows,
+        });
     }
     rows
 }
@@ -806,7 +818,12 @@ fn display_item_lines(item: &DisplayItem, state: &TuiApp, area_width: usize) -> 
                         (source.clone(), Line::styled(filename.to_owned(), style))
                     })
                     .collect();
-                lines.extend(picture_rows(pictures, area_width, height, 2));
+                lines.extend(picture_rows(
+                    pictures,
+                    area_width,
+                    &state.render.transcript_cache,
+                    2,
+                ));
             }
             lines
         }

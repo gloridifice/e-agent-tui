@@ -13,25 +13,29 @@ use ratatui_image::protocol::{sixel::Sixel, Protocol};
 use tokio::sync::mpsc as async_channel;
 
 use super::{apply_sixel_matte, Encoded, ImageBackground, KittyImage};
-use crate::transcript_images::{ImageSource, PathKind};
+use crate::transcript_images::{fitted_rows, ImageSource, PathKind, SourceSizes};
 
 pub(crate) type ImageLoader = fn(workspace: &str, path: &str, markdown: bool) -> Option<Vec<u8>>;
 pub(crate) const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SOURCE_PIXELS: u64 = 8 * 1024 * 1024;
 const MAX_SOURCE_EDGE: u32 = 8192;
-const MAX_KITTY_PIXELS: u32 = 16 * 1024;
+const MAX_GALLERY_PIXELS: u32 = 16 * 1024;
+const MAX_SINGLE_PIXELS: u32 = 512 * 1024;
 const MAX_SIXEL_PIXELS: u32 = 128 * 1024;
-const MAX_KITTY_PAYLOAD: usize = 96 * 1024;
+// Raw RGBA, base64-encoded by the Kitty transport.
+const MAX_KITTY_PAYLOAD: usize = (MAX_SINGLE_PIXELS as usize * 4).div_ceil(3) * 4;
 const MAX_SIXEL_PAYLOAD: usize = 24 * 1024;
 pub(super) const FRAME_BYTES: usize = 12 * MAX_SIXEL_PAYLOAD;
 pub(super) const MAX_VISIBLE: usize = 12;
-const CACHE_BYTES: usize = 4 * 1024 * 1024;
+const CACHE_BYTES: usize = MAX_VISIBLE * MAX_KITTY_PAYLOAD;
 const CACHE_ENTRIES: usize = 48;
 const QUEUE_SIZE: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Key {
     pub source: ImageSource,
+    pub single: bool,
+    pub double_density: bool,
     pub columns: u16,
     pub rows: u16,
     pub width: u32,
@@ -44,9 +48,15 @@ struct Request {
     active: Arc<AtomicBool>,
 }
 
+struct Prepared {
+    encoded: Encoded,
+    rows: u16,
+    source_size: (u32, u32),
+}
+
 struct Result {
     request: Request,
-    payload: Option<Encoded>,
+    payload: Option<Prepared>,
 }
 
 pub(super) struct Pictures {
@@ -54,7 +64,8 @@ pub(super) struct Pictures {
     results: async_channel::Receiver<Result>,
     pending: HashMap<Key, Arc<AtomicBool>>,
     wanted: HashSet<Key>,
-    cache: VecDeque<(Key, Option<Encoded>)>,
+    cache: VecDeque<(Key, Option<Prepared>)>,
+    pub(super) sizes: SourceSizes,
     bytes: usize,
 }
 
@@ -87,16 +98,18 @@ impl Pictures {
             pending: HashMap::new(),
             wanted: HashSet::new(),
             cache: VecDeque::new(),
+            sizes: Arc::default(),
             bytes: 0,
         })
     }
 
-    pub(super) fn get(&mut self, key: Key) -> Option<&Encoded> {
+    pub(super) fn get(&mut self, key: Key, visible_rows: u16) -> Option<&Encoded> {
         self.wanted.insert(key.clone());
         if let Some(index) = self.cache.iter().position(|(stored, _)| *stored == key) {
             let entry = self.cache.remove(index)?;
             self.cache.push_back(entry);
-            return self.cache.back()?.1.as_ref();
+            let prepared = self.cache.back()?.1.as_ref()?;
+            return (prepared.rows == visible_rows).then_some(&prepared.encoded);
         }
         if !self.pending.contains_key(&key) {
             let active = Arc::new(AtomicBool::new(true));
@@ -142,11 +155,35 @@ impl Pictures {
             return;
         }
         self.pending.remove(&key);
-        self.bytes += result.payload.as_ref().map_or(0, Encoded::bytes);
+        if let Some(prepared) = &result.payload {
+            self.bytes += prepared.encoded.bytes();
+            if key.single
+                && !self
+                    .sizes
+                    .iter()
+                    .any(|(s, size)| s == &key.source && *size == prepared.source_size)
+            {
+                let sizes = Arc::make_mut(&mut self.sizes);
+                sizes.retain(|(s, _)| s != &key.source);
+                sizes.push_back((key.source.clone(), prepared.source_size));
+                let evicted = (sizes.len() > CACHE_ENTRIES * 4)
+                    .then(|| sizes.pop_front())
+                    .flatten();
+                self.cache.retain(|(k, p)| {
+                    let obsolete = k.single
+                        && (k.source == key.source
+                            || evicted.as_ref().is_some_and(|(s, _)| *s == k.source));
+                    if obsolete {
+                        self.bytes -= p.as_ref().map_or(0, |p| p.encoded.bytes());
+                    }
+                    !obsolete
+                });
+            }
+        }
         self.cache.push_back((key, result.payload));
         while self.cache.len() > CACHE_ENTRIES || self.bytes > CACHE_BYTES {
             if let Some((_, payload)) = self.cache.pop_front() {
-                self.bytes -= payload.as_ref().map_or(0, Encoded::bytes);
+                self.bytes -= payload.as_ref().map_or(0, |p| p.encoded.bytes());
             }
         }
     }
@@ -158,7 +195,7 @@ impl Drop for Pictures {
     }
 }
 
-fn prepare(key: &Key, load: ImageLoader) -> Option<Encoded> {
+fn prepare(key: &Key, load: ImageLoader) -> Option<Prepared> {
     let reference = &key.source.reference;
     let bytes = load(
         &key.source.workspace,
@@ -192,23 +229,49 @@ fn prepare(key: &Key, load: ImageLoader) -> Option<Encoded> {
     if let Some(orientation) = orientation {
         source.apply_orientation(orientation);
     }
+    let source_size = (source.width(), source.height());
+    let rows = if key.single {
+        fitted_rows(source_size, key.width, key.height, key.rows)
+    } else {
+        key.rows
+    };
+    let height = (f64::from(key.height) * f64::from(rows) / f64::from(key.rows))
+        .round()
+        .max(1.0) as u32;
     let canvas_size = match key.background {
-        ImageBackground::Transparent => bounded_canvas(key.width, key.height, MAX_KITTY_PIXELS),
+        ImageBackground::Transparent => {
+            let density = if key.single && key.double_density {
+                (f64::from(source.width()) / f64::from(key.width))
+                    .max(f64::from(source.height()) / f64::from(height))
+                    .clamp(1.0, 2.0)
+            } else {
+                1.0
+            };
+            bounded_canvas(
+                (f64::from(key.width) * density).round() as u32,
+                (f64::from(height) * density).round() as u32,
+                if key.single {
+                    MAX_SINGLE_PIXELS
+                } else {
+                    MAX_GALLERY_PIXELS
+                },
+            )
+        }
         ImageBackground::Matte(_) => {
-            if u64::from(key.width) * u64::from(key.height) > u64::from(MAX_SIXEL_PIXELS) {
+            if u64::from(key.width) * u64::from(height) > u64::from(MAX_SIXEL_PIXELS) {
                 return None;
             }
-            (key.width, key.height)
+            (key.width, height)
         }
     };
-    let mut pixels = fit(source, (key.width, key.height), canvas_size);
+    let mut pixels = fit(source, (key.width, height), canvas_size);
     let payload = match key.background {
         ImageBackground::Transparent => Encoded::Kitty(KittyImage::new(pixels)),
         ImageBackground::Matte(matte) => {
             apply_sixel_matte(&mut pixels, matte);
             let sixel = Sixel::new(
                 DynamicImage::ImageRgba8(pixels),
-                Size::new(key.columns, key.rows),
+                Size::new(key.columns, rows),
                 false,
             )
             .ok()?;
@@ -219,7 +282,11 @@ fn prepare(key: &Key, load: ImageLoader) -> Option<Encoded> {
         ImageBackground::Transparent => MAX_KITTY_PAYLOAD,
         ImageBackground::Matte(_) => MAX_SIXEL_PAYLOAD,
     };
-    (payload.bytes() <= limit).then_some(payload)
+    (payload.bytes() <= limit).then_some(Prepared {
+        encoded: payload,
+        rows,
+        source_size,
+    })
 }
 
 fn bounded_canvas(width: u32, height: u32, max: u32) -> (u32, u32) {
@@ -247,7 +314,7 @@ fn fit(
         source.into_rgba8()
     } else {
         source
-            .resize_exact(w, h, imageops::FilterType::Triangle)
+            .resize_exact(w, h, imageops::FilterType::Lanczos3)
             .into_rgba8()
     };
     let mut canvas = RgbaImage::new(width, height);

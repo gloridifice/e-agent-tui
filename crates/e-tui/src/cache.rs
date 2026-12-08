@@ -67,6 +67,7 @@ pub struct TranscriptRenderCache {
     pub(crate) math_images: BTreeMap<usize, crate::math_graphics::MathImage>,
     pub(crate) pictures: BTreeMap<usize, Vec<crate::transcript_images::PictureTile>>,
     pub(crate) picture_height: u16,
+    pub(crate) picture_layout: Option<crate::transcript_images::PictureLayout>,
     pub(crate) picture_workspace: Option<std::sync::Arc<str>>,
     pub valid: bool,
     pub tail_dirty: bool,

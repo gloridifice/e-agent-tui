@@ -84,6 +84,50 @@ pub(crate) fn local_target(path: &str) -> bool {
 pub(crate) struct PictureTile {
     pub source: ImageSource,
     pub rect: Rect,
+    pub single_max_rows: Option<u16>,
+}
+
+pub(crate) type SourceSizes = Arc<std::collections::VecDeque<(ImageSource, (u32, u32))>>;
+
+#[derive(Clone, Debug)]
+pub(crate) struct PictureLayout {
+    pub cell_width: u16,
+    pub cell_height: f64,
+    pub sizes: SourceSizes,
+}
+
+impl PartialEq for PictureLayout {
+    fn eq(&self, other: &Self) -> bool {
+        self.cell_width == other.cell_width
+            && self.cell_height == other.cell_height
+            && Arc::ptr_eq(&self.sizes, &other.sizes)
+    }
+}
+
+impl PictureLayout {
+    pub fn rows(&self, source: &ImageSource, columns: u16, max_rows: u16) -> u16 {
+        self.sizes
+            .iter()
+            .find(|(key, _)| key == source)
+            .map_or(1, |(_, size)| {
+                fitted_rows(
+                    *size,
+                    u32::from(columns) * u32::from(self.cell_width),
+                    (self.cell_height * f64::from(max_rows)).round() as u32,
+                    max_rows,
+                )
+            })
+    }
+}
+
+pub(crate) fn fitted_rows(
+    (w, h): (u32, u32),
+    width: u32,
+    canvas_height: u32,
+    max_rows: u16,
+) -> u16 {
+    let height = f64::from(width.min(w)) * f64::from(h) / f64::from(w);
+    ((height * f64::from(max_rows) / f64::from(canvas_height)).ceil() as u16).clamp(1, max_rows)
 }
 
 pub(crate) fn collage(width: u16, max_height: u16, count: usize) -> Vec<Rect> {

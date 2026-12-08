@@ -4,7 +4,7 @@ mod kitty;
 mod pictures;
 mod raster;
 
-use crate::transcript_images::ImageSource;
+use crate::transcript_images::{ImageSource, PictureLayout};
 use pictures::Pictures;
 pub(crate) use pictures::{ImageLoader, MAX_SOURCE_BYTES};
 
@@ -65,7 +65,7 @@ const MAX_PLACEMENTS: usize = 64;
 #[derive(Default)]
 struct Offers {
     placements: Vec<Placement>,
-    pictures: bool,
+    pictures: Option<PictureLayout>,
     picture_count: usize,
 }
 
@@ -76,10 +76,14 @@ thread_local! {
 pub(crate) struct FrameImages;
 
 impl FrameImages {
-    pub(crate) fn begin(enabled: bool, pictures: bool) -> Self {
+    pub(crate) fn begin(graphics: Option<&TerminalGraphics>) -> Self {
         FRAME.with(|frame| {
-            *frame.borrow_mut() = enabled.then(|| Offers {
-                pictures,
+            *frame.borrow_mut() = graphics.map(|graphics| Offers {
+                pictures: graphics.pictures.as_ref().map(|pictures| PictureLayout {
+                    cell_width: graphics.font.width,
+                    cell_height: graphics.cell_height(),
+                    sizes: pictures.sizes.clone(),
+                }),
                 ..Offers::default()
             });
         });
@@ -99,7 +103,7 @@ impl Drop for FrameImages {
 
 enum Graphic {
     Math(MathImage),
-    Picture(ImageSource),
+    Picture(ImageSource, Option<u16>),
 }
 
 pub(crate) struct Placement {
@@ -111,16 +115,25 @@ pub(crate) fn enabled() -> bool {
     FRAME.with(|frame| frame.borrow().is_some())
 }
 
-pub(crate) fn pictures_enabled() -> bool {
-    FRAME.with(|frame| frame.borrow().as_ref().is_some_and(|frame| frame.pictures))
+pub(crate) fn picture_layout() -> Option<PictureLayout> {
+    FRAME.with(|frame| frame.borrow().as_ref()?.pictures.clone())
 }
 
 pub(crate) fn offer(image: &MathImage, area: Rect, buffer: &Buffer) {
     offer_graphic(Graphic::Math(image.clone()), area, buffer);
 }
 
-pub(crate) fn offer_picture(source: &ImageSource, area: Rect, buffer: &Buffer) {
-    offer_graphic(Graphic::Picture(source.clone()), area, buffer);
+pub(crate) fn offer_picture(
+    source: &ImageSource,
+    single_max_rows: Option<u16>,
+    area: Rect,
+    buffer: &Buffer,
+) {
+    offer_graphic(
+        Graphic::Picture(source.clone(), single_max_rows),
+        area,
+        buffer,
+    );
 }
 
 fn offer_graphic(graphic: Graphic, area: Rect, buffer: &Buffer) {
@@ -135,8 +148,8 @@ fn offer_graphic(graphic: Graphic, area: Rect, buffer: &Buffer) {
         else {
             return;
         };
-        if matches!(graphic, Graphic::Picture(_)) {
-            if !frame.pictures || frame.picture_count == pictures::MAX_VISIBLE {
+        if matches!(graphic, Graphic::Picture(..)) {
+            if frame.pictures.is_none() || frame.picture_count == pictures::MAX_VISIBLE {
                 return;
             }
             frame.picture_count += 1;
@@ -228,10 +241,6 @@ impl TerminalGraphics {
         }
     }
 
-    pub(crate) fn pictures_enabled(&self) -> bool {
-        self.pictures.is_some()
-    }
-
     pub(crate) fn metrics(&self) -> (ProtocolType, FontSize) {
         (self.protocol, self.font)
     }
@@ -287,7 +296,6 @@ impl TerminalGraphics {
 
     pub(crate) fn paint(&mut self, placements: Vec<Placement>, buffer: &mut Buffer) {
         let cell_height = self.cell_height();
-        let viewport = buffer.area;
         let mut new = 0;
         let mut wire_budget = pictures::FRAME_BYTES;
         self.pictures_deferred = false;
@@ -317,29 +325,28 @@ impl TerminalGraphics {
             };
             let image = match &placement.graphic {
                 Graphic::Math(image) => image,
-                Graphic::Picture(source) => {
+                Graphic::Picture(source, single_max_rows) => {
                     let Some(pictures) = &mut self.pictures else {
                         continue;
                     };
+                    let rows = single_max_rows.unwrap_or(area.height);
                     let key = pictures::Key {
                         source: source.clone(),
                         columns: area.width,
-                        rows: area.height,
+                        rows,
+                        single: single_max_rows.is_some(),
+                        double_density: self.kitty_in_herdr,
                         width: u32::from(self.font.width) * u32::from(area.width),
-                        height: (cell_height * f64::from(area.height)).round() as u32,
+                        height: (cell_height * f64::from(rows)).round() as u32,
                         background,
                     };
-                    if let Some(payload) = pictures.get(key) {
+                    if let Some(payload) = pictures.get(key, area.height) {
                         let bytes = match payload {
-                            Encoded::Kitty(image)
-                                if !self.kitty.needs_upload(area, image, viewport) =>
-                            {
-                                0
-                            }
+                            Encoded::Kitty(image) => self.kitty.upload_bytes(image),
                             _ => payload.bytes(),
                         };
-                        if bytes <= wire_budget {
-                            wire_budget -= bytes;
+                        if bytes <= wire_budget || wire_budget == pictures::FRAME_BYTES {
+                            wire_budget = wire_budget.saturating_sub(bytes);
                             paint_encoded(&mut self.kitty, payload, area, buffer);
                         } else {
                             self.pictures_deferred = true;
@@ -476,7 +483,7 @@ mod tests {
     use crate::transcript_images::{ImageReference, PathKind};
 
     fn fixture(_: &str, _: &str, _: bool) -> Option<Vec<u8>> {
-        let pixels = RgbaImage::from_pixel(20, 10, image::Rgba([220, 120, 40, 255]));
+        let pixels = RgbaImage::from_pixel(768, 144, image::Rgba([220, 120, 40, 255]));
         let mut bytes = std::io::Cursor::new(Vec::new());
         DynamicImage::ImageRgba8(pixels)
             .write_to(&mut bytes, image::ImageFormat::Png)
@@ -487,43 +494,55 @@ mod tests {
     #[tokio::test]
     async fn transcript_images_only_upload_the_current_request_and_delete_its_placement() {
         let mut graphics = TerminalGraphics::new(ProtocolType::Kitty, FontSize::new(8, 16), None);
+        graphics.kitty_in_herdr = false;
         graphics.enable_pictures(fixture);
-        let viewport = Rect::new(0, 0, 40, 20);
-        let area = Rect::new(2, 3, 16, 4);
+        let viewport = Rect::new(0, 0, 96, 20);
+        let area = Rect::new(2, 3, 48, 5);
         let picture = || ImageSource {
             workspace: Arc::from("workspace"),
             reference: ImageReference::new("same.png", PathKind::Markdown),
         };
         let old = picture();
         let new = picture();
-        let render = |graphics: &mut TerminalGraphics, source: Option<&ImageSource>| {
+        let render = |graphics: &mut TerminalGraphics, source: Option<&ImageSource>, area: Rect| {
             let mut buffer = Buffer::empty(viewport);
             buffer[(area.x, area.y)].set_symbol("fallback");
-            let offers = FrameImages::begin(true, true);
+            let offers = FrameImages::begin(Some(graphics));
             if let Some(source) = source {
-                offer_picture(source, area, &buffer);
+                let mut rect = area;
+                rect.height = picture_layout().unwrap().rows(source, area.width, 12);
+                offer_picture(source, Some(12), rect, &buffer);
             }
             graphics.paint(offers.take(), &mut buffer);
             let mut wire = Vec::new();
             graphics.submit(&mut wire, viewport).unwrap();
             (buffer[(area.x, area.y)].symbol().to_owned(), wire)
         };
-        assert_eq!(render(&mut graphics, Some(&old)).0, "fallback");
-        assert!(render(&mut graphics, None).1.is_empty());
-        assert!(render(&mut graphics, Some(&new)).1.is_empty());
+        assert_eq!(render(&mut graphics, Some(&old), area).0, "fallback");
+        assert!(render(&mut graphics, None, area).1.is_empty());
+        assert!(render(&mut graphics, Some(&new), area).1.is_empty());
         let timeout = std::time::Duration::from_secs(3);
         tokio::time::timeout(timeout, graphics.picture_completed())
             .await
             .unwrap();
-        assert!(render(&mut graphics, Some(&new)).1.is_empty());
+        assert!(render(&mut graphics, Some(&new), area).1.is_empty());
         tokio::time::timeout(timeout, graphics.picture_completed())
             .await
             .unwrap();
-        let (text, wire) = render(&mut graphics, Some(&new));
+        let (text, wire) = render(&mut graphics, Some(&new), area);
         assert_eq!(text, " ");
-        assert!(String::from_utf8_lossy(&wire).contains("a=T,t=d,f=32"));
-        assert!(render(&mut graphics, Some(&new)).1.is_empty());
-        let (text, wire) = render(&mut graphics, None);
+        let upload = String::from_utf8_lossy(&wire);
+        assert!(upload.contains("s=384,v=80") && upload.contains("c=48,r=5"));
+        let scrolled = Rect {
+            y: area.y - 1,
+            ..area
+        };
+        let (text, wire) = render(&mut graphics, Some(&new), scrolled);
+        assert_eq!(text, " ");
+        let moved = String::from_utf8_lossy(&wire);
+        assert!(moved.contains("a=p") && !moved.contains("m=0;") && !moved.contains("a=d"));
+        assert!(render(&mut graphics, Some(&new), scrolled).1.is_empty());
+        let (text, wire) = render(&mut graphics, None, scrolled);
         assert_eq!(text, "fallback");
         assert!(String::from_utf8_lossy(&wire).contains("a=d,d=I"));
     }
@@ -544,9 +563,9 @@ mod tests {
         let area = Rect::new(2, 2, 12, 4);
         let render = |graphics: &mut TerminalGraphics, visible| {
             let mut buffer = Buffer::empty(viewport);
-            let offers = FrameImages::begin(true, true);
+            let offers = FrameImages::begin(Some(graphics));
             if visible {
-                offer_picture(&source, area, &buffer);
+                offer_picture(&source, None, area, &buffer);
             }
             graphics.paint(offers.take(), &mut buffer);
             buffer

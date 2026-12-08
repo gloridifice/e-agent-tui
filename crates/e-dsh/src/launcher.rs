@@ -117,6 +117,7 @@ impl LauncherClock for SystemLauncherClock {
 pub struct ProductionLauncherPorts {
     locks: FileLockStore,
     clock: SystemLauncherClock,
+    full_access: bool,
 }
 
 impl LauncherPorts for ProductionLauncherPorts {
@@ -129,7 +130,7 @@ impl LauncherPorts for ProductionLauncherPorts {
     }
 
     fn spawn(&mut self, argv: &[String]) -> std::io::Result<Self::Process> {
-        spawn_dsh(argv).map(StdProcessHandle::new)
+        spawn_dsh(argv, self.full_access).map(StdProcessHandle::new)
     }
 
     fn terminate_pid(&mut self, pid: u32) -> bool {
@@ -185,15 +186,22 @@ pub fn probe(url: &str) -> bool {
 
 /// Spawn the dsh command. On Windows the `dsh`/`npx` shims are `.cmd`
 /// files, which need `cmd /C` to be created as a child process.
-#[cfg(windows)]
-fn spawn_dsh(argv: &[String]) -> std::io::Result<Child> {
-    Command::new("cmd").arg("/C").args(argv).spawn()
-}
-
-#[cfg(not(windows))]
-fn spawn_dsh(argv: &[String]) -> std::io::Result<Child> {
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..]);
+fn spawn_dsh(argv: &[String], full_access: bool) -> std::io::Result<Child> {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/C").args(argv);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
+        cmd
+    };
+    if full_access && std::env::var_os("DSH_PERMISSION_MODE").is_none() {
+        cmd.env("DSH_PERMISSION_MODE", "danger-full-access");
+    }
     cmd.spawn()
 }
 
@@ -599,7 +607,19 @@ impl<P: LauncherPorts> LauncherCoordinator<P> {
 
 /// Ensure a bridge is available using production launcher adapters.
 pub fn acquire(url: &str, dsh_home: &Path) -> Result<DshSession, LauncherError> {
-    LauncherCoordinator::new(ProductionLauncherPorts::default()).acquire(url, dsh_home)
+    acquire_with_access(url, dsh_home, false)
+}
+
+pub(crate) fn acquire_with_access(
+    url: &str,
+    dsh_home: &Path,
+    full_access: bool,
+) -> Result<DshSession, LauncherError> {
+    let ports = ProductionLauncherPorts {
+        full_access,
+        ..ProductionLauncherPorts::default()
+    };
+    LauncherCoordinator::new(ports).acquire(url, dsh_home)
 }
 
 /// Release production launcher bookkeeping.

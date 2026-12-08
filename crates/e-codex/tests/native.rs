@@ -276,8 +276,9 @@ async fn lifecycle() {
 }
 
 async fn parent_context() {
-    for resume in [false, true] {
+    for source in [None, Some("saved"), Some("restricted")] {
         let mut request = launch();
+        request.policy = LaunchPolicy::FullAccess;
         request.host_mcp = Some(host_mcp());
         request.system_guidance = vec!["é".repeat(2_000), "Second instruction".into()];
         request.initial_route = Some(ModelSelection {
@@ -285,14 +286,22 @@ async fn parent_context() {
             model: "fixture-parent".into(),
             reasoning_effort: None,
         });
-        if resume {
+        if let Some(source) = source {
             request.continuation = Some(NativeContinuation {
                 backend: BackendId::Codex,
-                source_id: "saved".into(),
-                resume_ref: "saved".into(),
+                source_id: source.into(),
+                resume_ref: source.into(),
             });
         }
         let mut runtime = factory().open(request).unwrap();
+        if source == Some("restricted") {
+            let event = next(&mut runtime).await;
+            assert!(matches!(&event.kind, RuntimeEventKind::Error(error)
+                if error.kind == RuntimeErrorKind::Rejected
+                    && error.message.contains("did not confirm full access")));
+            assert!(runtime.shutdown().await.is_err());
+            continue;
+        }
         until(&mut runtime, |e| {
             matches!(e.kind, RuntimeEventKind::Ready(_))
         })
@@ -516,7 +525,17 @@ fn server() {
                 if thread == "wrong-after" {
                     response["thread"]["cwd"] = json!(format!("{cwd}/wrong"));
                 }
-                if let Some(sandbox) = p["sandbox"].as_str() {
+                if p["model"] == "fixture-parent" {
+                    assert_eq!(p["sandbox"], "danger-full-access");
+                    assert_eq!(p["approvalPolicy"], "never");
+                    assert!(p.get("ephemeral").is_none());
+                    response["approvalPolicy"] = json!("never");
+                    response["sandbox"] = if thread == "restricted" {
+                        json!({"type":"readOnly"})
+                    } else {
+                        json!({"type":"dangerFullAccess"})
+                    };
+                } else if let Some(sandbox) = p["sandbox"].as_str() {
                     assert_eq!(p["approvalPolicy"], "never");
                     assert_eq!(p["ephemeral"], true);
                     child = Some(sandbox.to_owned());

@@ -270,7 +270,7 @@ impl Conversation {
         plan: LaunchPlan,
         seed: Option<SideSessionSeed>,
     ) -> anyhow::Result<Candidate> {
-        use e_runtime::{LaunchRequest, RuntimeFactory};
+        use e_runtime::{LaunchPolicy, LaunchRequest, RuntimeFactory};
         let backend = plan.backend;
         let binding = plan.binding;
         let mut model_aliases = None;
@@ -353,7 +353,7 @@ impl Conversation {
                     cwd: self.local().cwd.clone(),
                     continuation: None,
                     initial_route: plan.route.clone(),
-                    policy: Default::default(),
+                    policy: LaunchPolicy::FullAccess,
                     host_tools: Vec::new(),
                     host_mcp: None,
                     system_guidance: Vec::new(),
@@ -363,6 +363,7 @@ impl Conversation {
                 binding,
                 continuation,
                 plan.route.clone(),
+                LaunchPolicy::FullAccess,
                 bridge.as_ref().map(delegation::Bridge::host_mcp),
                 system_guidance,
             )?),

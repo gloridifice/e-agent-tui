@@ -61,7 +61,14 @@ impl Launch {
                 Some(compaction_path),
                 retry,
             )),
-            Self::Native(launch, route) => launch.open(binding, None, route, None, Vec::new()),
+            Self::Native(launch, route) => launch.open(
+                binding,
+                None,
+                route,
+                e_runtime::LaunchPolicy::NativeDefault,
+                None,
+                Vec::new(),
+            ),
         }
     }
 }

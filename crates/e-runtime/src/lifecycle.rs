@@ -100,6 +100,7 @@ impl fmt::Debug for NativeContinuation {
 pub enum LaunchPolicy {
     #[default]
     NativeDefault,
+    FullAccess,
     ConstrainedChild {
         requested: LaunchBoundary,
         parent: LaunchBoundary,

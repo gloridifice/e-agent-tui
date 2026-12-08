@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::{bail, Context};
-use e_runtime::{BackendId, Binding, LaunchRequest, RuntimeHandle};
+use e_runtime::{BackendId, Binding, LaunchPolicy, LaunchRequest, RuntimeHandle};
 
 #[derive(Clone)]
 pub(crate) struct NativeLaunch {
@@ -114,6 +114,7 @@ impl NativeLaunch {
         binding: Binding,
         continuation: Option<e_runtime::NativeContinuation>,
         initial_route: Option<e_runtime::agent::ModelSelection>,
+        policy: LaunchPolicy,
         host_mcp: Option<e_runtime::HostMcpServer>,
         system_guidance: Vec<String>,
     ) -> anyhow::Result<RuntimeHandle> {
@@ -147,7 +148,7 @@ impl NativeLaunch {
             cwd: self.cwd,
             continuation,
             initial_route,
-            policy: Default::default(),
+            policy,
             host_tools: Vec::new(),
             host_mcp,
             system_guidance,

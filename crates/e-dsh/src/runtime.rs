@@ -11,9 +11,9 @@ use std::{
 
 use e_runtime::{
     agent::{CatalogEvent, InteractionEvent, SessionEvent, TimelineEvent},
-    spawn_runtime, AgentEvent, BackendId, Capabilities, LaunchRequest, RuntimeCommand,
-    RuntimeEndpoint, RuntimeError, RuntimeErrorKind, RuntimeEventKind, RuntimeFactory,
-    RuntimeHandle, Support,
+    spawn_runtime, AgentEvent, BackendId, Capabilities, LaunchPolicy, LaunchRequest,
+    RuntimeCommand, RuntimeEndpoint, RuntimeError, RuntimeErrorKind, RuntimeEventKind,
+    RuntimeFactory, RuntimeHandle, Support,
 };
 
 use crate::{
@@ -99,7 +99,7 @@ impl RuntimeFactory for DshFactory {
                 ))
             }
         };
-        if launch.policy != e_runtime::LaunchPolicy::NativeDefault {
+        if matches!(launch.policy, LaunchPolicy::ConstrainedChild { .. }) {
             return Err(RuntimeError::new(
                 RuntimeErrorKind::Unsupported,
                 "DSH cannot enforce a constrained child policy",
@@ -111,6 +111,7 @@ impl RuntimeFactory for DshFactory {
                 "DSH does not support an initial route or host tools at launch",
             ));
         }
+        let full_access = launch.policy == LaunchPolicy::FullAccess;
         let url = self.url.clone();
         let mode = resume.is_none().then(|| self.default_mode.clone());
         let max_frame_bytes = self.max_frame_bytes;
@@ -124,7 +125,8 @@ impl RuntimeFactory for DshFactory {
                 setup::require_ready(&home).map_err(|error| {
                     RuntimeError::new(RuntimeErrorKind::Rejected, error.to_string())
                 })?;
-                let native = launcher::acquire(&startup_url, &home).map_err(transport)?;
+                let native = launcher::acquire_with_access(&startup_url, &home, full_access)
+                    .map_err(transport)?;
                 let service = Service { native, closed };
                 let token = read_token(&home);
                 Ok::<_, RuntimeError>((service, token))

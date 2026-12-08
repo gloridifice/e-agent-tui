@@ -135,10 +135,17 @@ pub(crate) struct Transport {
 }
 
 impl Transport {
-    pub(crate) fn spawn(program: &Path, cwd: &Path) -> Result<Self, RuntimeError> {
+    pub(crate) fn spawn(
+        program: &Path,
+        cwd: &Path,
+        full_access: bool,
+    ) -> Result<Self, RuntimeError> {
         let mut cmd = Command::new(program);
-        cmd.arg("acp")
-            .current_dir(cwd)
+        cmd.arg("acp");
+        if full_access {
+            cmd.arg("--dangerously-skip-permissions");
+        }
+        cmd.current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

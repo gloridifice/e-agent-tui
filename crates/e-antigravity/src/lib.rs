@@ -131,7 +131,7 @@ impl RuntimeFactory for AntigravityFactory {
                 ));
             }
         }
-        if launch.policy != LaunchPolicy::NativeDefault {
+        if matches!(launch.policy, LaunchPolicy::ConstrainedChild { .. }) {
             return Err(error(
                 RuntimeErrorKind::Unsupported,
                 "Antigravity cannot enforce a scoped launch policy",

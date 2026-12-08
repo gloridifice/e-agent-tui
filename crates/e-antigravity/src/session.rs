@@ -168,7 +168,8 @@ pub(crate) async fn run(
                 "Native agy executable not found; configure an absolute executable path",
             )
         })?;
-    let mut transport = Transport::spawn(&executable, &launch.cwd)?;
+    let full_access = launch.policy == e_runtime::LaunchPolicy::FullAccess;
+    let mut transport = Transport::spawn(&executable, &launch.cwd, full_access)?;
     let mut shutdown = endpoint.shutdown.clone();
     let setup = tokio::select! {
         biased;

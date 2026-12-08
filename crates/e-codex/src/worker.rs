@@ -225,7 +225,10 @@ impl Actor {
     }
 
     async fn start(&mut self, wire: &mut Wire, launch: &LaunchRequest) -> Result<(), RuntimeError> {
-        let additional_context = matches!(launch.policy, e_runtime::LaunchPolicy::NativeDefault)
+        use e_runtime::LaunchPolicy;
+
+        let full_access = launch.policy == LaunchPolicy::FullAccess;
+        let additional_context = !matches!(launch.policy, LaunchPolicy::ConstrainedChild { .. })
             && !launch.system_guidance.is_empty();
         wire.initialize(additional_context).await?;
         let cwd = launch.cwd.to_str().ok_or_else(|| {
@@ -236,6 +239,10 @@ impl Actor {
         if let Some(policy) = &self.child_policy {
             policy.configure_thread(&mut params);
         } else {
+            if full_access {
+                params["sandbox"] = json!("danger-full-access");
+                params["approvalPolicy"] = json!("never");
+            }
             self.system_guidance.clone_from(&launch.system_guidance);
             if let Some(mcp) = &launch.host_mcp {
                 params["config"]["agents.enabled"] = json!(false);
@@ -291,6 +298,14 @@ impl Actor {
         })?;
         if let Some(policy) = &self.child_policy {
             policy.confirm_thread(&reply)?;
+        } else if full_access
+            && (reply["sandbox"]["type"] != "dangerFullAccess"
+                || reply["approvalPolicy"] != "never")
+        {
+            return Err(RuntimeError::new(
+                Rejected,
+                "Codex did not confirm full access and no approval prompts",
+            ));
         }
         let reply: ThreadReply = decode_value(reply)?;
         if launch

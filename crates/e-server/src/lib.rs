@@ -2,6 +2,9 @@
 
 pub mod artifacts;
 mod backends;
+mod background_process;
+#[doc(hidden)]
+pub mod cli;
 #[doc(hidden)]
 pub mod delegation;
 pub mod history;

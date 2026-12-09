@@ -22,28 +22,22 @@ npm install --global @earendil-works/pi-coding-agent
 
 The Pi runtime must expose `queue_update`, `clear_queue`, and prompt admission acknowledgments (the 0.85.0 RPC contract). ASAP cancellation uses Pi's whole backend queue clear; see [prompt queues](../specs/interaction-and-sessions.md#prompt-queues) for the interaction semantics.
 
-## Install from a checkout
+## Install with Cargo
 
-From the repository root, use `cargo dev` and `cargo dev-server` to install or upgrade both executables together. The aliases run `cargo install --path crates/e-agent --locked` and `cargo install --path crates/e-server --locked`, respectively.
+`cargo install e-agent --locked` installs both `e` and `e-server` from crates.io. To install or upgrade both from a checkout, run `cargo dev` from the repository root. It is an alias for `cargo install --path crates/e-agent --locked`.
 
-```powershell
-cargo dev
-cargo dev-server
-e
-e dsh setup
-e --agent dsh
-```
+Before upgrading, close `e` and stop any running `e-server`. If `cargo install --list` shows `e-server` as a separately installed package, run `cargo uninstall e-server` first to avoid a binary name conflict.
 
 See [DSH integration](dsh-integration.md) before changing or deploying the bridge.
 
 ## Build and run
 
-The workspace default is `e-agent`, which produces `e`. Build both product binaries (`e` and `e-server`, with `.exe` on Windows) by selecting both packages explicitly.
+The workspace default is `e-agent`. `cargo run` launches `e`; building the package produces both product binaries (`e` and `e-server`, with `.exe` on Windows).
 
 ```powershell
 cargo run                 # Pi by default
 cargo run -- --agent dsh
-cargo build --release -p e-agent -p e-server
+cargo build --release -p e-agent --bins
 cargo build --release --features tracy
 cargo build --release --no-default-features # omit GPU highlighting; keep grammar-based highlighting
 ```
@@ -74,8 +68,8 @@ Inside a Herdr pane, `e` in Pi mode reports idle, working, and waiting-for-input
 
 Cargo uses the official crates.io registry. Add dependencies to the owning package manifest:
 
-- Native backends and server executable: `crates/e-server/Cargo.toml`
-- Application composition and effects: `crates/e-agent/Cargo.toml`
+- Native backends and session service: `crates/e-server/Cargo.toml`
+- Application composition, effects, and executable targets: `crates/e-agent/Cargo.toml`
 - Headless contracts and worker infrastructure: `crates/e-runtime/Cargo.toml`
 - Frontend state or rendering: `crates/e-tui/Cargo.toml`
 

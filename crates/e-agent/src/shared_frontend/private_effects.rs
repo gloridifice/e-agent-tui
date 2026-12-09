@@ -82,11 +82,8 @@ impl UiActionPorts for PrivatePorts {
     fn persist_session_id(&mut self, _: String) {}
 
     fn read_clipboard(&mut self) -> Result<ClipboardPaste, String> {
-        // Shared prompt admission currently accepts only text.
-        arboard::Clipboard::new()
-            .and_then(|mut clipboard| clipboard.get_text())
-            .map(ClipboardPaste::Text)
-            .map_err(|error| error.to_string())
+        // Use a local PNG path, not a native image attachment, for text-only IPC.
+        effects::read_clipboard()
     }
 
     fn write_clipboard(&mut self, text: String) -> Result<(), String> {

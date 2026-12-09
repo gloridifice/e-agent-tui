@@ -24,7 +24,6 @@ The normal source-install and update flow is:
 ```powershell
 node tools/sync-release-assets.mjs   # required after changing bridge/
 cargo dev
-cargo dev-server
 e dsh setup
 ```
 

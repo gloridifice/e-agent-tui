@@ -83,14 +83,20 @@ function verify() {
     // Keep workspace and previous archive artifacts out of this verification.
     // Build separately so feature unification cannot hide missing dependencies.
     const targetDir = join(verificationRoot, 'target')
-    for (const pkg of packages) {
+    for (const pkg of packages.filter((pkg) => pkg.name !== 'e-agent')) {
       run(cargo, [
         'build', '--package', pkg.name, '--locked', '--target-dir', targetDir,
       ], { cwd: verificationRoot })
     }
+    const agent = packages.find((pkg) => pkg.name === 'e-agent')
+    const installRoot = join(verificationRoot, 'install')
+    run(cargo, [
+      'install', '--path', `e-agent-${agent.version}`, '--debug', '--locked',
+      '--target-dir', targetDir, '--root', installRoot,
+    ], { cwd: verificationRoot })
     const suffix = process.platform === 'win32' ? '.exe' : ''
     for (const bin of ['e', 'e-server']) {
-      run(join(targetDir, 'debug', bin + suffix), ['--help'], { cwd: verificationRoot })
+      run(join(installRoot, 'bin', bin + suffix), ['--help'], { cwd: verificationRoot })
     }
   } finally {
     rmSync(verificationRoot, { recursive: true, force: true })

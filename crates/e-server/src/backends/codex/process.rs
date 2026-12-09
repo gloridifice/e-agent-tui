@@ -115,7 +115,9 @@ mod platform {
                 SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             },
-            Threading::{OpenThread, ResumeThread, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME},
+            Threading::{
+                OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
+            },
         },
     };
 
@@ -151,7 +153,9 @@ mod platform {
         {
             return Err(io::Error::last_os_error());
         }
-        let child = cmd.creation_flags(CREATE_SUSPENDED).spawn()?;
+        let child = cmd
+            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
+            .spawn()?;
         let handle = child
             .raw_handle()
             .ok_or_else(|| io::Error::other("missing process handle"))?;

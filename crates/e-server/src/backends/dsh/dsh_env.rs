@@ -5,6 +5,7 @@
 //! on it in one direction (no `launcher`/`setup` cycle).
 
 use std::path::PathBuf;
+#[cfg(not(windows))]
 use std::process::Command;
 
 /// The dedicated DSH profile used for the bridge and launcher.
@@ -45,7 +46,9 @@ pub fn current_dsh_home() -> PathBuf {
 
 pub(crate) fn command_exists(cmd: &str) -> bool {
     #[cfg(windows)]
-    let out = Command::new("where").arg(cmd).output();
+    let out = crate::background_process::command("where")
+        .arg(cmd)
+        .output();
     #[cfg(not(windows))]
     let out = Command::new("which").arg(cmd).output();
     out.map(|o| o.status.success()).unwrap_or(false)

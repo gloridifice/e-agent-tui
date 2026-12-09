@@ -1,3 +1,2 @@
 [alias]
 dev = "install --path crates/e-agent --locked"
-dev-server = "install --path crates/e-server --locked"

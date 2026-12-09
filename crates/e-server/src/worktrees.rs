@@ -6,7 +6,7 @@ use std::{
 
 use crate::storage::{GitCheckout, GitProject};
 use anyhow::{ensure, Context};
-use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+use tokio::{io::AsyncReadExt, time::timeout};
 
 pub struct Worktree {
     path: PathBuf,
@@ -215,7 +215,7 @@ async fn list(common_dir: &Path) -> anyhow::Result<Vec<Worktree>> {
 }
 
 async fn git<const N: usize>(args: [&std::ffi::OsStr; N]) -> anyhow::Result<Option<String>> {
-    let mut command = Command::new("git");
+    let mut command = crate::background_process::async_command("git");
     // Resolve the saved checkout, not a repository or index inherited from the caller.
     command
         .args(args)

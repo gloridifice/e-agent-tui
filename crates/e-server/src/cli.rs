@@ -3,14 +3,15 @@
 use std::{env, io, path::PathBuf, process::ExitCode};
 
 use e_runtime::local_ipc::Endpoint;
-use e_server::{shared_session::Service, storage::Store};
 use tokio::task::JoinSet;
+
+use crate::{shared_session::Service, storage::Store};
 
 const MAX_CLIENTS: usize = 32;
 const USAGE: &str = "Usage: e-server --state-dir <absolute path>";
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+pub async fn main() -> ExitCode {
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

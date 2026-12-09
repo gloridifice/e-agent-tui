@@ -5,11 +5,14 @@ This document records implemented ownership and data flow. Exact behavior belong
 ## System
 
 ```text
- e (e-agent) -----> e-tui -----> e-runtime
-       |                            ^
-       +-----> e-server library ----+
-       +----------------------------+
-                e-server binary ----+
+e (e-agent) --------> e-tui -------------> e-runtime
+   |                                           ^
+   +-------------------------------------------+
+   |                                           |
+   +----------------> e-server library -------+
+                          ^
+                          |
+e-server (e-agent) -------+
 
 Native backend modules in e-server:
 DSH host <-> bridge/ <-> WebSocket <-> dsh
@@ -27,7 +30,7 @@ Antigravity ACP <----- JSONL stdio <-> antigravity
 - The DSH module owns DSH wire conversion, WebSocket transport, service acquisition and release, bridge setup and cleanup. The application consumes semantic events instead of bridge DTOs.
 - The Codex module owns app-server threads, streamed turns, interrupt settlement, approval conversion, and bounded native history export. Its headless factory checks workspace scope on resume and verifies constrained child launch policy. The Antigravity module owns ACP negotiation, catalog and prompt conversion, permission decisions, and the distinction between a prompt response and unsettled background work.
 - The workspace runner relays binding-scoped approval decisions. It can reopen compatible Pi sessions and Codex threads and owns application history handoff; the native adapters still own native persistence and policy.
-- The four backend modules are isolated from one another. `e-server` depends only on `e-runtime` among workspace crates in production. Releases ship `e` and `e-server` together. Normal interactive startup uses same-user local IPC for Codex, Pi, Antigravity and bounded DSH: the server actor holds the conversation lease, lazily launches the native worker through a backend-specific activation plan, records correlated events with the shared transcript implementation, and keeps the worker when clients disconnect. In shared Pi and Codex sessions the actor also owns ordinary after-turn queues; the frontend only projects their state. An explicit `EAGENT_SHARED_SESSION=0` selects the legacy in-process runner; a service failure is never an implicit fallback. Both runners use the application resume picker and its separate read-only presence watch; confirming another row in the shared frontend replaces the subscription, not the server-owned worker. The storage, artifact, and history implementations live in `e-server`; offline CLI access does not need to start the service.
+- Both executable targets (`e` and `e-server`) belong to the `e-agent` package and ship together. The `e-server` executable delegates its entry point to the `e-server` library, which depends only on `e-runtime` among workspace crates in production. Its four backend modules are isolated from one another. Normal interactive startup uses same-user local IPC for Codex, Pi, Antigravity and bounded DSH: the server actor holds the conversation lease, lazily launches the native worker through a backend-specific activation plan, records correlated events with the shared transcript implementation, and keeps the worker when clients disconnect. In shared Pi and Codex sessions the actor also owns ordinary after-turn queues; the frontend only projects their state. An explicit `EAGENT_SHARED_SESSION=0` selects the legacy in-process runner; a service failure is never an implicit fallback. Both runners use the application resume picker and its separate read-only presence watch; confirming another row in the shared frontend replaces the subscription, not the server-owned worker. The storage, artifact, and history implementations live in `e-server`; offline CLI access does not need to start the service.
 - Runners release frontend state guards before external effects. Bounded workers progress native requests, events, and deadlines separately from terminal input and rendering. Local shell output remains frontend-ephemeral and never enters native prompts or history.
 
 See [runtime and adapter contracts](specs/runtime-and-adapters.md), [interaction and session contracts](specs/interaction-and-sessions.md), and [presentation contracts](specs/presentation.md).

@@ -16,7 +16,9 @@
 
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Child;
+#[cfg(any(not(windows), test))]
+use std::process::Command;
 use std::time::{Duration, Instant};
 use std::{error::Error, fmt};
 
@@ -189,7 +191,7 @@ pub fn probe(url: &str) -> bool {
 fn spawn_dsh(argv: &[String], full_access: bool) -> std::io::Result<Child> {
     #[cfg(windows)]
     let mut cmd = {
-        let mut cmd = Command::new("cmd");
+        let mut cmd = crate::background_process::command("cmd");
         cmd.arg("/C").args(argv);
         cmd
     };
@@ -265,7 +267,7 @@ fn remove_lock_checked(path: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn process_exists(pid: u32) -> Option<bool> {
     let filter = format!("PID eq {pid}");
-    let output = Command::new("tasklist")
+    let output = crate::background_process::command("tasklist")
         .args(["/FI", &filter, "/FO", "CSV", "/NH"])
         .output()
         .ok()?;
@@ -351,7 +353,7 @@ fn reusable_lock(lock: &InstanceLock, service_reachable: bool) -> bool {
 pub fn kill_process(pid: u32) -> bool {
     #[cfg(windows)]
     {
-        Command::new("taskkill")
+        crate::background_process::command("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .output()
             .map(|output| output.status.success())

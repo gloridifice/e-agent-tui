@@ -9,18 +9,6 @@ description = "Native agent backend host for e"
 readme = "README.md"
 include = ["src/**", "assets/**", "testdata/**", "tests/**", "build.rs", "README.md", "LICENSE.md"]
 
-[[test]]
-name = "codex_native"
-harness = false
-
-[[test]]
-name = "antigravity_native"
-harness = false
-
-[[test]]
-name = "pi_shared"
-harness = false
-
 [dependencies]
 e-runtime.workspace = true
 anyhow = "1"

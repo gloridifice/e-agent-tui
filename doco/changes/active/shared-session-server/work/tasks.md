@@ -24,12 +24,14 @@
   - Dependencies: 1.2, 2.5
   - Acceptance: Verify [tool activity](specs/tool-activity.md) scenario 3, process-level sharing and restart from an existing store; check platform IPC, packaging and affected backend paths. Run scoped tests, workspace formatting and Clippy and applicable bridge/generated checks. Update current architecture, specs and affected guides; document native limitations and any unverified platform behavior.
 
+Remaining controller steering, startup and removal of the in-process fallback are sequenced in the [server-only repair plan](server-only-cutover.md).
+
 ## Verification
 Tasks 1.1 and 1.2: see [tool activity evidence matrix](tool-activity-matrix.md) for source fields, native limits and fixture coverage. Re-ran the Codex/ACP native fixtures, DSH adapter tests (18 passed), collapsed-row/Preview test, bridge trim tests (7 passed) and both bridge synchronization checks successfully. Cross-client/reopen and deployed-bridge verification remain in 3.1.
 
 Task 2.1: see [IPC verification](ipc-verification.md). Windows handshake, autostart and endpoint reuse passed, and a restricted Windows token was denied access to the live pipe and private state directory. Linux cross-check passed; a Unix runtime test step was added to CI but has not run here. Separate-account and remote-pipe denial, and Unix runtime behavior, still require verification. The handshake-only build was the tested 2.1 checkpoint. Protocol v2 added conversation traffic; v3 adds cursor and snapshot attachment.
 
-Task 2.2: see [consolidation checkpoint](consolidation.md). The scoped architecture and native adapter tests passed. The isolated Windows crate verifier exited 0, checked the extracted DSH bridge, built all four crates using packaged sources, and ran both extracted binaries with `--help`. All eight Pi helpers in the archive matched the checkout. Formatting and workspace Clippy passed with the unrelated warnings listed in the checkpoint.
+Task 2.2: see [consolidation checkpoint](consolidation.md). The scoped architecture and native adapter tests passed. The isolated Windows crate verifier exited 0, checked the extracted DSH bridge, built all four crates using packaged sources, and ran both extracted binaries with `--help`. All eight Pi helpers in the archive matched the checkout. Formatting and workspace Clippy passed with the unrelated warnings listed in the checkpoint. After moving both binary targets to `e-agent`, the [crate verifier](../../../../../tools/verify-crate-packages.mjs) installed both from the packaged `e-agent` on Windows and ran their help commands. The scoped architecture checks and all five relocated process test targets passed.
 
 Task 2.3 is in progress: see [session ownership](session-ownership.md) for shared Codex, [server delegation](server-delegation.md) for the task coordinator, [shared Pi](shared-pi.md) for Pi's ordinary-prompt route, [shared Antigravity](shared-antigravity.md) for the ACP parent route and settlement evidence, and [shared DSH](shared-dsh.md) for the bounded DSH route.
 

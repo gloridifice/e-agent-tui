@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    process::{Child, Command},
+    process::Child,
     sync::mpsc,
 };
 
@@ -886,7 +886,7 @@ struct AuthProcess {
 
 impl AuthProcess {
     async fn spawn(context: &AuthContext, helper: &Path) -> anyhow::Result<Self> {
-        let mut child = Command::new(&context.node_path)
+        let mut child = crate::background_process::async_command(&context.node_path)
             .arg(helper)
             .arg(&context.package_root)
             .arg(&context.agent_dir)

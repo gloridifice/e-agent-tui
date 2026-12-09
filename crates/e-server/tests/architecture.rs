@@ -1197,7 +1197,8 @@ fn workspace_has_two_product_bins_and_downward_production_dependencies() {
             );
         }
     }
-    assert_eq!(bins, [("e-agent", "e"), ("e-server", "e-server")]);
+    assert_eq!(bins, [("e-agent", "e"), ("e-agent", "e-server")]);
+    assert_eq!(packages["e-agent"]["default_run"], "e");
     assert_eq!(
         metadata["workspace_default_members"].as_array().unwrap(),
         &[packages["e-agent"]["id"].clone()]

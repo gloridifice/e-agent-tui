@@ -2,10 +2,10 @@
 
 This Windows-first workflow drives a real Pi session in `e` with `tui-test` and exports an H.264 MP4 using FFmpeg. The default profile records two short conversations in sequence, waiting for the first answer to finish before submitting the second. It publishes only videos at or below 30 seconds. `--profile full` preserves the five-scene demonstration: a working answer and tool Preview, Reading, a saved model default effort, a letter-marked temporary model route, and native fork followed by the application resume picker. The recording uses an isolated synthetic Rust workspace and native session directory; it does not replay model output.
 
-From the repository root, build `e` in release mode and install `tui-test`, FFmpeg/FFprobe, Node.js, and the official Pi runtime on `PATH`:
+From the repository root, build both executables in release mode and install `tui-test`, FFmpeg/FFprobe, Node.js, and the official Pi runtime on `PATH`:
 
 ```powershell
-cargo build --release -p e-agent --bin e
+cargo build --release -p e-agent --bins
 node tools/record-demo.mjs --eagent target/release/e.exe --model codemaker/deepseek-flash --output demo.mp4 --preflight
 node tools/record-demo.mjs --eagent target/release/e.exe --model codemaker/deepseek-flash --output demo.mp4
 node tools/record-demo.mjs --profile full --eagent target/release/e.exe --model codemaker/deepseek-flash --output demo-full.mp4

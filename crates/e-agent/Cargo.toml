@@ -9,10 +9,27 @@ homepage.workspace = true
 description = "Terminal application for native coding agents"
 readme = "README.md"
 autobins = false
+default-run = "e"
 
 [[bin]]
 name = "e"
 path = "src/main.rs"
+
+[[bin]]
+name = "e-server"
+path = "src/bin/e-server.rs"
+
+[[test]]
+name = "codex_native"
+harness = false
+
+[[test]]
+name = "antigravity_native"
+harness = false
+
+[[test]]
+name = "pi_shared"
+harness = false
 
 [features]
 default = ["gpu-syntax"]
@@ -50,3 +67,6 @@ winapi = { version = "0.3", features = ["winbase", "wincon", "winuser", "process
 
 [dev-dependencies]
 e-tui = { workspace = true, features = ["test-support"] }
+futures-util = { version = "0.3", features = ["sink"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+tokio-tungstenite = "0.30"

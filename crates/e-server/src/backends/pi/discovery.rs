@@ -6,7 +6,7 @@ use e_runtime::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+use tokio::{io::AsyncReadExt, time::timeout};
 
 use super::{adapter::normalize_model_providers, process::PiLaunchOptions};
 
@@ -58,7 +58,7 @@ async fn probe(options: &PiLaunchOptions) -> Result<Vec<ModelProvider>, RuntimeE
         }
         _ => return Err(unsupported()),
     };
-    let mut child = Command::new(node)
+    let mut child = crate::background_process::async_command(node)
         .args(["--max-old-space-size=128", "--experimental-import-meta-resolve", "--input-type=module", "-e", HELPER, "--", kind])
         .arg(entry)
         .current_dir(&options.cwd)

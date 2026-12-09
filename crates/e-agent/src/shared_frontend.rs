@@ -818,6 +818,7 @@ impl Client {
                             tick_spinners(&mut state, now);
                             spinner = Some(now + animation_interval(self.config.spinner_frame_ms));
                         }
+                        state.tick_reveals(now);
                         state.interaction.notice.expire(self.config.copy_toast_secs, now);
                         state.take_file_link_copy(now)
                     };

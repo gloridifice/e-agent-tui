@@ -52,7 +52,7 @@ Bridge tests run the corresponding `--check` mode. Before a release, also verify
 node tools/verify-crate-packages.mjs
 ```
 
-The verifier checks generated files, packages every workspace member, checks the extracted bridge mirror, and builds the archives in dependency order using only packaged sources for internal dependencies. Both packaged executables must run with `--help`.
+The verifier checks generated files, packages every workspace member, and checks the extracted bridge mirror. It builds the packaged libraries and installs the packaged `e-agent` into a temporary location, using only packaged sources for internal dependencies. Both installed executables must run with `--help`.
 
 ## Protocol changes
 

@@ -8,7 +8,7 @@ Do not edit capacities, rosters, or payload fields here by hand.
 
 | Field | Value |
 |---|---:|
-| Protocol version | 10 |
+| Protocol version | 11 |
 | Snapshot surface events | 600 |
 | History page events | 2000 |
 | Maximum normal frame | 16777216 bytes |
@@ -18,6 +18,7 @@ Do not edit capacities, rosters, or payload fields here by hand.
 
 - `hello`
 - `input`
+- `shared-input`
 - `new-input`
 - `command`
 - `interrupt`
@@ -52,6 +53,14 @@ Do not edit capacities, rosters, or payload fields here by hand.
 |---|---|---|
 | required | `content` | `PromptContentPart[]` |
 | optional | `mode` | `string` |
+
+### `shared-input`
+
+| Presence | Field | Type |
+|---|---|---|
+| required | `sessionId` | `string` |
+| required | `requestId` | `integer` |
+| required | `text` | `string` |
 
 ### `new-input`
 
@@ -169,6 +178,8 @@ Do not edit capacities, rosters, or payload fields here by hand.
 ## Bridge → client messages
 
 - `welcome`
+- `input-admitted`
+- `input-settled`
 - `snapshot`
 - `event`
 - `status`
@@ -196,11 +207,29 @@ Do not edit capacities, rosters, or payload fields here by hand.
 | required | `status` | `string` |
 | optional | `protocolVersion` | `integer` |
 | optional | `maxFrameBytes` | `integer` |
+| optional | `inputAdmission` | `boolean` |
+| optional | `inputSettlement` | `boolean` |
 | optional | `provider` | `string` |
 | optional | `model` | `string` |
 | optional | `mode` | `string` |
 | optional | `title` | `string` |
 | optional | `cwd` | `string` |
+
+### `input-admitted`
+
+| Presence | Field | Type |
+|---|---|---|
+| required | `sessionId` | `string` |
+| required | `requestId` | `integer` |
+| required | `messageId` | `string` |
+
+### `input-settled`
+
+| Presence | Field | Type |
+|---|---|---|
+| required | `sessionId` | `string` |
+| required | `requestId` | `integer` |
+| required | `messageId` | `string` |
 
 ### `snapshot`
 

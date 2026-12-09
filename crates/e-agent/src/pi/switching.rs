@@ -27,7 +27,7 @@ pub(super) struct Candidate {
     pub history: Arc<std::sync::Mutex<HistoryRecorder>>,
     pub events: Vec<AgentEvent>,
     pub continuation: Option<NativeContinuation>,
-    pub availability: Option<e_pi::Availability>,
+    pub availability: Option<e_server::composition::pi::Availability>,
     pub capabilities: Option<e_runtime::Capabilities>,
     pub deadline: Instant,
 }
@@ -185,22 +185,8 @@ pub(super) fn verified_pi(
     dir: Option<&Path>,
     cwd: &Path,
     session: &str,
-) -> Option<e_pi::session_index::SavedSession> {
-    let path = Path::new(session);
-    let root = dir?.canonicalize().ok()?;
-    let actual = path.canonicalize().ok()?;
-    if !path.is_absolute()
-        || actual.parent() != Some(root.as_path())
-        || !actual.is_file()
-        || std::fs::symlink_metadata(path)
-            .ok()?
-            .file_type()
-            .is_symlink()
-    {
-        return None;
-    }
-    let native = e_pi::session_index::read_saved_session(&actual).ok()?;
-    (native.cwd.canonicalize().ok()? == cwd.canonicalize().ok()?).then_some(native)
+) -> Option<e_server::composition::pi::session_index::SavedSession> {
+    e_server::composition::pi::session_index::verify_local_session(dir?, cwd, session)
 }
 
 pub(super) fn scope_timeline(epoch: u64, turn_in_binding: u32, event: &mut AgentEvent) {
@@ -282,7 +268,7 @@ impl Conversation {
             .context("Missing launch reservation")?;
         let (log, _) = LiveTranscript::attach(
             self.local().lease().clone(),
-            self.frontend,
+            BackendId::Pi,
             attached,
             None,
             plan.compatibility.clone(),
@@ -350,7 +336,7 @@ impl Conversation {
         );
         LiveTranscript::attach(
             lease.clone(),
-            plan.backend.into(),
+            plan.backend,
             attached,
             continuation,
             plan.compatibility.clone(),

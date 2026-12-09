@@ -1156,10 +1156,10 @@ fn paced_markdown_reveal_splices_a_non_tail_suffix_and_keeps_full_source() {
             id: DisplayId::correlated("reveal-test", id),
             unit: None,
             content: content.into(),
-            format,
             tone: DisplayTone::Normal,
             copy_source: content.into(),
             streaming: format == crate::display::TranscriptFormat::Markdown,
+            format,
         })
     }
 

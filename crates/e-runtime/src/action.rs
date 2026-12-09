@@ -1,6 +1,6 @@
 //! Owned semantic agent requests.
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QuestionAnswer {
     pub id: String,
     pub selected: Vec<String>,

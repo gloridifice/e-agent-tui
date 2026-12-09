@@ -303,8 +303,8 @@ impl SessionModel {
         self.app_tasks.start(id, label);
     }
 
-    pub fn settle_app_task(&mut self, id: &str, succeeded: bool, now: Instant) {
-        self.app_tasks.settle(id, succeeded, now);
+    pub fn settle_app_task(&mut self, id: &str, succeeded: bool, now: Instant) -> Option<usize> {
+        self.app_tasks.settle(id, succeeded, now)
     }
 
     pub fn clear_app_tasks(&mut self) {

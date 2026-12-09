@@ -60,14 +60,6 @@ pub(super) fn fit<'a>(entries: &[&'a DelegatedTask], budget: usize) -> Strip<'a>
 
 impl Strip<'_> {
     pub fn line(&self, theme: &Theme, retry_frame: &'static str) -> Line<'_> {
-        let palette = [
-            theme.link,
-            theme.running,
-            theme.ok,
-            theme.markdown.inline_code.fg,
-            theme.markdown.strong.fg,
-            theme.fg,
-        ];
         let mut spans = vec![Span::raw(" ")];
         for e in &self.entries {
             if e.status == DelegatedStatus::Retrying {
@@ -76,7 +68,7 @@ impl Strip<'_> {
             } else {
                 spans.push(Span::styled(
                     "■ ",
-                    Style::default().fg(palette[e.slot % palette.len()]),
+                    Style::default().fg(theme.task_color(e.slot)),
                 ));
             }
             let style = match e.status {

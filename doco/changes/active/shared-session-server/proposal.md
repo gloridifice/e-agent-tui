@@ -1,0 +1,18 @@
+<!-- doco:lifecycle v=1 created-at=2026-12-09T02:03:32Z completed-at=- archived-at=- -->
+# Shared-session server and actionable tool activity
+
+## Purpose
+Today the `e` process that opens a conversation also owns its lease and native worker. Two terminals cannot follow and control the same live run. Separately, a tool row such as Codex's “Command execution” can omit the very thing the user wants to see: which command is running. Moving an opaque row over a new transport would not fix that problem.
+
+## Scope and acceptance
+- Replace the four adapter crates (`e-pi`, `e-codex`, `e-antigravity`, `e-dsh`) with isolated backend modules in one `e-server` crate. Retain `e-runtime` for common semantic contracts and `e-agent` as the `e` frontend entry point. Interactive backend work goes through the server; the TUI stays provider-neutral. Preserve existing backend capabilities and native transports, including the DSH host plugin.
+- Upgrade the DSH bridge protocol for shared multi-turn input: distinguish native admission from terminal settlement for the exact operation. A second send is eligible only when the first has verifiably settled and the session is eligible. Without native evidence the result stays unconfirmed, with no automatic replay.
+- On one machine, independent `e` processes under the same OS user automatically start or reuse the local service for their state directory. Opening the same e conversation ID subscribes to the same session, not another native worker. Existing saved conversations remain readable. Merely opening a detached conversation does not start inference or create a native session.
+- One frontend controls a conversation at a time; others observe and may explicitly take control. Only the current controller may send, interrupt, change models or answer approvals. A takeover changes neither the conversation nor the running turn. Drafts, scroll, focus and panel layout remain private to each frontend.
+- In the TUI /resume list, reserve the rightmost column of each conversation row for frontend presence: a green square when a controller is attached, a pale yellow square when only observers are attached, an Umber square when no frontend is attached, and blank when presence is unknown. Running work alone does not count as an attached frontend. The offline CLI listing is unchanged.
+- A starts a command; B attaches mid-command and sees history and live progress. A exits; B can take control, sees the same result and can handle any still-pending approval. Repeat with **all** frontends disconnected during execution: reconnecting shows the resulting history and current state without submitting the command again. Server restart restores persisted history, not a guarantee that in-flight work survived.
+- Use Pi's collapsed tool rows and detail behavior as the reference for Codex, Antigravity (AGR) and DSH. Audit all three and close supported gaps: show the actual command, relevant file path(s), MCP server/tool or other named tool, and search query where native events supply them. An update or result enriches the same call. Verify live, late-attach and reopened transcript display. Document native omissions; do not fabricate operands or expose raw provider payloads to fill gaps. This work can ship independently of the server cutover.
+- Not in scope: network or cross-user access, a new GUI, simultaneous writers, replacing native session stores or guaranteeing native execution continuity across server crashes. Display parity does not add backend tools or widen approvals or execution-history export.
+
+## Result
+Pending — not completed.

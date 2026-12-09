@@ -6,8 +6,8 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const contractPath = join(root, 'bridge', 'protocol-contract.json')
 const packagePath = join(root, 'bridge', 'package.json')
 const docsPath = join(root, 'doco', 'specs', 'wire-protocol.md')
-const rustFixturesPath = join(root, 'crates', 'e-dsh', 'testdata', 'wire-contract-fixtures.json')
-const nodeFixturesPath = join(root, 'bridge', 'test', 'fixtures', 'wire-contract-fixtures.json')
+const rustFixtures = join(root, 'crates', 'e-server', 'testdata', 'dsh')
+const nodeFixtures = join(root, 'bridge', 'test', 'fixtures')
 
 const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key)
 const sorted = (values) => [...values].sort()
@@ -255,8 +255,10 @@ function outputMap(contract) {
   packageJson.dshCompatibility.wireProtocol = contract.protocolVersion
   return new Map([
     [docsPath, buildDocs(contract)],
-    [rustFixturesPath, fixtures],
-    [nodeFixturesPath, fixtures],
+    [join(rustFixtures, 'wire-contract-fixtures.json'), fixtures],
+    [join(nodeFixtures, 'wire-contract-fixtures.json'), fixtures],
+    [join(rustFixtures, 'session-events.json'),
+      readFileSync(join(nodeFixtures, 'session-events.json'), 'utf8').replaceAll('\r\n', '\n')],
     [packagePath, `${JSON.stringify(packageJson, null, 2)}\n`],
   ])
 }

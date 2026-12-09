@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! Owned native-agent contracts and bounded runtime channels.
 
@@ -7,8 +7,13 @@ pub mod agent;
 pub mod delegation_guidance;
 pub mod lifecycle;
 pub mod link;
+#[cfg(any(unix, windows))]
+pub mod local_ipc;
 pub mod mcp;
+pub mod model_preferences;
+pub mod prompt_queue;
 pub mod resume;
+pub mod shared_session;
 pub mod side;
 pub mod tool_data;
 

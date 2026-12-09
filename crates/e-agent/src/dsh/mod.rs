@@ -1,5 +1,5 @@
 use anyhow::{bail, Context};
-use e_dsh::protocol::MAX_WIRE_FRAME_BYTES;
+use e_server::composition::dsh::protocol::MAX_WIRE_FRAME_BYTES;
 
 pub mod execution_history_store;
 pub mod path_completion;
@@ -60,26 +60,30 @@ pub(crate) fn parse_url(args: Vec<String>) -> anyhow::Result<String> {
 }
 
 fn run_setup() -> anyhow::Result<()> {
-    let home = e_dsh::launcher::dsh_home();
-    e_dsh::setup::run_setup(&home).map_err(|error| anyhow::anyhow!("{error}"))
+    let home = e_server::composition::dsh::launcher::dsh_home();
+    e_server::composition::dsh::setup::run_setup(&home).map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 fn run_clean() -> anyhow::Result<()> {
-    let home = e_dsh::launcher::dsh_home();
-    let path = e_dsh::launcher::lock_path(&home);
-    match e_dsh::launcher::clean(&home)? {
-        e_dsh::launcher::CleanOutcome::NothingToClean => println!("Nothing to clean."),
-        e_dsh::launcher::CleanOutcome::RemovedStaleLock { pid } => match pid {
+    let home = e_server::composition::dsh::launcher::dsh_home();
+    let path = e_server::composition::dsh::launcher::lock_path(&home);
+    match e_server::composition::dsh::launcher::clean(&home)? {
+        e_server::composition::dsh::launcher::CleanOutcome::NothingToClean => {
+            println!("Nothing to clean.")
+        }
+        e_server::composition::dsh::launcher::CleanOutcome::RemovedStaleLock { pid } => match pid {
             Some(pid) => println!(
                 "Removed stale lock for managed DSH process {pid}: {}",
                 path.display()
             ),
             None => println!("Removed stale lock: {}", path.display()),
         },
-        e_dsh::launcher::CleanOutcome::StoppedManagedService { pid } => println!(
-            "Stopped managed DSH process {pid} and removed lock: {}",
-            path.display()
-        ),
+        e_server::composition::dsh::launcher::CleanOutcome::StoppedManagedService { pid } => {
+            println!(
+                "Stopped managed DSH process {pid} and removed lock: {}",
+                path.display()
+            )
+        }
     }
     Ok(())
 }

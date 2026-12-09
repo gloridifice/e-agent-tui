@@ -73,12 +73,17 @@ async fn switch_with_application_tasks_keeps_old_results_out_of_replacement() ->
         .await
         .map_err(anyhow::Error::msg)?;
     let lease = slot.local().lease().clone();
-    let old = slot
+    let (binding, run) = slot
         .command_port
         .transcript()
         .as_ref()
         .unwrap()
-        .task_parent(slot.projection_epoch);
+        .task_parent();
+    let old = crate::delegation::Parent {
+        binding,
+        run,
+        epoch: slot.projection_epoch,
+    };
     let first = TaskId::random()?;
     let second = TaskId::random()?;
     let active = TaskId::random()?;
@@ -163,12 +168,17 @@ async fn switch_with_application_tasks_keeps_old_results_out_of_replacement() ->
         "application tasks must not block commit"
     );
     assert_eq!(slot.local().id(), &lease.info().await?.id);
-    let replacement = slot
+    let (binding, run) = slot
         .command_port
         .transcript()
         .as_ref()
         .unwrap()
-        .task_parent(slot.projection_epoch);
+        .task_parent();
+    let replacement = crate::delegation::Parent {
+        binding,
+        run,
+        epoch: slot.projection_epoch,
+    };
     assert!(!replacement.owns(&lease.task(first.clone()).await?.unwrap()));
     assert!(lease
         .pending_task_result(replacement.binding, replacement.epoch as i64)

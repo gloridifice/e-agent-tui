@@ -24,10 +24,11 @@ The Pi runtime must expose `queue_update`, `clear_queue`, and prompt admission a
 
 ## Install from a checkout
 
-From the repository root, `cargo dev` installs `e` locally. It is an alias for `cargo install --path crates/e-agent --locked`.
+From the repository root, use `cargo dev` and `cargo dev-server` to install or upgrade both executables together. The aliases run `cargo install --path crates/e-agent --locked` and `cargo install --path crates/e-server --locked`, respectively.
 
 ```powershell
 cargo dev
+cargo dev-server
 e
 e dsh setup
 e --agent dsh
@@ -37,12 +38,12 @@ See [DSH integration](dsh-integration.md) before changing or deploying the bridg
 
 ## Build and run
 
-The workspace default is `e-agent`, and the product binary is `e` (`e.exe` on Windows).
+The workspace default is `e-agent`, which produces `e`. Build both product binaries (`e` and `e-server`, with `.exe` on Windows) by selecting both packages explicitly.
 
 ```powershell
 cargo run                 # Pi by default
 cargo run -- --agent dsh
-cargo build --release
+cargo build --release -p e-agent -p e-server
 cargo build --release --features tracy
 cargo build --release --no-default-features # omit GPU highlighting; keep grammar-based highlighting
 ```
@@ -73,13 +74,12 @@ Inside a Herdr pane, `e` in Pi mode reports idle, working, and waiting-for-input
 
 Cargo uses the official crates.io registry. Add dependencies to the owning package manifest:
 
-- DSH adapter or infrastructure: `crates/e-dsh/Cargo.toml`
-- Pi adapter or infrastructure: `crates/e-pi/Cargo.toml`
+- Native backends and server executable: `crates/e-server/Cargo.toml`
 - Application composition and effects: `crates/e-agent/Cargo.toml`
 - Headless contracts and worker infrastructure: `crates/e-runtime/Cargo.toml`
 - Frontend state or rendering: `crates/e-tui/Cargo.toml`
 
-Commit the root workspace `Cargo.lock`. `crates/e-dsh/vendor/` and `tools/vendor-crates.mjs` are retired offline fallbacks; do not depend on them.
+Commit the root workspace `Cargo.lock`. The legacy vendoring script (`tools/vendor-crates.mjs`) is retired; do not depend on it.
 
 ## Release
 
@@ -103,15 +103,15 @@ cargo release patch --workspace
 cargo release patch --workspace --execute
 ```
 
-Cargo-release publishes `e-runtime` first, then the frontend and adapter libraries, then `e-agent`, using one shared `v<version>` tag. The pre-release hook clears cached local-registry sources for each selected package's current version and cleans that package's build artifacts when such sources exist. This prevents repeated dry runs from reusing an older same-version archive; downloaded crates.io sources are left intact, and normal publish verification stays enabled.
+Cargo-release publishes `e-runtime` first, then `e-tui` and `e-server`, then `e-agent`, using one shared `v<version>` tag. The pre-release hook clears cached local-registry sources for each selected package's current version and cleans that package's build artifacts when such sources exist. This prevents repeated dry runs from reusing an older same-version archive; downloaded crates.io sources are left intact, and normal publish verification stays enabled.
 
 Never use `--allow-dirty` or `--no-verify` for an executed release. Uncommitted changes also make the dry run fail, even if all package builds pass. A crates.io version cannot be overwritten; yank a bad version and publish a new synchronized patch instead.
 
 ### GitHub binary releases
 
-Pushing a stable `vX.Y.Z` tag triggers [the release workflow](../../.github/workflows/release.yml). The tag must match every Rust workspace package version; prerelease tags are not accepted. The workflow checks generated bridge assets and protocol artifacts, runs bridge tests, then builds `e` for Windows x64 (MSVC) and Linux x64 (GNU, built on Ubuntu 22.04).
+Pushing a stable `vX.Y.Z` tag triggers [the release workflow](../../.github/workflows/release.yml). The tag must match every Rust workspace package version; prerelease tags are not accepted. The workflow checks generated bridge assets and protocol artifacts, runs bridge tests, then builds `e` and `e-server` for Windows x64 (MSVC) and Linux x64 (GNU, built on Ubuntu 22.04).
 
-Each platform archive contains `e` (`e.exe` on Windows), its README, the project license files, and the license notices for the embedded KaTeX fonts and gpu-lexer model. After all builds succeed, the workflow uses git-cliff to generate release notes for the checked-out tag, uploads the archives and `SHA256SUMS` to a draft GitHub Release, and publishes it with those notes. It uses the repository's `GITHUB_TOKEN` with release-job-only write permission; no additional publishing secret is needed. If publication fails after draft creation, inspect the draft and either finish publishing it or delete it before rerunning the publish job.
+Each platform archive contains both executables, the `e` README, the project license files, and the license notices for the embedded KaTeX fonts and gpu-lexer model. After all builds succeed, the workflow uses git-cliff to generate release notes for the checked-out tag, uploads the archives and `SHA256SUMS` to a draft GitHub Release, and publishes it with those notes. It uses the repository's `GITHUB_TOKEN` with release-job-only write permission; no additional publishing secret is needed. If publication fails after draft creation, inspect the draft and either finish publishing it or delete it before rerunning the publish job.
 
 The existing cargo-release flow pushes the shared tag and therefore triggers binary publication automatically. To publish binaries without publishing to crates.io, commit synchronized package versions and `Cargo.lock`, then push the corresponding tag manually:
 
@@ -143,7 +143,7 @@ git cliff --config cliff.toml --offline --no-exec --use-branch-tags --current --
 
 ## Bridge development
 
-Bridge source changes are not visible to a running DSH service until the deployed package is replaced and DSH is restarted. Before a packaged build, run `node tools/sync-release-assets.mjs` so `e-dsh` embeds the current generated mirror. Follow [DSH integration](dsh-integration.md) for packaged and development deployment flows, and [testing](testing.md) for bridge and compatibility checks.
+Bridge source changes are not visible to a running DSH service until the deployed package is replaced and DSH is restarted. Before a packaged build, run `node tools/sync-release-assets.mjs` so the DSH module in `e-server` embeds the current generated mirror. Follow [DSH integration](dsh-integration.md) for packaged and development deployment flows, and [testing](testing.md) for bridge and compatibility checks.
 
 ## Integration diagnostics
 

@@ -356,6 +356,31 @@ impl RuntimeState {
         self.render.transcript_cache.invalidate();
     }
 
+    pub fn push_task_return(&mut self, task: &str, label: String, slot: usize, first_line: String) {
+        let id = DisplayId::correlated("task-return", task);
+        if self.transcript.get(&id).is_some() {
+            return;
+        }
+        let copy_source = if first_line.is_empty() {
+            format!("↩︎ {label}")
+        } else {
+            format!("↩︎ {label} {first_line}")
+        };
+        self.transcript.append(
+            DisplayItem::Block(TranscriptBlock {
+                id,
+                unit: None,
+                content: first_line,
+                format: TranscriptFormat::TaskReturn { label, slot },
+                tone: DisplayTone::Dim,
+                copy_source,
+                streaming: false,
+            }),
+            None,
+        );
+        self.render.transcript_cache.invalidate();
+    }
+
     fn apply_local_transcript_entry(&mut self, entry: &LocalTranscriptEntry) {
         match entry {
             LocalTranscriptEntry::Timeline(record) => self.apply_host_event(record),
@@ -784,6 +809,11 @@ fn relativize_tool_preview(preview: &ToolPreview, workspace: Option<&str>) -> To
         ToolPreviewPrimary::Location { path, .. } => {
             *path = crate::agent::tool::workspace_relative_path(path, workspace);
         }
+        ToolPreviewPrimary::Locations { paths, .. } => {
+            for path in paths {
+                *path = crate::agent::tool::workspace_relative_path(path, workspace);
+            }
+        }
         ToolPreviewPrimary::Search { path, .. } => {
             if let Some(path) = path.as_mut() {
                 *path = crate::agent::tool::workspace_relative_path(path, workspace);
@@ -835,6 +865,19 @@ fn tool_preview_result(
                 })
             } else if hunks.is_empty() {
                 None
+            } else if hunks
+                .iter()
+                .all(|hunk| hunk.old.is_none() && hunk.new.is_none())
+            {
+                let paths = mutation_targets(hunks, workspace);
+                (!paths.is_empty()).then_some(PreviewContent::Tool(ToolPreview {
+                    name: "edit".into(),
+                    primary: ToolPreviewPrimary::Locations {
+                        paths,
+                        omitted: false,
+                    },
+                    secondary: None,
+                }))
             } else {
                 Some(PreviewContent::Hunks(
                     hunks
@@ -850,6 +893,21 @@ fn tool_preview_result(
             }
         }
     }
+}
+
+fn mutation_targets(hunks: &[MutationHunk], workspace: Option<&str>) -> Vec<String> {
+    let mut paths = Vec::new();
+    for path in hunks
+        .iter()
+        .filter_map(|hunk| hunk.path.as_deref())
+        .take(32)
+    {
+        let path = crate::agent::tool::workspace_relative_path(path, workspace);
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
 }
 
 #[cfg(test)]

@@ -7,9 +7,9 @@ Project guidance for coding agents. Human-facing documentation starts at [README
 ## Project map
 
 - `bridge/` — Node.js DSH host-composition plugin.
-- `crates/e-agent/` — application composition, storage, and sole product executable `e`.
+- `crates/e-agent/` — application composition and product executable `e`.
 - `crates/e-runtime/` — headless runtime contracts and worker infrastructure.
-- `crates/e-dsh/`, `crates/e-pi/`, `crates/e-codex/`, `crates/e-antigravity/` — library-only native adapters.
+- `crates/e-server/` — product executable `e-server`, application storage, and the four native backend modules.
 - `crates/e-tui/` — runtime-neutral TUI frontend.
 
 DSH uses JSON WebSocket; Pi uses JSONL over child-process stdio. The canonical DSH wire contract is [`bridge/protocol-contract.json`](bridge/protocol-contract.json); [`doco/specs/wire-protocol.md`](doco/specs/wire-protocol.md) is generated.

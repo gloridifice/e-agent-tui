@@ -3,6 +3,10 @@
 > Status: Current
 > Authority: Operational diagnosis entry points. Architecture and exact behavior remain governed by the linked current documents, source, and tests.
 
+## The frontend reconnects but input remains unsettled
+
+Run `e history pending <conversation-id>` from another terminal. If the session uses `--state-dir`, pass the same absolute path before `history`. The command reads the delivery ledger without taking control. `Uncertain` means native admission could not be confirmed; `Accepted` without settlement means the input was admitted but its completion is unknown. Reconnecting restores the recorded state, not proof that an interrupted native process finished. Do not repeat the prompt or remove the lock file to clear the warning.
+
 ## Bridge changes do not appear
 
 A running DSH service does not reload a replaced bridge automatically. Use either the packaged `cargo install` + `e dsh setup` flow or the development mount flow, then restart DSH. See [DSH integration](dsh-integration.md).

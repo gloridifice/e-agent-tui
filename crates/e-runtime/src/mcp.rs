@@ -1,8 +1,6 @@
 //! Provider-neutral MCP messages and inspection metadata.
 
-use serde::Deserialize;
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpSnapshot {
     pub revision: String,
@@ -12,14 +10,14 @@ pub struct McpSnapshot {
     pub exposures: Vec<McpExposureMode>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct McpExposureMode {
     pub id: String,
     pub name: String,
     pub description: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServer {
     pub name: String,
@@ -34,7 +32,7 @@ pub struct McpServer {
     pub tools: Vec<McpTool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct McpTool {
     pub name: String,
     pub description: String,
@@ -43,13 +41,13 @@ pub struct McpTool {
     pub annotations: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum McpPatch {
     Enabled(bool),
     Exposure(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum McpOperation {
     Login,
     Logout,
@@ -124,7 +122,7 @@ impl std::fmt::Debug for McpRequest {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum McpEvent {
     Available(bool),
     Saved {

@@ -2,7 +2,7 @@ use e_agent::storage::{Store, UsedModel};
 use e_runtime::BackendId;
 use e_tui::Config;
 
-pub(super) async fn choose(
+pub(crate) async fn choose(
     store: &Store,
     config: &Config,
     required_backend: Option<BackendId>,

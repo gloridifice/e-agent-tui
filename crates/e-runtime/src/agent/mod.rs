@@ -6,7 +6,7 @@ pub mod tool;
 pub use timeline::*;
 pub use tool::*;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AgentStatus {
     Idle,
     Running,
@@ -15,7 +15,7 @@ pub enum AgentStatus {
     Custom(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AttachedSession {
     pub protocol_version: Option<u64>,
     pub max_frame_bytes: Option<usize>,
@@ -28,7 +28,7 @@ pub struct AttachedSession {
     pub workspace: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionSummary {
     pub id: String,
     pub title: String,
@@ -38,20 +38,20 @@ pub struct SessionSummary {
     pub modified_at: Option<std::time::SystemTime>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Delegation {
     pub enabled: bool,
     pub entries: Vec<DelegatedTask>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DelegatedTask {
     pub slot: usize,
     pub label: String,
     pub status: DelegatedStatus,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DelegatedStatus {
     Running,
     Retrying,
@@ -59,7 +59,7 @@ pub enum DelegatedStatus {
     Failed,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SessionEvent {
     Attached(AttachedSession),
     Status(AgentStatus),
@@ -86,7 +86,7 @@ pub enum SessionEvent {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TimelineEvent {
     Snapshot {
         records: Vec<TimelineRecord>,
@@ -99,7 +99,7 @@ pub enum TimelineEvent {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Preset {
     pub id: String,
     pub name: Option<String>,
@@ -108,20 +108,20 @@ pub struct Preset {
     pub unavailable_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Skill {
     pub name: String,
     pub description: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CommandDescriptor {
     pub name: String,
     pub description: String,
     pub input_hint: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CredentialProvider {
     pub id: String,
     pub name: String,
@@ -131,14 +131,14 @@ pub struct CredentialProvider {
     pub api_key_hint: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AuthMethod {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AuthProvider {
     pub id: String,
     pub name: String,
@@ -150,7 +150,7 @@ pub struct AuthProvider {
     pub source: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AuthPromptKind {
     Text,
     Secret,
@@ -158,14 +158,14 @@ pub enum AuthPromptKind {
     Select,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AuthPromptOption {
     pub value: String,
     pub label: String,
     pub description: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AuthPrompt {
     pub flow_id: String,
     pub prompt_id: String,
@@ -175,7 +175,7 @@ pub struct AuthPrompt {
     pub options: Vec<AuthPromptOption>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AuthNoticeKind {
     AuthorizationUrl,
     DeviceCode,
@@ -183,7 +183,7 @@ pub enum AuthNoticeKind {
     Progress,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AuthNotice {
     pub flow_id: String,
     pub kind: AuthNoticeKind,
@@ -192,7 +192,7 @@ pub struct AuthNotice {
     pub code: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AuthOutcomeKind {
     Succeeded,
     Cancelled,
@@ -200,7 +200,7 @@ pub enum AuthOutcomeKind {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProxyRoute {
     pub id: String,
     pub name: String,
@@ -243,14 +243,14 @@ pub struct ModelProvider {
     pub models: Vec<ModelDescriptor>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelSelection {
     pub provider: String,
     pub model: String,
     pub reasoning_effort: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CatalogEvent {
     Presets(Vec<Preset>),
     Skills(Vec<Skill>),
@@ -272,13 +272,13 @@ pub enum CatalogEvent {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QuestionOption {
     pub label: String,
     pub description: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Question {
     pub id: String,
     pub question: String,
@@ -287,13 +287,13 @@ pub struct Question {
     pub multi_select: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AsapQueueOperation {
     Submit,
     Clear,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum InteractionEvent {
     BtwExchange {
         id: String,
@@ -381,7 +381,7 @@ pub enum InteractionEvent {
     Heartbeat,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum AgentEvent {
     Mcp(crate::mcp::McpEvent),
     Session(SessionEvent),

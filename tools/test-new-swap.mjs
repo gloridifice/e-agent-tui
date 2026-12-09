@@ -84,6 +84,16 @@ const ctx = {
   },
   get(name) {
     if (name === 'agents') return agents
+    if (name === 'apiProxy') {
+      const ok = (value) => ({ result: { ok: true, value } })
+      return {
+        llm: { models: async () => ok({ groups: [] }) },
+        sessions: { selectModel: async ({ payload: { sessionId, ...selected } }) => {
+          if (sessionId !== agentB.id) throw new Error('model selection targeted the wrong session')
+          return ok({ selected })
+        } },
+      }
+    }
     if (name === 'sessionPersistence') {
       return {
         list: async () => [{ id: agentC.id }],
@@ -96,6 +106,8 @@ const ctx = {
     return undefined
   },
   on() { return () => {} },
+  // This routing harness does not run the optional question mux.
+  inject() { return () => {} },
   effect(fn) { fn(); return () => {} },
 }
 apply(ctx, {})

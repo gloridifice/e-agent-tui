@@ -15,7 +15,8 @@ pub async fn wait_for_deadline(deadline: Option<std::time::Instant>) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BackendId {
     Pi,
     Dsh,
@@ -40,7 +41,7 @@ impl BackendId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Binding {
     pub instance: u64,
     pub epoch: u64,
@@ -179,6 +180,9 @@ pub struct Capabilities {
     pub native_child_observation: Support,
     pub native_child_control: Support,
     pub host_tools: Support,
+    /// Explicit native evidence negotiated at attachment, when advertised.
+    pub prompt_admission: Support,
+    pub prompt_settlement: Support,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -7,16 +7,10 @@
 members = [
     "crates/e-agent",
     "crates/e-runtime",
-    "crates/e-dsh",
-    "crates/e-pi",
+    "crates/e-server",
     "crates/e-tui",
-    "crates/e-codex",
-    "crates/e-antigravity",
 ]
 default-members = ["crates/e-agent"]
-# Historical offline vendoring (discontinued; see AGENTS.md) — excluded so
-# a local legacy fallback can never join the workspace again.
-exclude = ["crates/e-dsh/vendor"]
 resolver = "2"
 
 [workspace.package]
@@ -28,6 +22,7 @@ homepage = "https://github.com/gloridifice/e"
 
 [workspace.dependencies]
 e-runtime = { version = "=2.0.0", path = "crates/e-runtime" }
+e-server = { version = "=2.0.0", path = "crates/e-server" }
 e-tui = { version = "=2.0.0", path = "crates/e-tui", default-features = false }
 
 [workspace.metadata.release]

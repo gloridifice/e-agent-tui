@@ -68,20 +68,20 @@ impl AppTaskStrip {
         }
     }
 
-    pub(crate) fn settle(&mut self, id: &str, succeeded: bool, now: Instant) {
-        if let Some(entry) = self
+    pub(crate) fn settle(&mut self, id: &str, succeeded: bool, now: Instant) -> Option<usize> {
+        let entry = self
             .entries
             .iter_mut()
-            .find(|entry| entry.id == id && entry.expires.is_none())
-        {
-            entry.task.status = if succeeded {
-                DelegatedStatus::Done
-            } else {
-                DelegatedStatus::Failed
-            };
-            entry.expires = Some(now + SETTLED_DISPLAY);
-            self.stop_retry_clock_if_idle();
-        }
+            .find(|entry| entry.id == id && entry.expires.is_none())?;
+        entry.task.status = if succeeded {
+            DelegatedStatus::Done
+        } else {
+            DelegatedStatus::Failed
+        };
+        entry.expires = Some(now + SETTLED_DISPLAY);
+        let slot = entry.task.slot;
+        self.stop_retry_clock_if_idle();
+        Some(slot)
     }
 
     fn stop_retry_clock_if_idle(&mut self) {

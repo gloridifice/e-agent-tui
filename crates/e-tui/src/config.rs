@@ -468,14 +468,12 @@ impl Config {
         &self,
         agent: e_runtime::BackendId,
     ) -> Option<&crate::model_marks::ModelMarks> {
-        let mut scopes = self
-            .runtime_models
-            .iter()
-            .filter(|scope| scope.backend == agent.name());
-        let saved = scopes.next();
-        if scopes.next().is_some() {
-            return None;
-        }
+        let saved = e_runtime::model_preferences::unique_backend_scope(
+            &self.runtime_models,
+            agent,
+            |scope| &scope.backend,
+        )
+        .ok()?;
         if self
             .model_scope
             .as_ref()
@@ -491,14 +489,12 @@ impl Config {
         &self,
         agent: e_runtime::BackendId,
     ) -> Option<&crate::model_defaults::ModelDefaultEfforts> {
-        let mut scopes = self
-            .runtime_models
-            .iter()
-            .filter(|scope| scope.backend == agent.name());
-        let first = scopes.next();
-        if scopes.next().is_some() {
-            return None;
-        }
+        let first = e_runtime::model_preferences::unique_backend_scope(
+            &self.runtime_models,
+            agent,
+            |scope| &scope.backend,
+        )
+        .ok()?;
         if self
             .model_scope
             .as_ref()
@@ -516,9 +512,16 @@ impl Config {
         provider: &str,
         model: &str,
     ) -> bool {
-        self.route_defaults(agent)
-            .and_then(|defaults| defaults.get(provider, model))
-            .is_some()
+        self.saved_route_effort(agent, provider, model).is_some()
+    }
+
+    pub fn saved_route_effort(
+        &self,
+        agent: e_runtime::BackendId,
+        provider: &str,
+        model: &str,
+    ) -> Option<&str> {
+        self.route_defaults(agent)?.get(provider, model)
     }
 
     pub fn route_effort(
@@ -551,12 +554,7 @@ impl Config {
         &self,
         letter: char,
     ) -> Option<(e_runtime::BackendId, &crate::model_marks::ModelMark)> {
-        use e_runtime::BackendId::*;
-        let mut routes = [Pi, Dsh, Codex, Antigravity]
-            .into_iter()
-            .filter_map(|agent| Some((agent, self.backend_marks(agent)?.get(letter)?)));
-        let route = routes.next()?;
-        routes.next().is_none().then_some(route)
+        e_runtime::model_preferences::unique_marked_route(letter, |agent| self.backend_marks(agent))
     }
 
     pub(crate) fn active_mark(&self, letter: char) -> Option<&crate::model_marks::ModelMark> {

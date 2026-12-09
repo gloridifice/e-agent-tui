@@ -1813,10 +1813,11 @@ impl InputState {
         InputAction::ToggleMultiline
     }
 
-    fn push_history(&mut self, text: String) {
+    pub fn push_history(&mut self, text: String) {
         self.history.push(text);
         if self.history.len() > self.history_limit {
             self.history.remove(0);
+            self.hist_idx = self.hist_idx.map(|index| index.saturating_sub(1));
         }
     }
 

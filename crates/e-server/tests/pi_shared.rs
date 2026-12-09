@@ -1,0 +1,1018 @@
+use std::{
+    fs,
+    io::{self, BufRead, Read, Write},
+    net::TcpStream,
+    path::Path,
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+use e_runtime::{
+    agent::{InteractionEvent, SessionEvent, TimelineEvent, TimelineFact},
+    local_ipc::{Connection, Endpoint},
+    shared_session::{
+        Action, AttachMode, AttachTarget, ClientMessage, Cursor, FrontendPresence, HistoryFact,
+        PresenceSnapshot, ServerMessage, Update,
+    },
+    AgentEvent, BackendId, Binding, QuestionAnswer,
+};
+use e_server::storage::{ConversationId, RecordContent, Store, TaskChildState, TaskDeliveryState};
+use serde_json::{json, Value};
+
+const CHILD_BRIEF: &str = "Return the shared Pi fixture's child answer";
+const CHILD_ANSWER: &str = "Deterministic Codex child answer";
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let args: Vec<_> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("--mode") => native_fixture(&args),
+        Some("app-server") => codex_fixture(),
+        None => {
+            tokio::time::timeout(Duration::from_secs(30), sharing())
+                .await
+                .expect("shared Pi timeout");
+            tokio::time::timeout(Duration::from_secs(30), queue_after_turn())
+                .await
+                .expect("shared Pi queue timeout");
+            println!("Pi native worker, shared handoff, managed delegation, and queues passed");
+        }
+        _ => panic!("unexpected fixture arguments: {args:?}"),
+    }
+}
+
+async fn next(client: &mut Connection) -> ServerMessage {
+    let message: ServerMessage = client.recv().await.unwrap().expect("session disconnected");
+    match &message {
+        ServerMessage::Error { message }
+        | ServerMessage::Update {
+            update: Update::Failure(message),
+            ..
+        } => panic!("{message}"),
+        _ => message,
+    }
+}
+
+async fn queue_after_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("workspace");
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join("queue-fixture"), []).unwrap();
+    let endpoint = Endpoint::new(temp.path().join("state")).unwrap();
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_e-server"))
+        .arg("--state-dir")
+        .arg(endpoint.state_dir())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut a = loop {
+        assert!(server.try_wait().unwrap().is_none());
+        if let Ok(client) = endpoint.connect().await {
+            break client;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    a.send(&ClientMessage::Attach {
+        target: AttachTarget::NewPi {
+            cwd: Some(cwd.clone()),
+            executable: Some(std::env::current_exe().unwrap()),
+            route: None,
+            project_approval: Some(false),
+        },
+    })
+    .await
+    .unwrap();
+    let ServerMessage::Attached {
+        conversation,
+        control,
+        ..
+    } = next(&mut a).await
+    else {
+        panic!("missing attachment");
+    };
+    a.send(&ClientMessage::Act {
+        generation: control.generation,
+        id: 1,
+        binding: None,
+        action: Action::Prompt {
+            text: "initial".into(),
+        },
+    })
+    .await
+    .unwrap();
+    let binding = loop {
+        if let ServerMessage::Update {
+            update: Update::Binding(Some(binding)),
+            ..
+        } = next(&mut a).await
+        {
+            break binding;
+        }
+    };
+    assert_eq!(reply(&mut a, 1).await, None);
+    let queue = |text: &str| Action::QueueAfterTurn { text: text.into() };
+    let mut b = endpoint.connect().await.unwrap();
+    b.send(&ClientMessage::Attach {
+        target: AttachTarget::Existing {
+            conversation: conversation.clone(),
+            cursor: Some(unretained_cursor()),
+        },
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(next(&mut b).await, ServerMessage::Attached { control, .. } if !control.controller)
+    );
+    assert_rejected(
+        &mut b,
+        control.generation,
+        1,
+        binding,
+        queue("observer"),
+        "Observer",
+    )
+    .await;
+    assert_rejected(
+        &mut a,
+        control.generation,
+        2,
+        binding,
+        queue("//temporary route"),
+        "Send a bounded ordinary",
+    )
+    .await;
+    for (id, text) in [
+        (3, "second"),
+        (4, "uncertain"),
+        (5, "must not start"),
+        (6, "cancelled"),
+    ] {
+        assert_eq!(
+            act(&mut a, control.generation, id, binding, queue(text)).await,
+            None
+        );
+    }
+    assert_rejected(
+        &mut a,
+        control.generation,
+        7,
+        binding,
+        queue("overflow"),
+        "The after-turn queue is full",
+    )
+    .await;
+    assert_rejected(
+        &mut b,
+        control.generation,
+        2,
+        binding,
+        Action::CancelQueuedPrompt,
+        "Observer",
+    )
+    .await;
+    assert_eq!(
+        act(
+            &mut a,
+            control.generation,
+            8,
+            binding,
+            Action::CancelQueuedPrompt
+        )
+        .await,
+        None
+    );
+    fs::write(cwd.join("release-compaction"), []).unwrap();
+    loop {
+        if matches!(next(&mut a).await, ServerMessage::Update { update: Update::Agent(
+            AgentEvent::Timeline(TimelineEvent::Append(record))), .. }
+            if matches!(record.fact, TimelineFact::AutoCompactionFinished { .. }))
+        {
+            break;
+        }
+    }
+    let mut watch = endpoint.connect().await.unwrap();
+    watch
+        .send(&ClientMessage::WatchPresence {
+            conversations: vec![conversation.clone()],
+        })
+        .await
+        .unwrap();
+    a.send(&ClientMessage::Detach).await.unwrap();
+    b.send(&ClientMessage::Detach).await.unwrap();
+    loop {
+        let presence: PresenceSnapshot = watch.recv().await.unwrap().unwrap();
+        if presence.rows == [(conversation.clone(), FrontendPresence::Unattached)] {
+            break;
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(cwd.join("native-wire")).unwrap(),
+        "start\ninitial\n"
+    );
+    let sql = rusqlite::Connection::open_with_flags(
+        endpoint.state_dir().join("history.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let states = || {
+        let mut statement = sql.prepare("SELECT state FROM deliveries WHERE conversation = ? AND run IS NOT NULL ORDER BY rowid").unwrap();
+        statement
+            .query_map([&conversation], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    use e_server::storage::DeliveryState;
+    let settled = DeliveryState::Settled as i64;
+    assert_eq!(
+        states(),
+        [DeliveryState::Accepted as i64],
+        "compaction completion must not release the still-running turn"
+    );
+    fs::write(cwd.join("release-initial"), []).unwrap();
+    while states() != [settled, settled, DeliveryState::Uncertain as i64] {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut c = endpoint.connect().await.unwrap();
+    loop {
+        c.send(&ClientMessage::Attach {
+            target: AttachTarget::Existing {
+                conversation: conversation.clone(),
+                cursor: Some(unretained_cursor()),
+            },
+        })
+        .await
+        .unwrap();
+        let ServerMessage::Attached {
+            binding: active,
+            mode: AttachMode::Snapshot { state_events, .. },
+            ..
+        } = next(&mut c).await
+        else {
+            panic!("missing queue replacement snapshot");
+        };
+        if active.is_none() {
+            let ServerMessage::History { entries, .. } = next(&mut c).await else {
+                panic!("missing durable history page");
+            };
+            let users: Vec<_> = entries
+                .iter()
+                .filter_map(|entry| match &entry.fact {
+                    HistoryFact::User(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(users.last(), Some(&"second"), "history page: {users:?}");
+            assert!(users
+                .iter()
+                .all(|text| matches!(*text, "initial" | "second")));
+            let mut recovered = false;
+            for _ in 0..state_events {
+                recovered |= matches!(next(&mut c).await, ServerMessage::SnapshotPromptQueue { prompts } if prompts == ["uncertain", "must not start"]);
+            }
+            assert!(recovered, "failed and held queue entries were not retained");
+            break;
+        }
+        drop(c);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        c = endpoint.connect().await.unwrap();
+    }
+    assert_eq!(
+        states(),
+        [settled, settled, DeliveryState::Uncertain as i64]
+    );
+    assert_eq!(
+        fs::read_to_string(cwd.join("native-wire")).unwrap(),
+        "start\ninitial\nsecond\nuncertain\n"
+    );
+    server.kill().await.unwrap();
+}
+
+async fn sharing() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("workspace");
+    fs::create_dir(&cwd).unwrap();
+    let endpoint = Endpoint::new(temp.path().join("state")).unwrap();
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_e-server"))
+        .arg("--state-dir")
+        .arg(endpoint.state_dir())
+        .env("EAGENT_CODEX_EXECUTABLE", std::env::current_exe().unwrap())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut a = loop {
+        assert!(server.try_wait().unwrap().is_none());
+        if let Ok(client) = endpoint.connect().await {
+            break client;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    a.send(&ClientMessage::Attach {
+        target: AttachTarget::NewPi {
+            cwd: Some(cwd.clone()),
+            executable: Some(std::env::current_exe().unwrap()),
+            route: None,
+            project_approval: None,
+        },
+    })
+    .await
+    .unwrap();
+    let ServerMessage::Attached {
+        conversation,
+        backend: BackendId::Pi,
+        control,
+        binding: None,
+        ..
+    } = next(&mut a).await
+    else {
+        panic!("new Pi attachment must be lazy")
+    };
+    assert!(control.controller);
+    assert!(
+        matches!(next(&mut a).await, ServerMessage::History { entries, .. } if entries.is_empty())
+    );
+    assert!(!cwd.join("native-wire").exists());
+    a.send(&ClientMessage::Act {
+        generation: control.generation,
+        id: 1,
+        binding: None,
+        action: Action::Prompt {
+            text: "ordinary Pi fixture prompt".into(),
+        },
+    })
+    .await
+    .unwrap();
+    let mut echo = false;
+    let mut session = None;
+    loop {
+        match next(&mut a).await {
+            ServerMessage::Update {
+                update: Update::Agent(AgentEvent::Session(SessionEvent::Attached(attached))),
+                ..
+            } => session = Some(attached.id),
+            ServerMessage::Update {
+                update: Update::Agent(AgentEvent::Timeline(TimelineEvent::Append(record))),
+                ..
+            } => {
+                echo |= matches!(&record.fact, TimelineFact::UserMessage { text, .. } if text == "ordinary Pi fixture prompt");
+            }
+            ServerMessage::Reply { id: 1, error } => {
+                assert!(
+                    error.is_none() && echo,
+                    "Pi IPC admission must follow the matching native echo: {error:?}"
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+    let session = session.expect("missing Pi native attachment");
+    let mut b = endpoint.connect().await.unwrap();
+    b.send(&ClientMessage::Attach {
+        target: AttachTarget::Existing {
+            conversation: conversation.clone(),
+            cursor: Some(unretained_cursor()),
+        },
+    })
+    .await
+    .unwrap();
+    let ServerMessage::Attached {
+        conversation: same,
+        backend: BackendId::Pi,
+        binding: Some(binding),
+        stream,
+        sequence,
+        control: observer,
+        ..
+    } = next(&mut b).await
+    else {
+        panic!("late join did not find the original Pi binding")
+    };
+    assert_eq!(same, conversation);
+    assert!(!observer.controller);
+    assert!(
+        matches!(next(&mut b).await, ServerMessage::History { entries, .. } if entries.iter().any(|entry| matches!(&entry.fact, HistoryFact::User(text) if text == "ordinary Pi fixture prompt")))
+    );
+    let cursor = Cursor {
+        stream,
+        sequence,
+        before: None,
+    };
+    fs::write(cwd.join("ask"), b"").unwrap();
+    loop {
+        if matches!(next(&mut b).await, ServerMessage::Update { update: Update::Agent(AgentEvent::Interaction(
+            InteractionEvent::Approval { id, label, review: None, .. })), .. }
+            if id == "confirm-1" && label == "Continue fixture?")
+        {
+            break;
+        }
+    }
+    a.send(&ClientMessage::Detach).await.unwrap();
+    b.send(&ClientMessage::Detach).await.unwrap();
+    let mut watch = endpoint.connect().await.unwrap();
+    watch
+        .send(&ClientMessage::WatchPresence {
+            conversations: vec![conversation.clone()],
+        })
+        .await
+        .unwrap();
+    loop {
+        let presence: PresenceSnapshot = watch.recv().await.unwrap().unwrap();
+        if presence.rows == [(conversation.clone(), FrontendPresence::Unattached)] {
+            break;
+        }
+    }
+    let mut c = endpoint.connect().await.unwrap();
+    c.send(&ClientMessage::Attach {
+        target: AttachTarget::Existing {
+            conversation: conversation.clone(),
+            cursor: Some(unretained_cursor()),
+        },
+    })
+    .await
+    .unwrap();
+    let ServerMessage::Attached {
+        conversation: same,
+        backend: BackendId::Pi,
+        binding: Some(current),
+        control,
+        mode: AttachMode::Snapshot { state_events, .. },
+        ..
+    } = next(&mut c).await
+    else {
+        panic!("missing replacement snapshot for pending Pi confirmation")
+    };
+    assert_eq!(same, conversation);
+    assert_eq!(current, binding);
+    assert!(control.controller);
+    let ServerMessage::History { entries, .. } = next(&mut c).await else {
+        panic!("missing reconnect history")
+    };
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(&entry.fact, HistoryFact::User(_)))
+            .count(),
+        1
+    );
+    let mut confirmation = false;
+    for _ in 0..state_events {
+        confirmation |= matches!(next(&mut c).await, ServerMessage::SnapshotEvent { event:
+            AgentEvent::Interaction(InteractionEvent::Approval { id, label, reason, review: None, .. }) }
+            if id == "confirm-1" && label == "Continue fixture?" && reason == "Exact native reason");
+    }
+    assert!(
+        confirmation,
+        "pending confirmation must survive last detach"
+    );
+    let mut d = endpoint.connect().await.unwrap();
+    d.send(&ClientMessage::Attach {
+        target: AttachTarget::Existing {
+            conversation: conversation.clone(),
+            cursor: Some(cursor),
+        },
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(next(&mut d).await, ServerMessage::Attached { mode: AttachMode::Resume, control: observer, .. }
+        if !observer.controller && observer.generation == control.generation)
+    );
+    loop {
+        if matches!(next(&mut d).await, ServerMessage::Update { update: Update::Agent(AgentEvent::Interaction(
+            InteractionEvent::Approval { id, .. })), .. } if id == "confirm-1")
+        {
+            break;
+        }
+    }
+    d.send(&ClientMessage::TakeControl {
+        id: 1,
+        generation: control.generation,
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply(&mut d, 1).await, None);
+    let generation = control.generation + 1;
+    let confirm = |native: &str, id: &str, allow| Action::AnswerConfirmation {
+        session_id: native.into(),
+        request_id: id.into(),
+        allow,
+    };
+    assert_rejected(
+        &mut c,
+        generation,
+        1,
+        binding,
+        confirm(&session, "confirm-1", false),
+        "Observer",
+    )
+    .await;
+    assert_rejected(
+        &mut d,
+        control.generation,
+        2,
+        binding,
+        confirm(&session, "confirm-1", false),
+        "Stale control generation",
+    )
+    .await;
+    assert_rejected(
+        &mut d,
+        generation,
+        3,
+        Binding {
+            epoch: binding.epoch + 1,
+            ..binding
+        },
+        confirm(&session, "confirm-1", false),
+        "Stale native binding",
+    )
+    .await;
+    assert_rejected(
+        &mut d,
+        generation,
+        4,
+        binding,
+        confirm("other-session", "confirm-1", false),
+        "Confirmation is no longer pending",
+    )
+    .await;
+    assert_rejected(
+        &mut d,
+        generation,
+        5,
+        binding,
+        confirm(&session, "wrong-request", false),
+        "Confirmation is no longer pending",
+    )
+    .await;
+    assert_eq!(
+        act(
+            &mut d,
+            generation,
+            6,
+            binding,
+            confirm(&session, "confirm-1", true)
+        )
+        .await,
+        None
+    );
+    // The fixture releases the next request only after the duplicate check, so
+    // this must be rejected for consumption, not for a conflicting question.
+    assert_rejected(
+        &mut d,
+        generation,
+        7,
+        binding,
+        confirm(&session, "confirm-1", false),
+        "Confirmation is no longer pending",
+    )
+    .await;
+    fs::write(cwd.join("choose"), b"").unwrap();
+    loop {
+        if matches!(next(&mut d).await, ServerMessage::Update { update: Update::Agent(AgentEvent::Interaction(
+            InteractionEvent::Question { request_id, session_id, questions })), .. }
+            if request_id == "select-1" && session_id == session && questions[0].options.as_ref().unwrap()[1].label == "second")
+        {
+            break;
+        }
+    }
+    let select = |label: &str| Action::AnswerQuestions {
+        session_id: session.clone(),
+        request_id: "select-1".into(),
+        answers: vec![QuestionAnswer {
+            id: "value".into(),
+            selected: vec![label.into()],
+            custom: None,
+        }],
+    };
+    assert_rejected(
+        &mut d,
+        generation,
+        8,
+        binding,
+        select("wrong option"),
+        "Choose one",
+    )
+    .await;
+    let conversation_id = ConversationId::parse(&conversation).unwrap();
+    let read_tasks = || {
+        Store::inspect_tasks(
+            Some(endpoint.state_dir().to_owned()),
+            conversation_id.clone(),
+            None,
+        )
+    };
+    loop {
+        let tasks = read_tasks().await.unwrap();
+        assert_eq!(tasks.len(), 1, "repeated call must admit only one child");
+        let task = &tasks[0];
+        assert!(task.parent_run.is_some());
+        assert_eq!(task.delivery_state, TaskDeliveryState::Pending);
+        match task.child_state {
+            TaskChildState::Completed => break,
+            TaskChildState::Queued | TaskChildState::Running => {}
+            other => panic!(
+                "unexpected child state {other:?}: {task:?}; fixture: {:?}",
+                fs::read_to_string(cwd.join("codex-failure")).ok()
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        act(&mut d, generation, 9, binding, select("second")).await,
+        None
+    );
+    loop {
+        if matches!(next(&mut d).await, ServerMessage::Update { update: Update::Agent(AgentEvent::Timeline(TimelineEvent::Append(record))), .. }
+            if matches!(&record.fact, TimelineFact::RunFinished))
+        {
+            break;
+        }
+    }
+    loop {
+        let tasks = read_tasks().await.unwrap();
+        assert_eq!(tasks.len(), 1);
+        if tasks[0].delivery_state == TaskDeliveryState::Consumed {
+            break;
+        }
+        assert_ne!(tasks[0].delivery_state, TaskDeliveryState::Unreconciled);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let wire = fs::read_to_string(cwd.join("native-wire")).unwrap();
+    assert_eq!(
+        fs::read_to_string(cwd.join("codex-turns")).unwrap(),
+        "child\n"
+    );
+    assert_eq!(wire.lines().filter(|line| *line == "start").count(), 1);
+    assert_eq!(wire.lines().filter(|line| *line == "prompt").count(), 1);
+    assert_eq!(
+        wire.lines()
+            .filter(|line| line.starts_with("decision "))
+            .collect::<Vec<_>>(),
+        ["decision confirm-1 true", "decision select-1 second"]
+    );
+    server.kill().await.unwrap();
+    let store = Store::open(Some(endpoint.state_dir().to_owned()))
+        .await
+        .unwrap();
+    let lease = store.acquire(conversation_id).await.unwrap();
+    assert!(lease.unsettled(None).await.unwrap().is_empty());
+    let bindings = lease.bindings().await.unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].agent_instance, "pi");
+    assert_eq!(bindings[0].native.as_ref().unwrap().source_id, "fixture-id");
+    let records = lease
+        .records(lease.watermark().await.unwrap(), Default::default())
+        .await
+        .unwrap()
+        .records;
+    assert_eq!(records.iter().filter(|(_, row)| matches!(&row.content, RecordContent::Assistant { text, .. } if text == "Pi fixture finished")).count(), 1);
+}
+
+async fn reply(client: &mut Connection, expected: u64) -> Option<String> {
+    loop {
+        if let ServerMessage::Reply { id, error } = next(client).await {
+            assert_eq!(id, expected);
+            return error;
+        }
+    }
+}
+
+async fn act(
+    client: &mut Connection,
+    generation: u64,
+    id: u64,
+    binding: Binding,
+    action: Action,
+) -> Option<String> {
+    client
+        .send(&ClientMessage::Act {
+            generation,
+            id,
+            binding: Some(binding),
+            action,
+        })
+        .await
+        .unwrap();
+    reply(client, id).await
+}
+
+async fn assert_rejected(
+    client: &mut Connection,
+    generation: u64,
+    id: u64,
+    binding: Binding,
+    action: Action,
+    expected: &str,
+) {
+    let error = act(client, generation, id, binding, action)
+        .await
+        .expect("accepted invalid Pi decision");
+    assert!(
+        error.starts_with(expected),
+        "expected {expected:?}, got {error:?}"
+    );
+}
+
+fn wait_for_file(name: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !Path::new(name).exists() {
+        assert!(Instant::now() < deadline, "test did not signal {name}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn unretained_cursor() -> Cursor {
+    Cursor {
+        stream: "retired-actor".into(),
+        sequence: 0,
+        before: None,
+    }
+}
+
+#[derive(Clone)]
+struct TaskBridge {
+    address: std::net::SocketAddr,
+    token: String,
+    session: String,
+}
+
+impl TaskBridge {
+    fn from_env(session: &Path) -> Self {
+        let url = std::env::var("EAGENT_APP_BRIDGE_URL").expect("missing Pi tasks endpoint");
+        let address: std::net::SocketAddr = url
+            .strip_prefix("http://")
+            .and_then(|url| url.strip_suffix("/tasks"))
+            .expect("invalid Pi tasks endpoint")
+            .parse()
+            .unwrap();
+        assert!(address.ip().is_loopback());
+        Self {
+            address,
+            token: std::env::var("EAGENT_APP_BRIDGE_TOKEN").expect("missing Pi tasks token"),
+            session: session.to_str().unwrap().to_owned(),
+        }
+    }
+
+    fn post(&self, mut request: Value) -> (u16, Value) {
+        if request.get("session_id").is_none() {
+            request["session_id"] = json!(self.session);
+        }
+        let body = request.to_string();
+        let mut socket = TcpStream::connect_timeout(&self.address, Duration::from_secs(2)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        socket
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(socket, "POST /tasks HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", self.address, self.token, body.len()).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, serde_json::from_str(body).unwrap())
+    }
+
+    fn ok(&self, request: Value) -> Value {
+        let (code, body) = self.post(request);
+        assert_eq!(code, 200, "{body}");
+        body
+    }
+
+    fn delegate(&self) -> (Value, JoinHandle<Value>) {
+        let caps = self.ok(json!({"action":"capabilities"}));
+        let targets = caps["targets"].as_array().unwrap();
+        let target = targets
+            .iter()
+            .find(|target| target["agent"] == "codex")
+            .unwrap();
+        assert_eq!(target["mode"], "native");
+        assert_eq!(target["available"], true);
+        let request = json!({"action":"delegate", "call_id":"fixture-call", "agent":"codex",
+            "prompt":CHILD_BRIEF, "label":"Managed"});
+        let mut wrong_session = request.clone();
+        // Pi's native file is the attachment key, not the ID inside its header.
+        wrong_session["session_id"] = json!("fixture-id");
+        let (code, error) = self.post(wrong_session);
+        assert_eq!(code, 403, "{error}");
+        assert_ne!(error["code"], "parent_run_pending");
+        let result = self.ok(request.clone());
+        let task = result["task_id"].clone();
+        assert!(task.is_string());
+        assert_eq!(self.ok(request)["task_id"], task);
+        assert_eq!(
+            self.ok(json!({"action":"status", "task_id":task}))["task_id"],
+            task
+        );
+        let receiver = self.clone();
+        let receive = std::thread::spawn(move || {
+            let result = receiver.ok(json!({"action":"receive"}));
+            assert!(
+                Path::new("pi-finishing").exists(),
+                "child result offered during the ordinary Pi run"
+            );
+            result
+        });
+        (task, receive)
+    }
+
+    fn consume(&self, task: Value, receiver: JoinHandle<Value>) {
+        let delivery = receiver.join().unwrap();
+        assert_eq!(delivery["task_id"], task);
+        assert_eq!(delivery["agent"], "codex");
+        assert_eq!(delivery["result"], CHILD_ANSWER);
+        let (code, error) = self.post(json!({"action":"status", "task_id":task}));
+        assert_eq!(code, 403, "{error}");
+        assert_eq!(error["code"], "parent_run_pending");
+        let receipt = delivery["receipt"].as_str().expect("missing receipt");
+        let wrong = if receipt.starts_with('0') { "1" } else { "0" }.repeat(32);
+        let (code, error) = self.post(json!({"action":"receipt", "task_id":task, "receipt":wrong}));
+        assert_eq!(code, 409, "{error}");
+        // Emulate the companion's result-triggered follow-up and agent_end receipt.
+        emit(json!({"type":"agent_start"}));
+        emit(
+            json!({"type":"message_end","message":{"role":"custom","customType":"pie-app-task-result",
+            "details":{"task_id":task,"receipt":receipt},"content":delivery.to_string()}}),
+        );
+        emit(json!({"type":"turn_start"}));
+        let (code, error) = self.post(json!({"action":"delegate", "call_id":"result-followup",
+            "agent":"codex", "prompt":"This must not launch from a Pi result follow-up"}));
+        assert_eq!(code, 403, "{error}");
+        assert_eq!(error["code"], "parent_run_pending");
+        finish_pi_turn("Pi fixture incorporated the child answer");
+        self.ok(json!({"action":"receipt", "task_id":task, "receipt":receipt}));
+    }
+}
+
+fn emit(value: Value) {
+    println!("{value}");
+    io::stdout().flush().unwrap();
+}
+
+fn finish_pi_turn(text: &str) {
+    let assistant =
+        json!({"role":"assistant","content":[{"type":"text","text":text}],"stopReason":"stop"});
+    emit(json!({"type":"message_end","message":assistant}));
+    emit(json!({"type":"turn_end","message":assistant}));
+    emit(json!({"type":"agent_settled"}));
+}
+
+fn codex_fixture() {
+    std::panic::set_hook(Box::new(|error| {
+        let _ = fs::write("codex-failure", error.to_string());
+    }));
+    assert!(std::env::var_os("EAGENT_APP_BRIDGE_URL").is_none());
+    assert!(std::env::var_os("EAGENT_APP_BRIDGE_TOKEN").is_none());
+    let cwd = std::env::current_dir().unwrap();
+    assert!(cwd.join("native-wire").is_file());
+    for line in io::stdin().lock().lines() {
+        let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let params = &request["params"];
+        let reply = |result| emit(json!({"id":request["id"],"result":result}));
+        match request["method"].as_str().unwrap() {
+            "initialize" => reply(json!({"userAgent":"codex-fixture"})),
+            "initialized" => {}
+            "model/list" => reply(json!({"data":[]})),
+            "thread/start" => {
+                assert!(params["config"].get("mcp_servers.e-agent").is_none());
+                let requested = Path::new(params["cwd"].as_str().unwrap());
+                assert_eq!(
+                    requested.canonicalize().unwrap(),
+                    cwd.canonicalize().unwrap()
+                );
+                reply(
+                    json!({"cwd":cwd,"model":"fixture-model","modelProvider":"test",
+                    "thread":{"id":"child","cwd":cwd,"preview":"","createdAt":0,"status":{"type":"idle"}}}),
+                );
+            }
+            "turn/start" => {
+                let prompt = params["input"][0]["text"].as_str().unwrap();
+                assert!(
+                    prompt.ends_with(&format!(
+                        "<delegated_task>\n{CHILD_BRIEF}\n</delegated_task>"
+                    )),
+                    "{prompt}"
+                );
+                let mut wire = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("codex-turns")
+                    .unwrap();
+                writeln!(wire, "child").unwrap();
+                reply(json!({"turn":{"id":"turn","status":"inProgress","items":[]}}));
+                emit(
+                    json!({"method":"item/completed","params":{"threadId":"child","turnId":"turn",
+                    "item":{"id":"assistant","type":"agentMessage","text":CHILD_ANSWER}}}),
+                );
+                emit(
+                    json!({"method":"turn/completed","params":{"threadId":"child",
+                    "turn":{"id":"turn","status":"completed","items":[]}}}),
+                );
+            }
+            _ => panic!("unexpected Codex command: {request}"),
+        }
+    }
+}
+
+fn native_fixture(args: &[String]) {
+    let dir = args
+        .windows(2)
+        .find(|pair| pair[0] == "--session-dir")
+        .unwrap();
+    let session = Path::new(&dir[1]).join("fixture.jsonl");
+    let cwd = std::env::current_dir().unwrap();
+    assert_eq!(
+        args.iter().any(|arg| arg == "--no-approve"),
+        cwd.join("queue-fixture").exists()
+    );
+    assert!(!args.iter().any(|arg| arg == "--approve"));
+    let mut wire = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("native-wire")
+        .unwrap();
+    writeln!(wire, "start").unwrap();
+    let model =
+        json!({"id":"fixture-model","name":"Fixture","provider":"fixture","contextWindow":65536});
+    let bridge = TaskBridge::from_env(&session);
+    let mut managed = None;
+    for line in io::stdin().lock().lines() {
+        let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let command = request["type"].as_str().unwrap();
+        let reply = |data| {
+            emit(
+                json!({"id":request["id"],"type":"response","command":command,"success":true,"data":data}),
+            )
+        };
+        match command {
+            "get_state" => reply(
+                json!({"sessionId":"fixture-id","sessionFile":session,"isStreaming":false,"model":model,"thinkingLevel":"off"}),
+            ),
+            "get_commands" => reply(json!({"commands":[]})),
+            "get_messages" => reply(json!({"messages":[]})),
+            "get_available_models" => reply(json!({"models":[model]})),
+            "get_session_stats" => reply(json!({"sessionId":"fixture-id","cost":0})),
+            "prompt" => {
+                let queue_fixture = cwd.join("queue-fixture").exists();
+                if queue_fixture {
+                    let text = request["message"].as_str().unwrap();
+                    writeln!(wire, "{text}").unwrap();
+                    if text == "uncertain" {
+                        return;
+                    }
+                    assert!(matches!(text, "initial" | "second"));
+                } else {
+                    writeln!(wire, "prompt").unwrap();
+                }
+                fs::write(
+                    &session,
+                    format!(
+                        "{}\n",
+                        json!({"type":"session","version":3,"id":"fixture-id","cwd":cwd})
+                    ),
+                )
+                .unwrap();
+                reply(json!({"disposition":"started"}));
+                emit(json!({"type":"agent_start"}));
+                emit(
+                    json!({"type":"message_end","message":{"role":"user","content":[{"type":"text","text":request["message"]}]}}),
+                );
+                emit(json!({"type":"turn_start"}));
+                if queue_fixture {
+                    if request["message"] == "initial" {
+                        emit(json!({"type":"compaction_start","reason":"threshold"}));
+                        wait_for_file("release-compaction");
+                        emit(json!({"type":"compaction_end","reason":"threshold"}));
+                        wait_for_file("release-initial");
+                    }
+                    finish_pi_turn("queue fixture finished");
+                    continue;
+                }
+                wait_for_file("ask");
+                managed = Some(bridge.delegate());
+                emit(
+                    json!({"type":"extension_ui_request","id":"confirm-1","method":"confirm","title":"Continue fixture?","message":"Exact native reason"}),
+                );
+            }
+            "extension_ui_response" if request["id"] == "confirm-1" => {
+                assert_eq!(request["confirmed"], true);
+                writeln!(wire, "decision confirm-1 true").unwrap();
+                wait_for_file("choose");
+                emit(
+                    json!({"type":"extension_ui_request","id":"select-1","method":"select","title":"Pick fixture value","options":["first", "second"]}),
+                );
+            }
+            "extension_ui_response" if request["id"] == "select-1" => {
+                assert_eq!(request["value"], "second");
+                writeln!(wire, "decision select-1 second").unwrap();
+                fs::write("pi-finishing", b"").unwrap();
+                finish_pi_turn("Pi fixture finished");
+                let (task, receiver) = managed.take().expect("managed task");
+                bridge.consume(task, receiver);
+            }
+            _ => panic!("unexpected Pi command: {request}"),
+        }
+    }
+}

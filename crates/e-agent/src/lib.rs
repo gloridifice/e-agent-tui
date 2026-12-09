@@ -1,8 +1,4 @@
-//! Application-owned durable storage and artifacts. Native session authority remains in the adapters.
-
-pub mod artifacts;
-pub mod history;
-pub mod storage;
+pub use e_server::{artifacts, history, storage};
 
 #[path = "dsh/config.rs"]
 pub mod dsh_config;

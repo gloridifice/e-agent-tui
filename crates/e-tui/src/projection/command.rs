@@ -59,9 +59,7 @@ pub fn project(
         TimelineFact::SubagentStarted {
             root_id,
             parent_id: parent_call_id,
-            id: sub_call_id,
-            name,
-            summary,
+            activity,
         } => {
             let parent = parent_id.unwrap_or_else(|| {
                 DisplayId::correlated(
@@ -74,19 +72,19 @@ pub fn project(
                 )
             });
             let mut row = ActivityRow::root(
-                DisplayId::correlated("code-dispatch", sub_call_id),
-                name.clone(),
+                DisplayId::correlated("code-dispatch", &activity.id),
+                activity.label.clone(),
             );
             row.parent_id = Some(parent);
             row.depth = parent_depth.saturating_add(1).max(1);
-            row.summary = summary.chars().take(120).collect();
+            row.summary.clone_from(&activity.summary);
             row.start_ms = event.time_ms;
             Some(CommandProjection::Nested {
-                key: sub_call_id.clone(),
+                key: activity.id.clone(),
                 mutation: ActivityMutation::Upsert(row),
             })
         }
-        TimelineFact::SubagentFinished { id, failed } => {
+        TimelineFact::SubagentFinished { id, failed, .. } => {
             let sub_call_id = id;
             Some(CommandProjection::Nested {
                 key: sub_call_id.clone(),

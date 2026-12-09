@@ -77,11 +77,27 @@ impl ShellRunner {
         Ok(())
     }
 
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
     pub fn cancel(&mut self, id: &DisplayId) {
-        if let Some(running) = self.running.as_mut().filter(|running| &running.id == id) {
-            if let Some(cancel) = running.cancel.take() {
-                let _ = cancel.send(());
-            }
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|running| &running.id == id)
+        {
+            self.cancel_active();
+        }
+    }
+
+    pub fn cancel_active(&mut self) {
+        if let Some(cancel) = self
+            .running
+            .as_mut()
+            .and_then(|running| running.cancel.take())
+        {
+            let _ = cancel.send(());
         }
     }
 
@@ -114,11 +130,7 @@ impl ShellRunner {
 
 impl Drop for ShellRunner {
     fn drop(&mut self) {
-        if let Some(running) = self.running.as_mut() {
-            if let Some(cancel) = running.cancel.take() {
-                let _ = cancel.send(());
-            }
-        }
+        self.cancel_active();
     }
 }
 
@@ -127,6 +139,12 @@ async fn run(
     request: ShellRequest,
     mut cancel: oneshot::Receiver<()>,
 ) -> Result<ShellResult, String> {
+    if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+        return Ok(ShellResult {
+            cancelled: true,
+            ..Default::default()
+        });
+    }
     let mut file =
         tempfile::tempfile().map_err(|error| format!("capture shell output: {error}"))?;
     let mut command = shell_command(program, &request.command);

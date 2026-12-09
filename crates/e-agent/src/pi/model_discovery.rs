@@ -45,9 +45,11 @@ pub(super) fn start(
             let result = match agent {
                 BackendId::Pi => {
                     options.pi.cwd = cwd;
-                    e_pi::discover_models(&options.pi).await
+                    e_server::composition::pi::discover_models(&options.pi).await
                 }
-                BackendId::Dsh => e_dsh::discover_models(&options.dsh_url).await,
+                BackendId::Dsh => {
+                    e_server::composition::dsh::discover_models(&options.dsh_url).await
+                }
                 BackendId::Codex | BackendId::Antigravity => {
                     options.native_launch(agent, &cwd).discover_models().await
                 }

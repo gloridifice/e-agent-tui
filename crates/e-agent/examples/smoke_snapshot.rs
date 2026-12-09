@@ -2,7 +2,7 @@
 //! report the resulting public display-surface mix. Usage:
 //!   cargo run --example smoke_snapshot -- <path-to-snapshot.json>
 
-use e_dsh::protocol::HostEvent;
+use e_server::composition::dsh::protocol::HostEvent;
 use e_tui::{
     display::{ActivityState, CardRole, DisplayItem, TranscriptFormat},
     presentation::materialize_transcript,
@@ -34,9 +34,11 @@ fn main() -> anyhow::Result<()> {
 
     let mut state = RuntimeState::default();
     for event in events.iter().cloned() {
-        state.apply_host_event(&e_dsh::bridge::adapter::normalize_host_event(
-            HostEvent::from_value(event),
-        ));
+        state.apply_host_event(
+            &e_server::composition::dsh::bridge::adapter::normalize_host_event(
+                HostEvent::from_value(event),
+            ),
+        );
     }
     materialize_transcript(&mut state);
     state.render.transcript_cache.width = 120;

@@ -1124,21 +1124,16 @@ version = "2.0.0"
 dependencies = [
  "anyhow",
  "arboard",
- "chrono",
  "crossterm",
  "directories",
- "e-antigravity",
- "e-codex",
- "e-dsh",
- "e-pi",
  "e-runtime",
+ "e-server",
  "e-tui",
  "getrandom 0.4.3",
  "libc",
  "percent-encoding",
  "png 0.18.1",
  "ratatui",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -1153,39 +1148,33 @@ dependencies = [
 ]
 
 [[package]]
-name = "e-antigravity"
+name = "e-runtime"
 version = "2.0.0"
 dependencies = [
- "base64",
- "e-runtime",
- "libc",
+ "pulldown-cmark",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
- "tokio",
- "winapi",
-]
-
-[[package]]
-name = "e-codex"
-version = "2.0.0"
-dependencies = [
- "e-runtime",
- "libc",
- "serde",
- "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
-name = "e-dsh"
+name = "e-server"
 version = "2.0.0"
 dependencies = [
  "anyhow",
  "base64",
+ "chrono",
+ "directories",
  "e-runtime",
  "e-tui",
  "futures-util",
+ "getrandom 0.4.3",
+ "libc",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -1194,30 +1183,8 @@ dependencies = [
  "tokio-tungstenite",
  "toml 1.1.4+spec-1.1.0",
  "url",
-]
-
-[[package]]
-name = "e-pi"
-version = "2.0.0"
-dependencies = [
- "anyhow",
- "chrono",
- "directories",
- "e-runtime",
- "e-tui",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "e-runtime"
-version = "2.0.0"
-dependencies = [
- "pulldown-cmark",
- "serde",
- "tokio",
+ "winapi",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

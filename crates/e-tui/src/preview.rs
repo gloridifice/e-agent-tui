@@ -101,6 +101,13 @@ impl PreviewContent {
             Self::Tool(tool) => {
                 let primary = match &tool.primary {
                     ToolPreviewPrimary::Location { path, .. } => path.capacity(),
+                    ToolPreviewPrimary::Locations { paths, .. } => {
+                        paths.capacity() * std::mem::size_of::<String>()
+                            + paths.iter().map(String::capacity).sum::<usize>()
+                    }
+                    ToolPreviewPrimary::Named { tool, server } => {
+                        tool.capacity() + optional(server)
+                    }
                     ToolPreviewPrimary::Command { command, .. } => command.capacity(),
                     ToolPreviewPrimary::Search { query, path } => query.capacity() + optional(path),
                     ToolPreviewPrimary::Json { source, .. } => source.capacity(),

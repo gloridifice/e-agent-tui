@@ -79,12 +79,12 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Build e
-        run: cargo build --release --locked --target "$TARGET" -p e-agent --bin e
-      - name: Stage e and documentation
+      - name: Build e and e-server
+        run: cargo build --release --locked --target "$TARGET" -p e-agent -p e-server --bin e --bin e-server
+      - name: Stage both executables and documentation
         run: |
           mkdir -p staging dist
-          cp "target/$TARGET/release/e$EXE_EXTENSION" staging/
+          cp "target/$TARGET/release/e$EXE_EXTENSION" "target/$TARGET/release/e-server$EXE_EXTENSION" staging/
           cp crates/e-agent/README.md LICENSE-MIT LICENSE-APACHE staging/
           cp crates/e-tui/assets/licenses/KaTeX-OFL.txt crates/e-tui/assets/licenses/gpu-lexer-MIT.txt staging/
       - name: Package Linux archive

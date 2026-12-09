@@ -39,14 +39,18 @@ pub fn themes_dir() -> PathBuf {
 }
 
 pub fn load() -> Config {
+    let mut config = load_shared();
+    // Pi's in-process runner uses a runtime-only mode label.
+    config.default_mode = "pi".into();
+    config
+}
+
+pub(crate) fn load_shared() -> Config {
     let path = config_path();
     let mut config = match std::fs::read_to_string(&path) {
         Ok(text) => Config::user_toml_or_default(&text),
         Err(_) => Config::default(),
     };
-    // The shared frontend still exposes a mode label for deferred `/new`
-    // drafts; Pi has one adapter-owned mode rather than DSH mode presets.
-    config.default_mode = "pi".into();
     config.config_path_display = path.display().to_string();
     let key_path = config_dir().join("key_mapping.toml");
     let mapping = match std::fs::read_to_string(&key_path) {
@@ -123,6 +127,7 @@ impl ModelAliasSnapshot {
         #[derive(Serialize)]
         struct Alias<'a> {
             letter: char,
+            agent: &'static str,
             provider: &'a str,
             model: &'a str,
             thinking: Option<&'a str>,
@@ -131,16 +136,12 @@ impl ModelAliasSnapshot {
         let entries: Vec<_> = ('a'..='z')
             .filter_map(|letter| {
                 let (agent, mark) = config.marked_route(letter)?;
-                if agent != e_runtime::BackendId::Pi {
-                    return None;
-                }
                 Some(Alias {
                     letter,
+                    agent: agent.name(),
                     provider: &mark.provider,
                     model: &mark.model,
-                    thinking: config
-                        .model_default_efforts
-                        .get(&mark.provider, &mark.model),
+                    thinking: config.saved_route_effort(agent, &mark.provider, &mark.model),
                 })
             })
             .collect();
@@ -163,6 +164,25 @@ impl ModelAliasSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn alias_snapshot_preserves_owner_and_effort_when_reassigned() {
+        use e_runtime::BackendId::{Codex, Pi};
+        let mut config = Config::default().for_backend("pi");
+        config.toggle_route_mark('s', Pi, "shared", "m");
+        config.model_default_efforts.set("shared", "m", "high");
+        let mut snapshot = ModelAliasSnapshot::new(&config).await.unwrap();
+        let entries = |snapshot: &ModelAliasSnapshot| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(snapshot.path()).unwrap()).unwrap()
+        };
+        assert_eq!(entries(&snapshot)[0]["agent"], "pi");
+        config.toggle_route_mark('s', Codex, "shared", "m");
+        snapshot.update(&config).await.unwrap();
+        assert_eq!(
+            entries(&snapshot),
+            serde_json::json!([{"letter":"s","agent":"codex","provider":"shared","model":"m","thinking":null}])
+        );
+    }
 
     #[test]
     fn saving_shared_settings_preserves_dsh_mode() {

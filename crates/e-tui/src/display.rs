@@ -212,10 +212,11 @@ impl ActivityRow {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranscriptFormat {
     Plain,
     CenteredNotice,
+    TaskReturn { label: String, slot: usize },
     Markdown,
     Reasoning,
     UnknownFallback,

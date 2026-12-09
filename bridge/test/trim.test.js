@@ -50,11 +50,17 @@ test('nested code output, rich meta, and compaction summaries are bounded', () =
   assert.equal(code.data.dshTuiTrimmed, true)
 
   const withMeta = resultEvent('c1', 'short')
-  withMeta.data.meta = { diff: 'x'.repeat(TOOL_META_MAX_CHARS + 100) }
+  withMeta.data.meta = {
+    diffs: [{ path: 'src/a.rs', newText: 'x'.repeat(TOOL_META_MAX_CHARS + 100) }, { path: 'src/b.rs' }],
+    privateArguments: 'private-marker',
+  }
   const meta = trimToolResultEvent(withMeta, new Map())
   assert.equal(meta.data.meta.dshTuiTrimmed, true)
   assert.equal(meta.data.dshTuiOutputTrimmed, undefined, 'meta-only trim does not qualify output lines')
-  assert.ok(meta.data.meta.preview.length <= TOOL_META_MAX_CHARS)
+  assert.deepEqual(meta.data.meta.diffs, [{ path: 'src/a.rs' }, { path: 'src/b.rs' }])
+  assert.equal(meta.data.meta.preview, undefined)
+  assert.ok(!JSON.stringify(meta.data.meta).includes('private-marker'))
+  assert.ok(JSON.stringify(meta.data.meta).length <= TOOL_META_MAX_CHARS)
 
   const compact = trimToolResultEvent({
     type: 'compaction/summary', data: { summary: [{ type: 'text', text: 'x'.repeat(COMPACTION_SUMMARY_MAX_CHARS + 10) }] },

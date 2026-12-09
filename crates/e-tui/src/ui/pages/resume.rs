@@ -1,4 +1,5 @@
 use super::*;
+use crate::resume::FrontendPresence;
 use std::time::{Instant, SystemTime};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -11,6 +12,7 @@ pub(super) fn render_resume_page(
     config: &crate::Config,
 ) {
     let language = config.language;
+    let application = page.is_application();
     let regions = input_page_shell(frame, area, theme);
     page.paging.visible_rows = regions.body.height as usize;
     frame.render_widget(
@@ -22,7 +24,7 @@ pub(super) fn render_resume_page(
                     "  {}  ",
                     crate::i18n::tr(
                         language,
-                        if page.is_application() {
+                        if application {
                             "input_page.resume.application_title"
                         } else {
                             "input_page.resume.title"
@@ -57,7 +59,7 @@ pub(super) fn render_resume_page(
             crate::i18n::tr(language, "input_page.resume.title_loading")
         } else if session.title.is_empty() {
             let unnamed = crate::i18n::tr(language, "input_page.resume.unnamed");
-            if page.is_application() {
+            if application {
                 let short_id = session.id.get(..8).unwrap_or(&session.id);
                 format!("{unnamed} {short_id}")
             } else {
@@ -66,7 +68,7 @@ pub(super) fn render_resume_page(
         } else {
             session.title.clone()
         };
-        let title = if page.is_application() && session.live {
+        let title = if application && session.live {
             format!(
                 "{} {title}",
                 crate::i18n::tr(language, "input_page.resume.current")
@@ -90,21 +92,21 @@ pub(super) fn render_resume_page(
             );
             label
         });
-        rows.push(
-            if let Some(workspace) = page.application_workspace(&session.id) {
-                render_resume_row(
-                    &title,
-                    Some(workspace),
-                    session.title.is_empty(),
-                    age.as_deref(),
-                    focused,
-                    width,
-                    theme,
-                )
-            } else {
-                resume_row(&title, age.as_deref(), focused, width, theme)
-            },
+        let details = page.application_details(&session.id);
+        let mut line = render_resume_row(
+            &title,
+            details.map(|row| row.workspace.as_str()),
+            session.title.is_empty(),
+            age.as_deref(),
+            focused,
+            width.saturating_sub(usize::from(application)),
+            theme,
         );
+        if application && width > 0 {
+            line.spans
+                .push(presence_span(details.and_then(|row| row.presence), theme));
+        }
+        rows.push(line);
     }
     if filtered.is_empty() {
         let key = if page.search_pending() {
@@ -131,14 +133,14 @@ pub(super) fn render_resume_page(
     );
 }
 
-fn resume_row(
-    title: &str,
-    age: Option<&str>,
-    focused: bool,
-    width: usize,
-    theme: &Theme,
-) -> Line<'static> {
-    render_resume_row(title, None, false, age, focused, width, theme)
+fn presence_span(presence: Option<FrontendPresence>, theme: &Theme) -> Span<'static> {
+    let color = match presence {
+        Some(FrontendPresence::Controller) => theme.working_status.success.fg,
+        Some(FrontendPresence::ObserversOnly) => theme.working_status.running.fg,
+        Some(FrontendPresence::Unattached) => theme.activity.label.fg,
+        None => return Span::raw(" "),
+    };
+    Span::styled("▪", Style::default().fg(color))
 }
 
 fn render_resume_row(
@@ -150,7 +152,11 @@ fn render_resume_row(
     width: usize,
     theme: &Theme,
 ) -> Line<'static> {
-    let marker = trim_to_width(if focused { "› " } else { "  " }, width.min(2));
+    let marker = if workspace.is_some() && focused && width == 1 {
+        "›".into()
+    } else {
+        trim_to_width(if focused { "› " } else { "  " }, width.min(2))
+    };
     let available = width.saturating_sub(UnicodeWidthStr::width(marker.as_str()));
     let full_title_width = UnicodeWidthStr::width(title);
     let age_budget = if workspace.is_some() {
@@ -327,6 +333,115 @@ mod tests {
         }
     }
 
+    #[test]
+    fn application_resume_reserves_right_edge_for_explicit_frontend_presence() {
+        use crate::{agent::SessionSummary, input_page::ApplicationResumeRow};
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let config = crate::Config {
+            language: crate::Language::English,
+            ..Default::default()
+        };
+        let theme = config.theme();
+        let InputPage::Resume(mut page) = InputPageSession::application_resume().page else {
+            unreachable!()
+        };
+        page.apply_application_list(Ok([
+            (
+                "current",
+                "Current conversation",
+                true,
+                Some(now_modified()),
+            ),
+            (
+                "control",
+                "很长的中文会话标题用于检查窄列",
+                false,
+                Some(now_modified()),
+            ),
+            ("observe", "另一个没有时间的会话", false, None),
+            ("empty", "Inactive conversation", false, None),
+        ]
+        .into_iter()
+        .map(|(id, title, live, modified_at)| ApplicationResumeRow {
+            session: SessionSummary {
+                id: id.into(),
+                title: title.into(),
+                live,
+                created_at: 0,
+                modified_at,
+            },
+            workspace: "/projects/项目目录".into(),
+        })
+        .collect()));
+        page.sel = 1;
+        assert!(page.update_application_presence([
+            ("observe", Some(FrontendPresence::ObserversOnly)),
+            ("empty", Some(FrontendPresence::Unattached)),
+            ("control", Some(FrontendPresence::Controller)),
+        ]));
+
+        for width in [50, 11, 2, 1] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 9)).unwrap();
+            let mut viewport = crate::input_page::ViewportState::default();
+            let rendered = terminal
+                .draw(|frame| {
+                    render_resume_page(
+                        frame,
+                        frame.area(),
+                        &mut page,
+                        &mut viewport,
+                        &theme,
+                        &config,
+                    )
+                })
+                .unwrap();
+            let right = width - 1;
+            let buffer = rendered.buffer;
+            assert_eq!(buffer[(right, 3)].symbol(), " ", "width {width}");
+            for (y, expected_color) in [
+                (4, theme.working_status.success.fg),
+                (5, theme.working_status.running.fg),
+                (6, theme.activity.label.fg),
+            ] {
+                let cell = &buffer[(right, y)];
+                assert_eq!(cell.symbol(), "▪", "width {width}, row {y}");
+                assert_eq!(cell.fg, expected_color, "width {width}, row {y}");
+            }
+            if width >= 2 {
+                assert_eq!(buffer[(0, 4)].symbol(), "›");
+                assert!(buffer[(0, 4)].modifier.contains(Modifier::BOLD));
+            }
+            if width == 50 {
+                let current_prefix: String = (2..11).map(|x| buffer[(x, 3)].symbol()).collect();
+                assert_eq!(current_prefix, "[current]");
+                for y in [3, 4] {
+                    let age: String = (right - 4..right)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect();
+                    assert_eq!(age, "3d2h");
+                }
+            }
+        }
+
+        assert!(page.update_application_presence([("control", None)]));
+        let mut terminal = Terminal::new(TestBackend::new(11, 9)).unwrap();
+        let rendered = terminal
+            .draw(|frame| {
+                render_resume_page(
+                    frame,
+                    frame.area(),
+                    &mut page,
+                    &mut crate::input_page::ViewportState::default(),
+                    &theme,
+                    &config,
+                )
+            })
+            .unwrap();
+        assert_eq!(rendered.buffer[(10, 4)].symbol(), " ");
+        assert_eq!(rendered.buffer[(10, 5)].symbol(), "▪");
+    }
+
     fn now_modified() -> SystemTime {
         SystemTime::now() - std::time::Duration::from_secs(266_401)
     }
@@ -335,8 +450,10 @@ mod tests {
     fn resume_rows_reserve_age_space_and_never_wrap() {
         let theme = crate::Config::default().theme();
         for width in 0..80 {
-            let line = resume_row(
+            let line = render_resume_row(
                 "Long 中文 session title to truncate",
+                None,
+                false,
                 Some("3d2h"),
                 true,
                 width,
@@ -348,7 +465,7 @@ mod tests {
                 assert_eq!(line.spans.last().unwrap().content, "3d2h");
             }
         }
-        let line = resume_row("A session", None, false, 40, &theme);
+        let line = render_resume_row("A session", None, false, None, false, 40, &theme);
         assert!(line.spans.last().unwrap().content.is_empty());
         assert_eq!(line.spans[1].content, "A session");
     }

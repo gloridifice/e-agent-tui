@@ -1,0 +1,200 @@
+use std::{
+    fs::File,
+    io::{self, Write},
+    sync::Arc,
+};
+
+use serde::{de::DeserializeOwned, Serialize};
+use tokio::io::{self as aio, AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+use super::{invalid_data, ReadStream, Stream, WriteStream};
+
+/// Maximum JSON body length in bytes, not including the four-byte prefix.
+pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HANDSHAKE_BYTES: usize = 1024;
+
+/// A negotiated connection. Frames are a big-endian u32 length and one UTF-8 JSON value.
+pub struct Connection {
+    reader: Reader,
+    writer: Writer,
+}
+
+impl Connection {
+    pub(super) fn new(stream: Stream) -> Self {
+        let (read, write) = aio::split(stream);
+        Self {
+            reader: Reader {
+                stream: read,
+                frame: FrameDecoder::default(),
+                limit: MAX_HANDSHAKE_BYTES,
+                eof: false,
+                failed: false,
+                lock: None,
+            },
+            writer: Writer {
+                stream: write,
+                limit: MAX_HANDSHAKE_BYTES,
+                failed: false,
+                lock: None,
+            },
+        }
+    }
+
+    pub(super) fn negotiated(mut self) -> Self {
+        self.reader.limit = MAX_FRAME_BYTES;
+        self.writer.limit = MAX_FRAME_BYTES;
+        self
+    }
+
+    pub(super) fn hold_lock(mut self, lock: Arc<File>) -> Self {
+        self.reader.lock = Some(lock.clone());
+        self.writer.lock = Some(lock);
+        self
+    }
+
+    pub fn split(self) -> (Reader, Writer) {
+        (self.reader, self.writer)
+    }
+
+    pub async fn recv<T: DeserializeOwned>(&mut self) -> io::Result<Option<T>> {
+        self.reader.recv().await
+    }
+
+    pub async fn send<T: Serialize + ?Sized>(&mut self, message: &T) -> io::Result<()> {
+        self.writer.send(message).await
+    }
+}
+
+pub struct Reader {
+    stream: ReadStream,
+    frame: FrameDecoder,
+    limit: usize,
+    eof: bool,
+    failed: bool,
+    lock: Option<Arc<File>>,
+}
+
+impl Reader {
+    /// Returns `None` only at a frame boundary. A partial frame survives a
+    /// cancelled wait; discard the connection after a receive error.
+    pub async fn recv<T: DeserializeOwned>(&mut self) -> io::Result<Option<T>> {
+        if self.failed {
+            return Err(invalid_data("session reader no longer usable"));
+        }
+        if self.eof {
+            return Ok(None);
+        }
+        let result = self.frame.read(&mut self.stream, self.limit).await;
+        self.eof = matches!(result, Ok(None));
+        self.failed = result.is_err();
+        result
+    }
+}
+
+#[derive(Default)]
+struct FrameDecoder {
+    prefix: [u8; 4],
+    prefix_read: usize,
+    body: Vec<u8>,
+    body_read: usize,
+}
+
+impl FrameDecoder {
+    async fn read<T: DeserializeOwned>(
+        &mut self,
+        input: &mut (impl AsyncRead + Unpin),
+        limit: usize,
+    ) -> io::Result<Option<T>> {
+        while self.prefix_read < self.prefix.len() {
+            let count = input.read(&mut self.prefix[self.prefix_read..]).await?;
+            if count == 0 {
+                return if self.prefix_read == 0 {
+                    Ok(None)
+                } else {
+                    Err(truncated())
+                };
+            }
+            self.prefix_read += count;
+        }
+        if self.body.is_empty() {
+            let length = u32::from_be_bytes(self.prefix) as usize;
+            if length == 0 || length > limit {
+                return Err(invalid_data(format!(
+                    "invalid session frame length {length} (limit {limit})"
+                )));
+            }
+            self.body.resize(length, 0);
+        }
+        while self.body_read < self.body.len() {
+            let count = input.read(&mut self.body[self.body_read..]).await?;
+            if count == 0 {
+                return Err(truncated());
+            }
+            self.body_read += count;
+        }
+        let decoded = serde_json::from_slice(&self.body).map_err(invalid_data)?;
+        self.prefix_read = 0;
+        self.body_read = 0;
+        self.body.clear();
+        Ok(Some(decoded))
+    }
+}
+
+pub struct Writer {
+    stream: WriteStream,
+    limit: usize,
+    failed: bool,
+    lock: Option<Arc<File>>,
+}
+
+impl Writer {
+    /// A serialization failure writes nothing. After I/O fails or a send is
+    /// cancelled, discard the connection; the peer may have received part of it.
+    pub async fn send<T: Serialize + ?Sized>(&mut self, message: &T) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "session writer no longer usable",
+            ));
+        }
+        let mut output = BoundedJson {
+            body: Vec::new(),
+            limit: self.limit,
+        };
+        serde_json::to_writer(&mut output, message)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        self.failed = true;
+        self.stream
+            .write_all(&(output.body.len() as u32).to_be_bytes())
+            .await?;
+        self.stream.write_all(&output.body).await?;
+        self.failed = false;
+        Ok(())
+    }
+}
+
+struct BoundedJson {
+    body: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for BoundedJson {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.limit - self.body.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "session JSON exceeds frame limit",
+            ));
+        }
+        self.body.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn truncated() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "truncated session frame")
+}

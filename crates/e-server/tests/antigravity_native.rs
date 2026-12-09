@@ -1,0 +1,477 @@
+use std::{
+    io::{self, BufRead, Write},
+    time::Duration,
+};
+
+use e_runtime::{
+    agent::{
+        AgentStatus, CatalogEvent, InteractionEvent, SessionEvent, TimelineEvent, TimelineFact,
+    },
+    *,
+};
+use e_server::composition::antigravity::AntigravityFactory;
+use serde_json::{json, Value};
+
+#[path = "antigravity_native/shared.rs"]
+mod shared;
+
+const MCP_URL: &str = "http://127.0.0.1:12345/mcp";
+const GUIDANCE: &str = "Fixture orchestration guidance";
+
+const BINDING: Binding = Binding {
+    instance: 7,
+    epoch: 2,
+};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("acp") {
+        server();
+    } else {
+        lifecycle().await;
+        continuation_and_absence().await;
+        parent_guidance().await;
+        tokio::time::timeout(Duration::from_secs(25), shared::sharing())
+            .await
+            .expect("shared Antigravity scenario timed out");
+    }
+}
+
+fn launch() -> LaunchRequest {
+    LaunchRequest {
+        binding: BINDING,
+        cwd: std::env::current_dir().unwrap(),
+        continuation: None,
+        initial_route: None,
+        policy: LaunchPolicy::NativeDefault,
+        host_tools: vec![],
+        host_mcp: None,
+        system_guidance: Vec::new(),
+    }
+}
+
+fn factory() -> AntigravityFactory {
+    AntigravityFactory::with_executable(std::env::current_exe().unwrap())
+        .unwrap()
+        .with_permission_review()
+}
+
+async fn until(
+    runtime: &mut RuntimeHandle,
+    accepts: impl Fn(&RuntimeEvent) -> bool,
+) -> RuntimeEvent {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let event = runtime.recv().await.expect("fixture worker closed");
+            assert_eq!(event.binding, BINDING);
+            if accepts(&event) {
+                return event;
+            }
+            assert!(
+                !matches!(event.kind, RuntimeEventKind::Error(_)),
+                "unexpected error: {event:?}"
+            );
+        }
+    })
+    .await
+    .expect("fixture event timeout")
+}
+
+async fn send(runtime: &RuntimeHandle, op: u64, request: AgentRequest) {
+    runtime
+        .command_sender()
+        .send(CommandEnvelope {
+            operation: OperationId(op),
+            command: RuntimeCommand::Agent(request),
+        })
+        .await
+        .unwrap();
+}
+
+async fn input(runtime: &RuntimeHandle, op: u64, text: &str) {
+    send(
+        runtime,
+        op,
+        AgentRequest::Input {
+            prompt: PromptInput::text(text),
+        },
+    )
+    .await;
+}
+
+async fn decision(runtime: &RuntimeHandle, op: u64, key: ApprovalKey, decision: ApprovalDecision) {
+    send(runtime, op, AgentRequest::DecideApproval { key, decision }).await;
+}
+
+async fn approval(runtime: &mut RuntimeHandle, detail: &str) -> ApprovalKey {
+    let event = until(runtime, |event| {
+        matches!(
+            event.kind,
+            RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::Approval { .. }))
+        )
+    })
+    .await;
+    let RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::Approval {
+        review: Some(review),
+        ..
+    })) = event.kind
+    else {
+        panic!("missing full review");
+    };
+    assert_eq!(review.key.binding, BINDING);
+    assert_eq!(review.action, ApprovalAction::Command);
+    assert_eq!(review.scope, ApprovalScope::Once);
+    assert!(
+        review
+            .fields
+            .iter()
+            .any(|field| field.value.contains(detail)),
+        "incomplete review: {review:?}"
+    );
+    review.key
+}
+
+async fn withdrawn(runtime: &mut RuntimeHandle, expected: &ApprovalKey) {
+    until(runtime, |e| matches!(&e.kind, RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::ApprovalWithdrawn { key })) if key == expected)).await;
+}
+
+async fn settlement(runtime: &mut RuntimeHandle, op: u64, confirmed: bool) {
+    until(runtime, |e| e.operation == Some(OperationId(op)) && matches!(&e.kind, RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::PromptSettlement { confirmed: actual, .. })) if *actual == confirmed)).await;
+}
+
+async fn lifecycle() {
+    let mut runtime = factory().open(launch()).unwrap();
+    until(&mut runtime, |e| matches!(&e.kind, RuntimeEventKind::Agent(AgentEvent::Session(SessionEvent::Attached(s))) if s.protocol_version == Some(1) && s.mode.as_deref() == Some("fixture-mode"))).await;
+    until(&mut runtime, |e| matches!(&e.kind, RuntimeEventKind::Agent(AgentEvent::Catalog(CatalogEvent::Models { current: Some(model), .. })) if model.model == "fixture-model")).await;
+    until(&mut runtime, |e| matches!(&e.kind, RuntimeEventKind::Ready(c) if matches!(c.approvals, Support::Available { .. }) && !matches!(c.history_export, Support::Available { .. }))).await;
+    input(&runtime, 1, "fixture-full").await;
+    until(&mut runtime, |e| e.operation == Some(OperationId(1)) && matches!(&e.kind, RuntimeEventKind::Agent(AgentEvent::Timeline(TimelineEvent::Append(r))) if matches!(&r.fact, TimelineFact::AssistantChunk { text, .. } if text == "ACP fixture stream"))).await;
+    for (id, summary) in [
+        ("shell", ""),
+        ("files", "src/a.rs (+1)"),
+        ("mcp", "mcp_fixture_inspect"),
+        ("search", "cargo profiles"),
+        ("shell", "git status --short"),
+    ] {
+        let event = until(&mut runtime, |event| {
+            matches!(&event.kind, RuntimeEventKind::Agent(AgentEvent::Timeline(TimelineEvent::Append(record)))
+                if matches!(&record.fact, TimelineFact::ToolCall(_)))
+        }).await;
+        let RuntimeEventKind::Agent(AgentEvent::Timeline(TimelineEvent::Append(record))) =
+            event.kind
+        else {
+            unreachable!()
+        };
+        let TimelineFact::ToolCall(call) = record.fact else {
+            unreachable!()
+        };
+        assert_eq!(call.id, id);
+        assert_eq!(call.summary, summary);
+        if summary.is_empty() {
+            assert_eq!(call.label, "Running shell");
+            assert!(call.preview.is_none());
+        } else if id == "mcp" {
+            assert!(matches!(call.preview.unwrap().primary,
+                e_runtime::tool_data::ToolPreviewPrimary::Named { tool, server: None }
+                    if tool == "mcp_fixture_inspect"));
+        }
+    }
+    until(&mut runtime, |event| {
+        matches!(&event.kind, RuntimeEventKind::Agent(AgentEvent::Timeline(TimelineEvent::Append(record)))
+            if matches!(&record.fact, TimelineFact::ToolResult { activity_id, output, .. }
+                if activity_id == "shell" && output == "fixture status"))
+    }).await;
+    let allow = approval(&mut runtime, "tail-sentinel").await;
+    decision(&runtime, 2, allow.clone(), ApprovalDecision::Approve).await;
+    withdrawn(&mut runtime, &allow).await;
+    let deny = approval(&mut runtime, "deny-me").await;
+    decision(&runtime, 3, deny.clone(), ApprovalDecision::Deny).await;
+    withdrawn(&mut runtime, &deny).await;
+    let retired = approval(&mut runtime, "withdraw-me").await;
+    withdrawn(&mut runtime, &retired).await;
+    decision(&runtime, 4, retired, ApprovalDecision::Approve).await;
+    until(&mut runtime, |e| e.operation == Some(OperationId(4)) && matches!(&e.kind, RuntimeEventKind::Error(error) if error.kind == RuntimeErrorKind::Rejected)).await;
+    let pending = approval(&mut runtime, "cancel-me").await;
+    send(&runtime, 5, AgentRequest::Interrupt).await;
+    withdrawn(&mut runtime, &pending).await;
+    settlement(&mut runtime, 1, true).await;
+    input(&runtime, 6, "fixture-background").await;
+    settlement(&mut runtime, 6, false).await;
+    input(&runtime, 7, "must-not-be-sent").await;
+    until(&mut runtime, |e| {
+        assert!(!matches!(&e.kind, RuntimeEventKind::Agent(AgentEvent::Session(SessionEvent::Status(AgentStatus::Idle)))));
+        e.operation == Some(OperationId(7)) && matches!(&e.kind, RuntimeEventKind::Error(error) if error.kind == RuntimeErrorKind::Rejected)
+    }).await;
+    runtime.shutdown().await.unwrap();
+}
+
+async fn continuation_and_absence() {
+    for source in ["saved", "wrong-workspace"] {
+        let mut request = launch();
+        request.continuation = Some(NativeContinuation {
+            backend: BackendId::Antigravity,
+            resume_ref: source.into(),
+            source_id: source.into(),
+        });
+        let mut runtime = factory().open(request).unwrap();
+        if source == "saved" {
+            until(&mut runtime, |e| matches!(&e.kind, RuntimeEventKind::Agent(AgentEvent::Session(SessionEvent::Attached(s))) if s.id == source && s.status == AgentStatus::Waiting)).await;
+            until(&mut runtime, |e| {
+                matches!(e.kind, RuntimeEventKind::Ready(_))
+            })
+            .await;
+            runtime.shutdown().await.unwrap();
+        } else {
+            until(&mut runtime, |e| matches!(&e.kind, RuntimeEventKind::Error(error) if error.kind == RuntimeErrorKind::Rejected)).await;
+            assert!(runtime.shutdown().await.is_err());
+        }
+    }
+    let missing = std::env::current_exe().unwrap().with_file_name(format!(
+        "agy-wave2-missing-{}{}",
+        std::process::id(),
+        std::env::consts::EXE_SUFFIX
+    ));
+    assert!(!missing.exists());
+    let mut runtime = AntigravityFactory::with_executable(missing)
+        .unwrap()
+        .open(launch())
+        .unwrap();
+    until(
+        &mut runtime,
+        |e| matches!(&e.kind, RuntimeEventKind::Error(error) if error.message.contains("agy")),
+    )
+    .await;
+    assert!(runtime.shutdown().await.is_err());
+}
+
+async fn parent_guidance() {
+    let base = std::env::temp_dir().join(format!(
+        "e-antigravity-native-parent-{}",
+        std::process::id()
+    ));
+    for scenario in ["append", "fallback", "http-disabled"] {
+        let mut request = launch();
+        request.cwd = base.join(scenario);
+        std::fs::create_dir_all(&request.cwd).unwrap();
+        request.host_mcp = Some(HostMcpServer {
+            name: "fixture-mcp".into(),
+            url: MCP_URL.into(),
+            bearer_token: "fixture-token".into(),
+        });
+        request.system_guidance = vec![GUIDANCE.into()];
+        let mut runtime = factory().open(request).unwrap();
+        until(&mut runtime, |e| {
+            matches!(e.kind, RuntimeEventKind::Ready(_))
+        })
+        .await;
+        for (op, prompt) in [
+            (1, "/fixture-help"),
+            (2, "first ordinary input"),
+            (3, "second ordinary input"),
+        ] {
+            input(&runtime, op, prompt).await;
+            settlement(&mut runtime, op, true).await;
+        }
+        runtime.shutdown().await.unwrap();
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+fn emit(value: Value) {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{value}").unwrap();
+    stdout.flush().unwrap();
+}
+fn reply(id: &Value, result: Value) {
+    emit(json!({"jsonrpc":"2.0","id":id,"result":result}));
+}
+fn notify(method: &str, params: Value) {
+    emit(json!({"jsonrpc":"2.0","method":method,"params":params}));
+}
+fn update(update: Value) {
+    notify(
+        "session/update",
+        json!({"sessionId":"fixture-session","update":update}),
+    );
+}
+fn permission(id: &str, cwd: &str, command: &str) {
+    emit(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":{"sessionId":"fixture-session","toolCall":{"toolCallId":id,"title":"Fixture command; never executed","kind":"execute","rawInput":{"CommandLine":command,"Cwd":cwd}},"options":[{"optionId":"one","kind":"allow_once","name":"Run once"},{"optionId":"deny","kind":"reject_once","name":"Deny once"},{"optionId":"persist","kind":"allow_always","name":"Always"}]}}),
+    );
+}
+fn mark(label: &str) {
+    if let Some(path) = std::env::var_os("EAGENT_WAVE2_SMOKE_LOG") {
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(log, "{label}").unwrap();
+    }
+}
+
+fn server() {
+    mark("spawned");
+    let cwd = std::env::current_dir()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let scenario = std::path::Path::new(&cwd)
+        .file_name()
+        .and_then(|name| name.to_str());
+    if scenario == Some("shared-acp") {
+        return shared::fixture(&cwd);
+    }
+    let parent = matches!(scenario, Some("append" | "fallback" | "http-disabled"));
+    let mut parent_prompts = 0;
+    let mut prompt_id = Value::Null;
+    let mut negotiated = false;
+    let mut full = false;
+    let mut cancel = false;
+    let mut workspace_verified = false;
+    for line in io::stdin().lock().lines() {
+        let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        assert_eq!(msg["jsonrpc"], "2.0");
+        let p = &msg["params"];
+        let id = &msg["id"];
+        match msg["method"].as_str() {
+            Some("initialize") => {
+                assert_eq!(p["protocolVersion"], 1);
+                assert_eq!(p["clientCapabilities"]["terminal"], false);
+                negotiated = true;
+                let mut capabilities =
+                    json!({"loadSession":true,"sessionCapabilities":{"list":{}}});
+                if scenario == Some("append") {
+                    capabilities["_meta"] = json!({"antigravity":{"systemPrompt":{"append":true}}});
+                } else if scenario == Some("http-disabled") {
+                    capabilities["mcpCapabilities"] = json!({"http":false});
+                }
+                reply(
+                    id,
+                    json!({"protocolVersion":1,"agentCapabilities":capabilities}),
+                );
+            }
+            Some("session/new" | "session/load") => {
+                assert!(negotiated);
+                assert_eq!(p["cwd"], cwd);
+                if parent && scenario != Some("http-disabled") {
+                    assert_eq!(
+                        p["mcpServers"],
+                        json!([{"type":"http","name":"fixture-mcp","url":MCP_URL,
+                        "headers":[{"name":"Authorization","value":"Bearer fixture-token"}]}])
+                    );
+                } else {
+                    assert_eq!(p["mcpServers"], json!([]));
+                }
+                if scenario == Some("append") {
+                    assert_eq!(
+                        p["_meta"]["antigravity"]["systemPrompt"]["append"],
+                        GUIDANCE
+                    );
+                } else {
+                    assert!(p.get("_meta").is_none());
+                }
+                let session = p["sessionId"].as_str().unwrap_or("fixture-session");
+                if msg["method"] == "session/load" {
+                    assert!(workspace_verified);
+                    assert_eq!(session, "saved");
+                }
+                reply(
+                    id,
+                    json!({"sessionId":session,"cwd":cwd,"modes":{"currentModeId":"fixture-mode","availableModes":[{"id":"fixture-mode","name":"Fixture Mode"}]},"models":{"currentModelId":"fixture-model","availableModels":[{"modelId":"fixture-model","name":"Fixture model"}]}}),
+                );
+            }
+            Some("session/list") => {
+                workspace_verified = true;
+                reply(
+                    id,
+                    json!({"sessions":[{"sessionId":"saved","cwd":cwd},{"sessionId":"wrong-workspace","cwd":format!("{cwd}/wrong")}]}),
+                );
+            }
+            Some("session/prompt") => {
+                assert_eq!(p["sessionId"], "fixture-session");
+                prompt_id = id.clone();
+                let input = p["prompt"][0]["text"].as_str().unwrap();
+                if parent {
+                    let expected = match parent_prompts {
+                        0 => "/fixture-help".into(),
+                        1 if scenario != Some("append") => format!("<e_agent_instructions>\n{GUIDANCE}\n</e_agent_instructions>\n\n<user_request>\nfirst ordinary input\n</user_request>"),
+                        1 => "first ordinary input".into(),
+                        2 => "second ordinary input".into(),
+                        _ => panic!("unexpected parent prompt"),
+                    };
+                    assert_eq!(input, expected);
+                    parent_prompts += 1;
+                    reply(id, json!({"stopReason":"end_turn"}));
+                    continue;
+                }
+                if input == "fixture-background" {
+                    update(
+                        json!({"sessionUpdate":"tool_call","toolCallId":"background","title":"Run schedule","kind":"other","status":"in_progress"}),
+                    );
+                    reply(id, json!({"stopReason":"end_turn"}));
+                    continue;
+                }
+                full = input == "fixture-full";
+                assert!(full || input == "fixture-smoke");
+                update(
+                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ACP fixture stream"}}),
+                );
+                if !full {
+                    std::thread::sleep(Duration::from_secs(2));
+                } else {
+                    for tool in [
+                        json!({"sessionUpdate":"tool_call","toolCallId":"shell","kind":"execute","title":"Running shell","status":"in_progress"}),
+                        json!({"sessionUpdate":"tool_call","toolCallId":"files","kind":"edit","title":"Edit files","locations":[{"path":"src/a.rs"}],"content":[{"type":"diff","path":"src/b.rs","oldText":"old","newText":"new"}],"status":"completed"}),
+                        json!({"sessionUpdate":"tool_call","toolCallId":"mcp","kind":"other","name":"mcp_fixture_inspect","_meta":{"is_mcp_tool_call":true},"title":"Inspect","rawInput":{"token":"private-marker"},"status":"completed"}),
+                        json!({"sessionUpdate":"tool_call","toolCallId":"search","kind":"search","title":"Search","rawInput":{"query":"cargo profiles"},"status":"completed"}),
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":"shell","rawInput":{"CommandLine":"git status --short"}}),
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":"shell","status":"completed","content":[{"type":"content","content":{"type":"text","text":"fixture status"}}]}),
+                    ] {
+                        update(tool);
+                    }
+                }
+                permission(
+                    "perm-1",
+                    &cwd,
+                    &format!("echo {} tail-sentinel", "details ".repeat(220)),
+                );
+            }
+            None if id == "perm-1" => {
+                assert_eq!(msg["result"]["outcome"]["optionId"], "one");
+                mark("approved");
+                if full {
+                    permission("perm-2", &cwd, "deny-me");
+                }
+            }
+            None if id == "perm-2" => {
+                assert_eq!(msg["result"]["outcome"]["optionId"], "deny");
+                permission("perm-3", &cwd, "withdraw-me");
+                notify("$/cancelRequest", json!({"id":"perm-3"}));
+            }
+            None if id == "perm-3" => {
+                assert_eq!(msg["result"]["outcome"]["outcome"], "cancelled");
+                permission("perm-4", &cwd, "cancel-me");
+            }
+            None if id == "perm-4" => {
+                assert!(cancel);
+                assert_eq!(msg["result"]["outcome"]["outcome"], "cancelled");
+                reply(&prompt_id, json!({"stopReason":"cancelled"}));
+            }
+            Some("session/cancel") => {
+                assert!(id.is_null());
+                assert_eq!(p["sessionId"], "fixture-session");
+                mark("interrupted");
+                cancel = true;
+                if !full {
+                    update(
+                        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" settled"}}),
+                    );
+                    reply(&prompt_id, json!({"stopReason":"cancelled"}));
+                }
+            }
+            _ => panic!("unexpected ACP fixture message: {msg}"),
+        }
+    }
+}

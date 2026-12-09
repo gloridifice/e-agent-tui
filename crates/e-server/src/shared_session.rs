@@ -1,0 +1,278 @@
+//! Local connection handlers and conversation actor registry.
+
+use std::{
+    collections::HashMap,
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use e_runtime::{
+    local_ipc::{Connection, MAX_FRAME_BYTES},
+    shared_session::{AttachTarget, ClientMessage, Cursor, ServerMessage},
+};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
+    time::timeout,
+};
+
+use crate::storage::{ConversationId, Store};
+
+mod activation;
+mod actor;
+mod antigravity;
+mod codex;
+mod dsh;
+mod pi;
+mod presence;
+
+const SESSION_LIMIT: usize = 32;
+const QUEUE: usize = 32;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+pub struct Service(Arc<Registry>);
+
+struct Registry {
+    store: Store,
+    sessions: Mutex<Sessions>,
+    stop: watch::Sender<bool>,
+    presence_changed: watch::Sender<()>,
+}
+
+#[derive(Default)]
+struct Sessions {
+    next_actor: u64,
+    next_client: u64,
+    entries: HashMap<ConversationId, Session>,
+}
+
+struct Session {
+    tx: mpsc::Sender<Command>,
+    task: JoinHandle<()>,
+    presence: presence::Current,
+}
+
+type Wire = Arc<ServerMessage>;
+
+enum Command {
+    Join {
+        client: u64,
+        cursor: Option<Cursor>,
+        out: mpsc::Sender<Wire>,
+        reply: oneshot::Sender<Result<Vec<Wire>, String>>,
+    },
+    Message {
+        client: u64,
+        message: ClientMessage,
+    },
+    Leave {
+        client: u64,
+    },
+}
+
+impl Service {
+    pub fn new(store: Store) -> Self {
+        Self(Arc::new(Registry {
+            store,
+            sessions: Mutex::default(),
+            stop: watch::channel(false).0,
+            presence_changed: watch::channel(()).0,
+        }))
+    }
+
+    fn session(&self, target: AttachTarget) -> anyhow::Result<(u64, mpsc::Sender<Command>)> {
+        let (id, new) = match target {
+            AttachTarget::Existing { conversation, .. } => {
+                (ConversationId::parse(&conversation)?, None)
+            }
+            AttachTarget::NewCodex {
+                cwd,
+                executable,
+                route,
+            } => (
+                ConversationId::random()?,
+                Some(activation::New {
+                    project_approval: None,
+                    backend: e_runtime::BackendId::Codex,
+                    cwd,
+                    executable,
+                    route,
+                    dsh: None,
+                }),
+            ),
+            AttachTarget::NewPi {
+                project_approval,
+                cwd,
+                executable,
+                route,
+            } => (
+                ConversationId::random()?,
+                Some(activation::New {
+                    project_approval,
+                    backend: e_runtime::BackendId::Pi,
+                    cwd,
+                    executable,
+                    route,
+                    dsh: None,
+                }),
+            ),
+            AttachTarget::NewAntigravity {
+                cwd,
+                executable,
+                route,
+            } => (
+                ConversationId::random()?,
+                Some(activation::New {
+                    project_approval: None,
+                    backend: e_runtime::BackendId::Antigravity,
+                    cwd,
+                    executable,
+                    route,
+                    dsh: None,
+                }),
+            ),
+            AttachTarget::NewDsh { cwd, url, mode } => (
+                ConversationId::random()?,
+                Some(activation::New {
+                    project_approval: None,
+                    backend: e_runtime::BackendId::Dsh,
+                    cwd,
+                    executable: None,
+                    route: None,
+                    dsh: Some(dsh::Options::new(url, mode)?),
+                }),
+            ),
+        };
+        let mut sessions = self.0.sessions.lock().unwrap();
+        anyhow::ensure!(!*self.0.stop.borrow(), "Session service is stopping");
+        sessions
+            .entries
+            .retain(|_, session| !session.task.is_finished());
+        sessions.next_client = sessions
+            .next_client
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("Client IDs exhausted"))?;
+        let client = sessions.next_client;
+        if let Some(session) = sessions.entries.get(&id) {
+            anyhow::ensure!(new.is_none(), "Conversation ID collision");
+            return Ok((client, session.tx.clone()));
+        }
+        anyhow::ensure!(
+            sessions.entries.len() < SESSION_LIMIT,
+            "Session service conversation capacity reached"
+        );
+        sessions.next_actor = sessions
+            .next_actor
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("Conversation instances exhausted"))?;
+        let instance = sessions.next_actor;
+        let (tx, rx) = mpsc::channel(QUEUE);
+        let (publisher, presence) = presence::channel(self.0.presence_changed.clone());
+        let task = tokio::spawn(actor::run(
+            self.0.store.clone(),
+            id.clone(),
+            instance,
+            new,
+            rx,
+            self.0.stop.subscribe(),
+            publisher,
+        ));
+        sessions.entries.insert(
+            id,
+            Session {
+                tx: tx.clone(),
+                task,
+                presence,
+            },
+        );
+        Ok((client, tx))
+    }
+
+    pub async fn serve(&self, mut connection: Connection) -> io::Result<()> {
+        let target = match timeout(WRITE_TIMEOUT, connection.recv()).await?? {
+            Some(ClientMessage::Attach { target }) => target,
+            Some(ClientMessage::WatchPresence { conversations }) => {
+                return presence::watch(&self.0, connection, conversations).await;
+            }
+            _ => return Ok(()),
+        };
+        let cursor = match &target {
+            AttachTarget::Existing { cursor, .. } => cursor.clone(),
+            AttachTarget::NewCodex { .. }
+            | AttachTarget::NewPi { .. }
+            | AttachTarget::NewAntigravity { .. }
+            | AttachTarget::NewDsh { .. } => None,
+        };
+        let (client, tx) = match self.session(target) {
+            Ok(session) => session,
+            Err(error) => {
+                return connection
+                    .send(&ServerMessage::Error {
+                        message: error.to_string(),
+                    })
+                    .await
+            }
+        };
+        let (out, mut updates) = mpsc::channel(QUEUE);
+        let (reply, joined) = oneshot::channel();
+        tx.send(Command::Join {
+            client,
+            cursor,
+            out,
+            reply,
+        })
+        .await
+        .map_err(closed)?;
+        let initial = match joined.await.map_err(closed)? {
+            Ok(initial) => initial,
+            Err(message) => return connection.send(&ServerMessage::Error { message }).await,
+        };
+        let (mut reader, mut writer) = connection.split();
+        let result = tokio::select! {
+            result = async {
+                for message in initial {
+                    timeout(WRITE_TIMEOUT, writer.send(&*message)).await??;
+                }
+                while let Some(message) = updates.recv().await {
+                    timeout(WRITE_TIMEOUT, writer.send(&*message)).await??;
+                }
+                Ok(())
+            } => result,
+            result = async {
+                loop {
+                    match reader.recv().await? {
+                        None | Some(ClientMessage::Detach) => return Ok(()),
+                        Some(ClientMessage::Attach { .. } | ClientMessage::WatchPresence { .. }) => return Err(io::Error::new(io::ErrorKind::InvalidData, "connection already subscribed")),
+                        Some(message) => tx.send(Command::Message {client, message}).await.map_err(closed)?,
+                    }
+                }
+            } => result,
+        };
+        drop(updates);
+        let _ = tx.send(Command::Leave { client }).await;
+        result
+    }
+
+    pub async fn shutdown(&self) {
+        self.0.stop.send_replace(true);
+        let sessions = std::mem::take(&mut self.0.sessions.lock().unwrap().entries);
+        for (_, session) in sessions {
+            let _ = session.task.await;
+        }
+    }
+}
+
+fn closed(_: impl std::fmt::Debug) -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "conversation actor stopped")
+}
+
+fn measure(message: &ServerMessage) -> anyhow::Result<usize> {
+    let size = serde_json::to_vec(message)?.len();
+    anyhow::ensure!(
+        size <= MAX_FRAME_BYTES,
+        "Session update exceeds local IPC frame limit"
+    );
+    Ok(size)
+}

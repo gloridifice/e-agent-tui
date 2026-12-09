@@ -668,6 +668,25 @@ fn tool_sections(
                 theme.surface.primary_text.style(),
             ));
         }
+        ToolPreviewPrimary::Locations { paths, omitted } => {
+            information.extend(
+                paths
+                    .iter()
+                    .map(|path| Line::styled(path.clone(), theme.surface.primary_text.style())),
+            );
+            if *omitted {
+                information.push(Line::styled("…", theme.activity.detail.style()));
+            }
+        }
+        ToolPreviewPrimary::Named { tool, server } => {
+            information.push(Line::styled(
+                tool.clone(),
+                theme.surface.primary_text.style(),
+            ));
+            if let Some(server) = server {
+                information.push(Line::styled(server.clone(), theme.activity.detail.style()));
+            }
+        }
         ToolPreviewPrimary::Command { command, metrics } => {
             information.extend(command_lines(command, theme));
             information.push(Line::styled(
@@ -691,18 +710,78 @@ fn tool_sections(
             }
         }
         ToolPreviewPrimary::Json { source, truncated } => {
-            for line in source.lines() {
-                information.push(Line::styled(
-                    line.to_owned(),
-                    theme.surface.primary_text.style(),
-                ));
-            }
+            information.extend(json_argument_lines(source, theme));
             if *truncated {
                 information.push(Line::styled("…", theme.activity.detail.style()));
             }
         }
     }
     (information, tool_output(preview, theme))
+}
+
+fn json_argument_lines(source: &str, theme: &Theme) -> Vec<Line<'static>> {
+    let mut containers = Vec::new();
+    let mut key = false;
+    source
+        .lines()
+        .map(|line| {
+            let mut spans = Vec::new();
+            let mut run = 0;
+            let mut last = theme.activity.label.style();
+            let mut chars = line.char_indices();
+            while let Some((at, ch)) = chars.next() {
+                let value = match ch {
+                    '{' | '[' => {
+                        containers.push(ch);
+                        key = ch == '{';
+                        false
+                    }
+                    '}' | ']' => {
+                        containers.pop();
+                        false
+                    }
+                    ',' => {
+                        key = containers.last() == Some(&'{');
+                        false
+                    }
+                    ':' => {
+                        key = false;
+                        false
+                    }
+                    '"' => {
+                        while let Some((_, c)) = chars.next() {
+                            match c {
+                                '\\' => {
+                                    chars.next();
+                                }
+                                '"' => break,
+                                _ => {}
+                            }
+                        }
+                        !key
+                    }
+                    _ => !ch.is_ascii_whitespace(),
+                };
+                let style = if value {
+                    theme.activity.detail
+                } else {
+                    theme.activity.label
+                }
+                .style();
+                if style != last {
+                    if run < at {
+                        spans.push(Span::styled(line[run..at].to_owned(), last));
+                    }
+                    run = at;
+                    last = style;
+                }
+            }
+            if run < line.len() {
+                spans.push(Span::styled(line[run..].to_owned(), last));
+            }
+            Line::from(spans)
+        })
+        .collect()
 }
 
 fn tool_output(preview: &ToolPreview, theme: &Theme) -> Option<Vec<Line<'static>>> {
@@ -912,6 +991,42 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect::<String>()
+    }
+
+    #[test]
+    fn tool_json_preview_colors_structure_and_values_without_rewriting_source() {
+        let theme = Theme::ferra();
+        let source = "{\n  \"args\": [true, -2, null, \"x\\\":y\"],\n  \"prompt\": \"未完成";
+        let tool = ToolPreview {
+            name: "e_delegate".into(),
+            primary: ToolPreviewPrimary::Json {
+                source: source.into(),
+                truncated: true,
+            },
+            secondary: None,
+        };
+        let (rows, _) = tool_sections(&tool, &theme, Language::English);
+        let body = &rows[1..rows.len() - 1];
+        assert_eq!(
+            body.iter().map(line_text).collect::<Vec<_>>().join("\n"),
+            source
+        );
+        let colored = |style| {
+            body.iter()
+                .flat_map(|line| &line.spans)
+                .filter(|span| span.style == style)
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        };
+        assert_eq!(
+            colored(theme.activity.detail.style()),
+            "true-2null\"x\\\":y\"\"未完成"
+        );
+        assert_eq!(
+            colored(theme.activity.label.style()),
+            "{  \"args\": [, , , ],  \"prompt\": "
+        );
+        assert_eq!(line_text(rows.last().unwrap()), "…");
     }
 
     #[test]

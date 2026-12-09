@@ -40,7 +40,7 @@ The package script uses `--experimental-test-isolation=none` to avoid `EPERM` wh
 
 ## Release assets and package archives
 
-The bridge embedded in the published `e-dsh` crate is a generated mirror of the authoritative `bridge/` package. After any production bridge change, regenerate it from the repository root:
+The bridge embedded in the published `e-server` crate is a generated mirror of the authoritative `bridge/` package. After any production bridge change, regenerate it from the repository root:
 
 ```powershell
 node tools/sync-release-assets.mjs
@@ -52,7 +52,7 @@ Bridge tests run the corresponding `--check` mode. Before a release, also verify
 node tools/verify-crate-packages.mjs
 ```
 
-The verifier packages every workspace member and builds the archives in dependency order, using only packaged sources for internal dependencies.
+The verifier checks generated files, packages every workspace member, checks the extracted bridge mirror, and builds the archives in dependency order using only packaged sources for internal dependencies. Both packaged executables must run with `--help`.
 
 ## Protocol changes
 
@@ -91,7 +91,7 @@ cargo test -p e-tui --lib quick_links
 cargo test -p e-tui --lib runtime::input
 cargo test -p e-tui --lib input
 cargo test -p e-tui --lib runtime::controller
-cargo test -p e-dsh --test architecture
+cargo test -p e-server --test architecture -- e_tui_has_no_native_wire
 ```
 
 The gate checks platform-aware chords, removed defaults, disabled actions, protected pages and approvals, working queue order, atomic reload, Reading exit/Item return, and complete-source copy. Raw VT checks cover Windows BS/DEL/ETB handling, modified Enter, Kitty CSI-u, modifyOtherKeys, partial-Escape deadlines, bracketed paste, and Ctrl+V fallback delivery. These establish parser/router behavior, not physical terminal compatibility.

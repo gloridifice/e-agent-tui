@@ -30,7 +30,7 @@ pub fn workspace_relative_path(path: &str, workspace: Option<&str>) -> String {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ToolCapability {
     Read,
     SkillRead,
@@ -45,7 +45,7 @@ pub enum ToolCapability {
     Custom { namespace: String, name: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ActivityState {
     Waiting,
     Running,
@@ -54,7 +54,7 @@ pub enum ActivityState {
     Cancelled,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ToolReference {
     Path {
         path: String,
@@ -127,14 +127,14 @@ impl ToolReference {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ToolItem {
     pub id: String,
     pub label: String,
     pub reference: ToolReference,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ToolActivity {
     pub id: String,
     pub capability: ToolCapability,

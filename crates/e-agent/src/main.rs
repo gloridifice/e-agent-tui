@@ -8,6 +8,9 @@ mod dsh;
 mod file_opener;
 mod local_conversation;
 mod pi;
+mod resume_picker;
+mod shared_frontend;
+mod task_view;
 mod transcript;
 mod worktrees;
 
@@ -20,6 +23,7 @@ const HELP: &str = "e [--state-dir <path>] [--agent pi|dsh|codex|antigravity] [n
     DSH:         --url <ws-url>\n\
     Codex:       --cwd <dir>, --executable <absolute path>\n\
     Antigravity: --cwd <dir>, --executable <absolute path> (requires installed agy; live ACP unverified)\n\n\
+    Interactive sessions start or reuse the local e-server. Set EAGENT_SHARED_SESSION=0 for the legacy runner.\n\
     --state-dir <absolute path>  Override the private application storage root\n\n\
     Scratch workspace: e [--state-dir <path>] new [--agent <backend>] [native options except --cwd]\n\n\
     Recent conversations: e [--state-dir <path>] resume\n\
@@ -77,13 +81,11 @@ async fn run() -> anyhow::Result<()> {
         if args.next().is_some() {
             bail!("resume accepts only an e conversation ID");
         }
-        return pi::entry(
-            None,
-            Vec::new(),
-            state_dir,
-            pi::Launch::Resume(ConversationId::parse(&id)?),
-        )
-        .await;
+        let id = ConversationId::parse(&id)?;
+        if shared_frontend::enabled() {
+            return shared_frontend::resume(id, state_dir).await;
+        }
+        return pi::entry(None, Vec::new(), state_dir, pi::Launch::Resume(id)).await;
     }
     if args.peek().is_some_and(|arg| arg == "history") {
         args.next();
@@ -96,7 +98,7 @@ async fn run() -> anyhow::Result<()> {
                 transcript::index(&Store::open(state_dir).await?, ConversationId::parse(id)?, command == "guidance").await
             }
             [command, id] if command == "pending" => {
-                transcript::pending(&Store::open(state_dir).await?, ConversationId::parse(id)?).await
+                transcript::pending(state_dir, ConversationId::parse(id)?).await
             }
             [command, id] if command == "pastes" => {
                 transcript::pastes(&Store::open(state_dir).await?, ConversationId::parse(id)?).await
@@ -160,6 +162,9 @@ async fn run() -> anyhow::Result<()> {
             return Ok(());
         }
         _ => {}
+    }
+    if shared_frontend::enabled() {
+        return shared_frontend::fresh(backend, native, state_dir, scratch).await;
     }
     let launch = if scratch {
         if native.iter().any(|arg| arg == "--cwd") {

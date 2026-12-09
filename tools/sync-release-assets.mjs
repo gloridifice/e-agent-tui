@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const bridgeRoot = join(root, 'bridge')
-const outputRoot = join(root, 'crates', 'e-dsh', 'assets', 'bridge')
+const outputRoot = join(root, 'crates', 'e-server', 'assets', 'bridge')
 
 function productionFiles() {
   const files = ['package.json', 'protocol-contract.json']
@@ -39,14 +39,14 @@ function mirroredFiles(directory, prefix = '') {
     })
 }
 
-export function syncReleaseAssets({ check = false } = {}) {
+export function syncReleaseAssets({ check = false, mirrorRoot = outputRoot } = {}) {
   const expected = productionFiles()
-  if (!check) rmSync(outputRoot, { recursive: true, force: true })
+  if (!check) rmSync(mirrorRoot, { recursive: true, force: true })
 
   const stale = []
   for (const name of expected) {
     const source = join(bridgeRoot, ...name.split('/'))
-    const destination = join(outputRoot, ...name.split('/'))
+    const destination = join(mirrorRoot, ...name.split('/'))
     const content = readFileSync(source)
 
     if (check) {
@@ -66,13 +66,13 @@ export function syncReleaseAssets({ check = false } = {}) {
 
   if (check) {
     const expectedSet = new Set(expected)
-    for (const name of mirroredFiles(outputRoot)) {
+    for (const name of mirroredFiles(mirrorRoot)) {
       if (!expectedSet.has(name)) stale.push(name)
     }
   }
 
   if (stale.length > 0) {
-    const output = relative(root, outputRoot).replaceAll('\\', '/')
+    const output = relative(root, mirrorRoot).replaceAll('\\', '/')
     throw new Error(
       `generated release assets are stale under ${output}:\n${[...new Set(stale)]
         .sort()

@@ -7,7 +7,7 @@ pub mod shell;
 pub mod tips;
 
 mod platform_input;
-mod startup_model;
+pub(crate) mod startup_model;
 mod transcript_images;
 mod workspace_runner;
 use workspace_runner::run_frontend;
@@ -21,11 +21,11 @@ use std::time::Instant;
 use self::herdr::{Reporter as HerdrReporter, Status as HerdrStatus};
 use anyhow::{bail, Context};
 #[cfg(test)]
-use e_pi::{
+use e_server::composition::pi::{
     adapter::AUTH_REFRESH_COMMAND, auth::AuthAction, protocol::RpcCommand,
     session_worker::route_auth_action,
 };
-use e_pi::{
+use e_server::composition::pi::{
     process::{PiLaunchOptions, ProjectTrust},
     session_worker::{SessionWorker, SessionWorkerEvent},
 };
@@ -320,7 +320,7 @@ async fn open_frontend(
             BackendId::Pi => options.pi = parse_cli_at(args.into_iter(), cwd)?,
             BackendId::Dsh => options.dsh_url = crate::dsh::parse_url(args)?,
             _ => {
-                let native = crate::backends::NativeLaunch::parse(backend, args, cwd)?;
+                let native = crate::backends::parse(backend, args, cwd)?;
                 options.pi.cwd = native.cwd.clone();
                 options.native = Some(native);
             }

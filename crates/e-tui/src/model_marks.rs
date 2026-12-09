@@ -1,43 +1,6 @@
 //! Persisted letter associations use exact provider/model identities.
 
-use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelMark {
-    pub letter: char,
-    pub provider: String,
-    pub model: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "Vec<ModelMark>", into = "Vec<ModelMark>")]
-pub struct ModelMarks(Vec<ModelMark>);
-
-impl TryFrom<Vec<ModelMark>> for ModelMarks {
-    type Error = String;
-
-    fn try_from(marks: Vec<ModelMark>) -> Result<Self, Self::Error> {
-        for (index, mark) in marks.iter().enumerate() {
-            if !mark.letter.is_ascii_lowercase() {
-                return Err("model mark must be a lowercase ASCII letter".into());
-            }
-            if marks[..index].iter().any(|other| {
-                other.letter == mark.letter
-                    || (other.provider == mark.provider && other.model == mark.model)
-            }) {
-                return Err("duplicate model mark letter or route".into());
-            }
-        }
-        Ok(Self(marks))
-    }
-}
-
-impl From<ModelMarks> for Vec<ModelMark> {
-    fn from(marks: ModelMarks) -> Self {
-        marks.0
-    }
-}
+pub use e_runtime::model_preferences::{ModelMark, ModelMarks};
 
 /// Return the mark and the byte offset of the prompt body.
 pub fn prefix(text: &str) -> Option<(char, usize)> {
@@ -51,40 +14,6 @@ pub fn prefix(text: &str) -> Option<(char, usize)> {
         return None;
     }
     Some((letter, text.len() - tail.trim_start().len()))
-}
-
-impl ModelMarks {
-    pub fn get(&self, letter: char) -> Option<&ModelMark> {
-        self.0.iter().find(|mark| mark.letter == letter)
-    }
-
-    pub fn letter(&self, provider: &str, model: &str) -> Option<char> {
-        self.0
-            .iter()
-            .find(|mark| mark.provider == provider && mark.model == model)
-            .map(|mark| mark.letter)
-    }
-
-    pub(crate) fn remove_letter(&mut self, letter: char) {
-        self.0.retain(|mark| mark.letter != letter);
-    }
-
-    pub fn toggle(&mut self, letter: char, provider: &str, model: &str) {
-        if !letter.is_ascii_lowercase() {
-            return;
-        }
-        let remove = self.letter(provider, model) == Some(letter);
-        self.0.retain(|mark| {
-            mark.letter != letter && (mark.provider != provider || mark.model != model)
-        });
-        if !remove {
-            self.0.push(ModelMark {
-                letter,
-                provider: provider.into(),
-                model: model.into(),
-            });
-        }
-    }
 }
 
 #[cfg(test)]

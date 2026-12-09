@@ -30,8 +30,11 @@ export function createClientDispatcher({
   compactionModels,
   reloadResources,
   createUserMessage,
+  submitSharedInput,
 }) {
   let conn = null
+  let helloStarted = false
+  let clientProtocol = 0
   let modelUpdates = null
   const promptQueue = pendingPrompts ?? createPendingPrompts({ send, isCurrent: (current) => conns.isCurrent(current, conn) })
 
@@ -46,6 +49,9 @@ export function createClientDispatcher({
       ws.close(4002)
       return
     }
+    if (helloStarted) return
+    helloStarted = true
+    clientProtocol = msg.protocolVersion
     const clientCwd = typeof msg.cwd === 'string' && msg.cwd.trim() !== '' ? msg.cwd.trim() : undefined
     try {
       let agent
@@ -59,6 +65,19 @@ export function createClientDispatcher({
     } catch (error) {
       send(ws, { type: 'error', code: 'hello-failed', message: String(error?.message ?? error) })
       ws.close(4001)
+    }
+  }
+
+  async function sharedInput(msg) {
+    const current = conn
+    if (clientProtocol !== PROTOCOL_VERSION || !current || !submitSharedInput) return
+    if (modelUpdates) await modelUpdates
+    if (!conns.isCurrent(current, conn)) return
+    try {
+      submitSharedInput(current, msg)
+    } catch (error) {
+      // An exception need not mean the inbox mutation failed to commit.
+      send(ws, { type: 'error', code: 'shared-input-unconfirmed', message: String(error?.message ?? error) })
     }
   }
 
@@ -415,6 +434,7 @@ export function createClientDispatcher({
     switch (msg?.type) {
       case 'hello': void hello(msg); break
       case 'input': void input(msg); break
+      case 'shared-input': void sharedInput(msg); break
       case 'clear-asap': if (conn) void promptQueue.clear(conn); break
       case 'new-input': void newInput(msg); break
       case 'command': command(msg); break

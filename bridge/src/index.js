@@ -46,6 +46,7 @@ import { createModelSelectionAdapter } from './model-selection.js'
 import { createSessionLister, titleFromObservation } from './session-list.js'
 import { createClientDispatcher } from './dispatcher.js'
 import { createPendingPrompts } from './pending-prompts.js'
+import { createSharedInput, sharedInputCapability } from './shared-input.js'
 import { createCompactionModels } from './compaction.js'
 import { createCompactionStore } from './compaction-store.js'
 import { createResourceReload } from './reload.js'
@@ -112,6 +113,7 @@ function apply(ctx, config = {}) {
   }
 
   const pendingPrompts = createPendingPrompts({ send, isCurrent: (conn) => conns.has(conn) })
+  const sharedInput = createSharedInput({ send, createUserMessage })
 
   /** Project the effective, agent-scoped DSH command registry to one TUI. */
   function sendCommands(conn) {
@@ -228,12 +230,11 @@ function apply(ctx, config = {}) {
     // snapshot because its initial preset lives in the frozen header. The
     // installed model selection is the effective provider/model even before
     // the user opens /model or changes the selection.
-    send(ws, shapeWelcomeFrame(
-      agent,
-      PROTOCOL_VERSION,
-      MAX_FRAME_BYTES,
-      modelSelections.get(agent.id)?.current,
-    ))
+    send(ws, {
+      ...shapeWelcomeFrame(agent, PROTOCOL_VERSION, MAX_FRAME_BYTES, modelSelections.get(agent.id)?.current),
+      inputAdmission: sharedInputCapability(agent),
+      inputSettlement: false,
+    })
     // The authoritative current selection (including reasoning effort) is
     // resolved per-session by `session.models`; push it right after welcome so
     // the status bar reflects the session's own triple, not the deployment
@@ -297,7 +298,8 @@ function apply(ctx, config = {}) {
       if (payload.agent.id === agent.id) send(ws, { type: 'status', status: payload.status })
     })
     const offPending = pendingPrompts.watch(ctx, conn)
-    conn.off = () => { offEvent(); offStatus(); offPending() }
+    const offShared = sharedInput.watch(ctx, conn)
+    conn.off = () => { offEvent(); offStatus(); offPending(); offShared() }
     return conn
   }
 
@@ -347,6 +349,7 @@ function apply(ctx, config = {}) {
       compactionModels,
       reloadResources,
       createUserMessage,
+      submitSharedInput: sharedInput.submit,
     })
     ws.on('message', dispatcher.handle)
     ws.on('close', dispatcher.close)

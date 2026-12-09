@@ -20,10 +20,17 @@ function boundedMeta(meta) {
   let serialized
   try { serialized = JSON.stringify(meta) } catch { serialized = '' }
   if (serialized.length <= TOOL_META_MAX_CHARS) return { meta, changed: false }
-  return {
-    meta: { dshTuiTrimmed: true, preview: serialized.slice(-TOOL_META_MAX_CHARS) },
-    changed: true,
+  const diffs = []
+  let budget = TOOL_META_MAX_CHARS - 128
+  for (const entry of Array.isArray(meta?.diffs) ? meta.diffs.slice(0, 32) : []) {
+    const path = entry?.path
+    if (typeof path !== 'string' || !path || path.length > 4096 || diffs.some((diff) => diff.path === path)) continue
+    const bytes = JSON.stringify({ path }).length + 1
+    if (bytes > budget) continue
+    diffs.push({ path })
+    budget -= bytes
   }
+  return { meta: { dshTuiTrimmed: true, diffs }, changed: true }
 }
 
 function boundedUnknownSurfaceEvent(event) {
@@ -58,8 +65,11 @@ export function trimToolResultEvent(e, toolNames, knownSurfaceTypes) {
   }
 
   if (e?.type === 'tool/code-dispatch') {
-    const projected = trimTextBlocks(e.data?.content, TOOL_RESULT_TAIL_CHARS, true)
-    if (!projected.changed) return e
+    const content = e.data?.content
+    const limit = READ_TOOLS.has(e.data?.name) ? 0 : TOOL_RESULT_TAIL_CHARS
+    const text = Array.isArray(content) ? content.filter((block) => block?.type === 'text').slice(-8) : content
+    const projected = trimTextBlocks(text, limit, true)
+    if (!projected.changed && text?.length === content?.length) return e
     return { ...e, data: { ...e.data, content: projected.blocks, dshTuiTrimmed: true } }
   }
 

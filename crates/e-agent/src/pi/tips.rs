@@ -1,6 +1,6 @@
 use e_tui::tips::{TipDefinition, TipPrerequisite as P, TipRequirement as R};
 
-use e_pi::Availability;
+use e_server::composition::pi::Availability;
 
 pub fn apply(availability: &Availability, app: &mut e_tui::TuiApp) {
     let attached = availability.attached_session.is_some()

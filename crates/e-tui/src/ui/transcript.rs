@@ -761,6 +761,45 @@ fn centered_notice_lines(text: &str, state: &TuiApp, width: usize) -> Vec<Layout
     rows
 }
 
+fn task_return_lines(
+    label: &str,
+    slot: usize,
+    first_line: &str,
+    theme: &Theme,
+    width: usize,
+) -> Vec<LayoutLine> {
+    const ARROW: &str = "↩︎";
+    let arrow_width = ARROW.width();
+    let width = width
+        .saturating_sub(ACTIVITY_RIGHT_PAD)
+        .max(width.min(arrow_width));
+    let mut line = Line::default();
+    if width >= arrow_width {
+        let indent = 2.min(width - arrow_width);
+        line.push_span(Span::raw(" ".repeat(indent)));
+        line.push_span(Span::styled(
+            ARROW,
+            Style::default().fg(theme.task_color(slot)),
+        ));
+        let label = crate::wrap::ellipsize_text(label, width.saturating_sub(line.width() + 1));
+        if !label.is_empty() {
+            line.push_span(Span::styled(
+                format!(" {label}"),
+                theme.surface.primary_text.style(),
+            ));
+        }
+        let preview =
+            crate::wrap::ellipsize_text(first_line, width.saturating_sub(line.width() + 1));
+        if !preview.is_empty() {
+            line.push_span(Span::styled(
+                format!(" {preview}"),
+                theme.activity.detail.style(),
+            ));
+        }
+    }
+    vec![Line::default().into(), line.into()]
+}
+
 fn picture_rows(
     pictures: Vec<(crate::transcript_images::ImageSource, Line<'static>)>,
     width: usize,
@@ -849,10 +888,15 @@ fn display_item_lines(item: &DisplayItem, state: &TuiApp, area_width: usize) -> 
         DisplayItem::Block(block) if block.format == TranscriptFormat::CenteredNotice => {
             centered_notice_lines(&block.content, state, area_width)
         }
-        DisplayItem::Block(block) => transcript_block_lines(block, state)
-            .into_iter()
-            .map(Into::into)
-            .collect(),
+        DisplayItem::Block(block) => match &block.format {
+            TranscriptFormat::TaskReturn { label, slot } => {
+                task_return_lines(label, *slot, &block.content, &state.theme(), area_width)
+            }
+            _ => transcript_block_lines(block, state)
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        },
         DisplayItem::Card(card) => content_card_lines(card, state, area_width),
         DisplayItem::Thinking(node) => thinking_node_lines(node, state, area_width),
         DisplayItem::Composite { activity, detail } => {
@@ -988,8 +1032,7 @@ fn transcript_gap_after<'a>(
     else {
         return true;
     };
-    // Centered notices already own their leading blank row.
-    if matches!(&next.item, DisplayItem::Block(block) if block.format == TranscriptFormat::CenteredNotice)
+    if matches!(&next.item, DisplayItem::Block(block) if matches!(block.format, TranscriptFormat::CenteredNotice | TranscriptFormat::TaskReturn { .. }))
     {
         return false;
     }
@@ -1365,6 +1408,33 @@ mod tests {
     }
 
     #[test]
+    fn task_return_is_one_resizable_row_between_blank_lines() {
+        let mut state = crate::runtime::RuntimeState::default();
+        append_activity_run(&mut state, 0, 1);
+        for _ in 0..2 {
+            state.push_task_return("task", "ServerRoutes".into(), 1, "界👩‍💻字終".into());
+        }
+        state.push_system_message("following");
+
+        for (width, expected) in [(23, "界👩‍💻…"), (40, "界👩‍💻字終")] {
+            refresh_transcript_cache(&mut state, width);
+            let rows: Vec<_> = state
+                .render
+                .transcript_cache
+                .lines
+                .iter()
+                .map(Line::to_string)
+                .collect();
+            let idx = rows.iter().position(|row| row.contains("↩︎")).unwrap();
+            assert!(rows[idx - 2].contains("tool-0"));
+            assert_eq!(rows[idx - 1], "");
+            assert_eq!(rows[idx].trim_start(), format!("↩︎ ServerRoutes {expected}"));
+            assert_eq!(rows[idx + 1], "");
+            assert!(rows[idx + 2].contains("following"));
+        }
+    }
+
+    #[test]
     fn activity_rows_reserve_the_final_display_column() {
         let state = TuiApp::default();
         let mut row = ActivityRow::root(
@@ -1378,6 +1448,166 @@ mod tests {
             line.width() <= 19,
             "activity must retain a blank right gutter"
         );
+    }
+
+    #[test]
+    fn tool_display_renders_operands_before_preview_and_retains_detail() {
+        use crate::{
+            runtime::RuntimeState, PreviewPaneState, PreviewRef, PreviewState, ToolPreview,
+            ToolPreviewPrimary,
+        };
+        use e_runtime::agent::{
+            ActivityState as ToolState, TimelineFact, TimelineRecord, ToolActivity, ToolCapability,
+        };
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let mut state = RuntimeState::default();
+        let mut sequence = 0;
+        let mut apply = |state: &mut RuntimeState, fact| {
+            sequence += 1;
+            state.apply_host_event(&TimelineRecord {
+                sequence: Some(sequence),
+                time_ms: Some(sequence * 10),
+                surface: None,
+                source_sequences: Vec::new(),
+                fact,
+            });
+        };
+        let mut shell = ToolActivity {
+            id: "shell".into(),
+            capability: ToolCapability::Command,
+            label: "Command execution".into(),
+            summary: String::new(),
+            state: ToolState::Running,
+            reference: None,
+            items: Vec::new(),
+            preview: None,
+        };
+        apply(&mut state, TimelineFact::ToolCall(shell.clone()));
+        let shell_id = DisplayId::correlated("tool-call", "shell");
+        let DisplayItem::Activity(row) = &state.transcript.get(&shell_id).unwrap().item else {
+            panic!("expected shell row")
+        };
+        assert!(fitted_activity_row_line(row, &state, None, 64)
+            .to_string()
+            .contains("Command execution"));
+        let command = format!("git status --short {}", "界".repeat(40));
+        for (id, capability, label, primary, collapsed, detail) in [
+            (
+                "shell",
+                ToolCapability::Command,
+                "Command execution",
+                ToolPreviewPrimary::Command {
+                    command,
+                    metrics: Default::default(),
+                },
+                "git status --short",
+                "fixture status",
+            ),
+            (
+                "files",
+                ToolCapability::Edit,
+                "File changes",
+                ToolPreviewPrimary::Locations {
+                    paths: vec!["src/a.rs".into(), "src/b.rs".into()],
+                    omitted: false,
+                },
+                "src/a.rs (+1)",
+                "src/b.rs",
+            ),
+            (
+                "named",
+                ToolCapability::Generic,
+                "MCP tool call",
+                ToolPreviewPrimary::Named {
+                    tool: "inspect".into(),
+                    server: Some("fixture-server".into()),
+                },
+                "inspect · fixture-server",
+                "fixture-server",
+            ),
+            (
+                "search",
+                ToolCapability::Search,
+                "Web search",
+                ToolPreviewPrimary::Search {
+                    query: "cargo profiles".into(),
+                    path: None,
+                },
+                "cargo profiles",
+                "cargo profiles",
+            ),
+        ] {
+            shell.id = id.into();
+            shell.capability = capability;
+            shell.label = label.into();
+            shell.summary = primary.activity_operand().unwrap();
+            shell.preview = Some(ToolPreview {
+                name: label.into(),
+                primary,
+                secondary: None,
+            });
+            apply(&mut state, TimelineFact::ToolCall(shell.clone()));
+            apply(
+                &mut state,
+                TimelineFact::ToolResult {
+                    activity_id: id.into(),
+                    output: if id == "shell" {
+                        detail.into()
+                    } else {
+                        String::new()
+                    },
+                    state: ToolState::Success,
+                    output_truncated: false,
+                    execution_metrics: None,
+                    starts_thinking: false,
+                    mutation_diff: None,
+                    mutation_hunks: Vec::new(),
+                },
+            );
+            let row_id = DisplayId::correlated("tool-call", id);
+            let DisplayItem::Activity(row) = &state.transcript.get(&row_id).unwrap().item else {
+                panic!("expected tool row")
+            };
+            let line = fitted_activity_row_line(row, &state, None, 64);
+            assert!(line.to_string().contains(collapsed), "{id}: {line}");
+            assert_eq!(row.state, ActivityState::Success);
+            if id == "shell" {
+                assert!(line.width() <= 63 && line.to_string().contains('…'));
+            }
+            let PreviewRef::Inline { content, .. } = &state.preview_refs[&row_id] else {
+                panic!("expected inline detail")
+            };
+            let mut pane = PreviewPaneState::default();
+            pane.state = PreviewState::Ready(content.clone());
+            let mut terminal = Terminal::new(TestBackend::new(100, 10)).unwrap();
+            terminal
+                .draw(|frame| {
+                    crate::ui::region::preview::render(
+                        frame,
+                        frame.area(),
+                        &mut pane,
+                        &state.config,
+                        &state.theme(),
+                        0,
+                        0,
+                    )
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let visible = (0..10)
+                .map(|y| {
+                    (0..100)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                visible.iter().any(|line| line.contains(detail)),
+                "{id}: {visible:?}"
+            );
+        }
+        assert_eq!(state.transcript.len(), 4);
     }
 
     #[test]

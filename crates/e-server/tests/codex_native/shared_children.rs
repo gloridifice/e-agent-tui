@@ -1,0 +1,750 @@
+use super::*;
+use e_runtime::shared_session::{ChildDecision, ChildResponse, ChildReview};
+use e_server::storage::{
+    LocalRecord, Record, RecordContent, TaskChildState, TaskDeliveryState, TaskId,
+};
+use std::{io::Read, net::TcpStream};
+
+pub(super) async fn request(
+    client: &mut Connection,
+    control: Control,
+    binding: Option<Binding>,
+    id: u64,
+    action: Action,
+    error: Option<&str>,
+) -> Vec<ChildDecision> {
+    client
+        .send(&ClientMessage::Act {
+            generation: control.generation,
+            id,
+            binding,
+            action,
+        })
+        .await
+        .unwrap();
+    let mut children = Vec::new();
+    loop {
+        let frame: ServerMessage = tokio::time::timeout(Duration::from_secs(8), client.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match frame {
+            ServerMessage::Reply {
+                id: actual,
+                error: result,
+            } => {
+                assert_eq!(actual, id);
+                match error {
+                    Some(expected) => assert!(
+                        result
+                            .as_deref()
+                            .is_some_and(|message| message.contains(expected)),
+                        "{result:?} must mention {expected}"
+                    ),
+                    None => assert!(result.is_none(), "{result:?}"),
+                }
+                return children;
+            }
+            ServerMessage::Update {
+                update: Update::ChildDecisions(decisions),
+                ..
+            } => children = decisions,
+            ServerMessage::Update {
+                update: Update::Failure(message),
+                ..
+            } => panic!("{message}"),
+            _ => {}
+        }
+    }
+}
+
+fn approval(child: &ChildDecision, key: &ApprovalKey) -> Action {
+    Action::RespondToChild {
+        task: child.task.clone(),
+        response: ChildResponse::Approval {
+            key: key.clone(),
+            decision: ApprovalDecision::Deny,
+        },
+    }
+}
+
+fn mcp(endpoint: &Value, id: u32, method: &str, params: Value) -> io::Result<(u16, Value)> {
+    let url = endpoint["url"].as_str().unwrap();
+    let address = url
+        .strip_prefix("http://")
+        .unwrap()
+        .strip_suffix("/mcp")
+        .unwrap();
+    let mut socket = TcpStream::connect_timeout(&address.parse().unwrap(), Duration::from_secs(3))?;
+    socket.set_read_timeout(Some(Duration::from_secs(4)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(4)))?;
+    let auth = endpoint["http_headers"]["Authorization"].as_str().unwrap();
+    let body = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}).to_string();
+    let request = format!("POST /mcp HTTP/1.1\r\nHost: {address}\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    socket.write_all(request.as_bytes())?;
+    let mut response = io::BufReader::new(socket);
+    let mut line = String::new();
+    if response.read_line(&mut line)? == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "MCP endpoint closed",
+        ));
+    }
+    let code = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let mut length = None;
+    loop {
+        line.clear();
+        assert_ne!(response.read_line(&mut line)?, 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.strip_prefix("Content-Length:") {
+            length = Some(value.trim().parse().unwrap());
+        }
+    }
+    let mut body = vec![0; length.expect("HTTP content length")];
+    response.read_exact(&mut body)?;
+    Ok((code, serde_json::from_slice(&body).unwrap()))
+}
+
+fn tool(endpoint: &Value, id: u32, name: &str, arguments: Value) -> (bool, Value) {
+    let (code, reply) = mcp(
+        endpoint,
+        id,
+        "tools/call",
+        json!({"name":name, "arguments":arguments}),
+    )
+    .unwrap();
+    assert_eq!(code, 200);
+    assert_eq!(reply["id"], id);
+    let result = &reply["result"];
+    let text = result["content"][0]["text"].as_str().unwrap();
+    if result["isError"] == true {
+        (false, json!(text))
+    } else {
+        (true, serde_json::from_str(text).unwrap())
+    }
+}
+
+pub(super) fn delegate_from_native(endpoint: &Value) {
+    let (code, list) = mcp(endpoint, 1, "tools/list", json!({})).unwrap();
+    assert_eq!(code, 200);
+    let spec = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "e_delegate")
+        .unwrap();
+    let properties = &spec["inputSchema"]["properties"];
+    assert_eq!(
+        properties["agent"]["enum"],
+        json!(["codex", "pi", "antigravity"])
+    );
+    assert!(properties.get("cwd").is_some() && properties.get("worktree").is_some());
+    let (ok, caps) = tool(endpoint, 2, "e_capabilities", json!({}));
+    assert!(ok && caps["targets"][0]["available"] == true);
+    let args = json!({"agent":"codex","prompt":"fixture-scoped-second","label":"Managed","model":"test/fixture-model","reasoning_effort":"high"});
+    let mut invalid = args.clone();
+    invalid["worktree"] = json!("another");
+    let (ok, error) = tool(endpoint, 3, "e_delegate", invalid);
+    assert!(
+        !ok && error
+            .as_str()
+            .unwrap()
+            .contains("requires a saved Git project")
+    );
+    let mut invalid = args.clone();
+    invalid["agent"] = json!("dsh");
+    let (ok, error) = tool(endpoint, 4, "e_delegate", invalid);
+    assert!(!ok && error.as_str().unwrap().contains("DSH does not expose"));
+    let (ok, result) = tool(endpoint, 5, "e_delegate", args.clone());
+    assert!(ok && result["next"].is_string(), "{result}");
+    let (ok, repeated) = tool(endpoint, 5, "e_delegate", args);
+    assert!(ok, "{repeated}");
+    let task = &result["task_id"];
+    assert!(task.is_string());
+    assert_eq!(&repeated["task_id"], task);
+    let (ok, status) = tool(endpoint, 6, "e_task_status", json!({"task_id":task}));
+    assert!(ok && status["task_id"] == *task);
+    fs::write("managed-task", task.as_str().unwrap()).unwrap();
+}
+
+pub(super) async fn scoped_handoff() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("workspace");
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join("managed-fixture"), "").unwrap();
+    let log = temp.path().join("scoped.log");
+    let endpoint = Endpoint::new(temp.path().join("state")).unwrap();
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_e-server"))
+        .arg("--state-dir")
+        .arg(endpoint.state_dir())
+        .env("EAGENT_WAVE2_SMOKE_LOG", &log)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut a = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Ok(client) = endpoint.connect().await {
+                break client;
+            }
+            assert!(server.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    a.send(&ClientMessage::Attach {
+        target: AttachTarget::NewCodex {
+            cwd: Some(cwd.canonicalize().unwrap()),
+            executable: Some(std::env::current_exe().unwrap()),
+            route: None,
+        },
+    })
+    .await
+    .unwrap();
+    let ServerMessage::Attached {
+        conversation,
+        control,
+        sequence,
+        stream,
+        ..
+    } = shared_message(&mut a).await
+    else {
+        panic!("expected attached actor")
+    };
+    request(
+        &mut a,
+        control,
+        None,
+        1,
+        Action::Prompt {
+            text: "fixture-scoped-parent".into(),
+        },
+        None,
+    )
+    .await;
+    let parent = loop {
+        if let ServerMessage::Update {
+            update:
+                Update::Agent(AgentEvent::Interaction(InteractionEvent::Approval {
+                    review: Some(review),
+                    ..
+                })),
+            ..
+        } = shared_message(&mut a).await
+        {
+            break review.key;
+        }
+    };
+    let binding = Some(parent.binding);
+    request(
+        &mut a,
+        control,
+        binding,
+        2,
+        Action::DelegateCodex {
+            brief: "fixture-scoped-first".into(),
+        },
+        None,
+    )
+    .await;
+    fs::write(cwd.join("start-mcp"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(7), async {
+        loop {
+            if matches!(shared_message(&mut a).await, ServerMessage::Update { update: Update::ChildDecisions(children), .. } if children.len() == 2) {
+                break;
+            }
+        }
+        while fs::read_to_string(cwd.join("managed-task")).map_or(true, |id| id.len() != 32) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap_or_else(|error| panic!("{error}: {:?}", fs::read_to_string(&log)));
+    drop(a);
+    wait_for_detach(&endpoint, &conversation).await;
+    let mut b = endpoint.connect().await.unwrap();
+    b.send(&ClientMessage::Attach {
+        target: AttachTarget::Existing {
+            conversation: conversation.clone(),
+            cursor: Some(Cursor {
+                stream: "expired".into(),
+                sequence: 0,
+                before: None,
+            }),
+        },
+    })
+    .await
+    .unwrap();
+    let ServerMessage::Attached {
+        mode: AttachMode::Snapshot { state_events, .. },
+        control: successor,
+        binding: reported,
+        ..
+    } = shared_message(&mut b).await
+    else {
+        panic!("expected replacement snapshot")
+    };
+    assert!(successor.controller);
+    assert_eq!(reported, binding);
+    assert!(matches!(
+        shared_message(&mut b).await,
+        ServerMessage::History { .. }
+    ));
+    let mut snapshot_parent = false;
+    let mut children = None;
+    for _ in 0..state_events {
+        match shared_message(&mut b).await {
+            ServerMessage::SnapshotEvent {
+                event:
+                    AgentEvent::Interaction(InteractionEvent::Approval {
+                        review: Some(review),
+                        ..
+                    }),
+            } => {
+                assert_eq!(review.key, parent);
+                snapshot_parent = true;
+            }
+            ServerMessage::SnapshotChildDecisions { decisions } => children = Some(decisions),
+            _ => {}
+        }
+    }
+    assert!(snapshot_parent);
+    let children = children.expect("pending child snapshot");
+    assert_eq!(children.len(), 2);
+    let mut observer = endpoint.connect().await.unwrap();
+    observer
+        .send(&ClientMessage::Attach {
+            target: AttachTarget::Existing {
+                conversation: conversation.clone(),
+                cursor: Some(Cursor {
+                    stream: stream.clone(),
+                    sequence,
+                    before: None,
+                }),
+            },
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        shared_message(&mut observer).await,
+        ServerMessage::Attached {
+            mode: AttachMode::Resume,
+            control: Control {
+                controller: false,
+                ..
+            },
+            ..
+        }
+    ));
+    let mut next = sequence + 1;
+    loop {
+        let ServerMessage::Update { sequence, update } = shared_message(&mut observer).await else {
+            panic!("expected the contiguous replay suffix");
+        };
+        assert_eq!(sequence, next);
+        next += 1;
+        if let Update::ChildDecisions(replayed) = update {
+            if replayed.len() == 2 {
+                assert!(replayed == children);
+                break;
+            }
+        }
+    }
+    let parent_id = ConversationId::parse(&conversation).unwrap();
+    let state = endpoint.state_dir().to_owned();
+    let live_task = TaskId::parse(&children[0].task).unwrap();
+    let (listed, shown) = tokio::join!(
+        Store::read_task_list(state.clone(), parent_id.clone()),
+        Store::read_task_details(state.clone(), parent_id.clone(), live_task.clone()),
+    );
+    let listed = listed.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed
+        .iter()
+        .all(|task| task.child_state == TaskChildState::Running
+            && task.delivery_state == TaskDeliveryState::Pending));
+    let shown = shown.unwrap().unwrap();
+    let child_id = shown.task.child_conversation.unwrap();
+    assert!(shown
+        .history
+        .unwrap()
+        .unwrap()
+        .entries
+        .iter()
+        .any(|(_, entry)| matches!(
+            entry,
+            LocalRecord::Captured(Record { content: RecordContent::User { text }, .. })
+                if text.starts_with("fixture-scoped-")
+        )));
+    assert!(
+        Store::read_task_details(state, child_id, live_task)
+            .await
+            .unwrap()
+            .is_none(),
+        "task details must not escape their owning parent ID"
+    );
+    request(
+        &mut observer,
+        successor,
+        binding,
+        1,
+        Action::DismissTask {
+            task: children[0].task.clone(),
+        },
+        Some("Observer"),
+    )
+    .await;
+    drop(observer);
+    let review = |name: &str| {
+        children
+            .iter()
+            .find_map(|child| match &child.review {
+                ChildReview::Approval { label, review, .. }
+                    if label.contains(name)
+                        || review.fields.iter().any(|field| field.value.contains(name)) =>
+                {
+                    Some((child, review.key.clone()))
+                }
+                _ => None,
+            })
+            .expect("named child review")
+    };
+    let (first, first_key) = review("first");
+    let (second, second_key) = review("second");
+    assert_eq!(
+        fs::read_to_string(cwd.join("managed-task")).unwrap(),
+        second.task
+    );
+    assert_eq!(first_key.request_id, parent.request_id);
+    assert_eq!(second_key.request_id, parent.request_id);
+    assert_ne!(first_key.binding, second_key.binding);
+    request(
+        &mut b,
+        control,
+        binding,
+        1,
+        approval(first, &first_key),
+        Some("Stale control generation"),
+    )
+    .await;
+    request(
+        &mut b,
+        successor,
+        Some(first_key.binding),
+        2,
+        approval(first, &first_key),
+        Some("Stale native binding"),
+    )
+    .await;
+    request(
+        &mut b,
+        successor,
+        binding,
+        3,
+        approval(second, &first_key),
+        Some("Decision is no longer pending"),
+    )
+    .await;
+    request(
+        &mut b,
+        successor,
+        binding,
+        4,
+        approval(first, &parent),
+        Some("Decision is no longer pending"),
+    )
+    .await;
+    request(
+        &mut b,
+        successor,
+        binding,
+        5,
+        Action::DecideApproval {
+            key: first_key.clone(),
+            decision: ApprovalDecision::Approve,
+        },
+        Some("Approval is no longer pending on this binding"),
+    )
+    .await;
+    let remaining = request(
+        &mut b,
+        successor,
+        binding,
+        6,
+        approval(first, &first_key),
+        None,
+    )
+    .await;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].task, second.task);
+    let pending = request(
+        &mut b,
+        successor,
+        binding,
+        7,
+        approval(first, &first_key),
+        Some("Decision is no longer pending"),
+    )
+    .await;
+    let mut questions = request(
+        &mut b,
+        successor,
+        binding,
+        8,
+        approval(second, &second_key),
+        None,
+    )
+    .await;
+    if questions.is_empty() {
+        questions = pending;
+    }
+    while questions.len() != 2
+        || questions
+            .iter()
+            .any(|child| !matches!(child.review, ChildReview::Questions { .. }))
+    {
+        if let ServerMessage::Update {
+            update: Update::ChildDecisions(children),
+            ..
+        } = shared_message(&mut b).await
+        {
+            questions = children;
+        }
+    }
+    let question_id = |task: &str| {
+        questions
+            .iter()
+            .find_map(|child| match &child.review {
+                ChildReview::Questions { request_id, .. } if child.task == task => {
+                    Some(request_id.clone())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let answer = |task: &str, request_id: String, text: &str| Action::RespondToChild {
+        task: task.into(),
+        response: ChildResponse::Answers {
+            request_id,
+            answers: vec![QuestionAnswer {
+                id: "q".into(),
+                selected: vec![],
+                custom: Some(text.into()),
+            }],
+        },
+    };
+    request(
+        &mut b,
+        successor,
+        binding,
+        9,
+        answer(&second.task, question_id(&first.task), "first"),
+        Some("Decision is no longer pending"),
+    )
+    .await;
+    request(
+        &mut b,
+        successor,
+        binding,
+        10,
+        answer(&first.task, question_id(&first.task), "first"),
+        None,
+    )
+    .await;
+    request(
+        &mut b,
+        successor,
+        binding,
+        11,
+        answer(&second.task, question_id(&second.task), "second"),
+        None,
+    )
+    .await;
+    request(
+        &mut b,
+        successor,
+        binding,
+        12,
+        Action::DecideApproval {
+            key: parent,
+            decision: ApprovalDecision::Approve,
+        },
+        None,
+    )
+    .await;
+    drop(b);
+    wait_for_detach(&endpoint, &conversation).await;
+    fs::write(cwd.join("finish-parent"), "").unwrap();
+    fs::write(cwd.join("finish-children"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let id = ConversationId::parse(&conversation).unwrap();
+        loop {
+            let tasks =
+                Store::inspect_tasks(Some(endpoint.state_dir().to_owned()), id.clone(), None)
+                    .await
+                    .unwrap();
+            if tasks.len() == 2
+                && tasks.iter().all(|task| {
+                    task.child_state == TaskChildState::Completed
+                        && task.delivery_state == TaskDeliveryState::Consumed
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|error| panic!("{error}: {:?}", fs::read_to_string(&log)));
+    let transcript = fs::read_to_string(&log).unwrap();
+    for marker in [
+        "parent-answered",
+        "reviewed-first",
+        "reviewed-second",
+        "managed-child-launch",
+        "question-first",
+        "question-second",
+    ] {
+        assert_eq!(
+            transcript.lines().filter(|line| *line == marker).count(),
+            1,
+            "{transcript}"
+        );
+    }
+    assert_eq!(
+        transcript
+            .lines()
+            .filter(|line| line.starts_with("received-child-result:"))
+            .count(),
+        2
+    );
+    for task in [&first.task, &second.task] {
+        assert_eq!(
+            transcript
+                .lines()
+                .filter(|line| *line == format!("received-child-result:{task}"))
+                .count(),
+            1
+        );
+    }
+    let native_endpoint: Value =
+        serde_json::from_slice(&fs::read(cwd.join("managed-endpoint.json")).unwrap()).unwrap();
+    let args = json!({"agent":"codex", "prompt":"must not be admitted idle or retired"});
+    let (ok, reason) = tool(&native_endpoint, 7, "e_delegate", args.clone());
+    assert!(!ok && reason.as_str().unwrap().contains("active parent run"));
+    let mut c = endpoint.connect().await.unwrap();
+    c.send(&ClientMessage::Attach {
+        target: AttachTarget::Existing {
+            conversation,
+            cursor: Some(Cursor {
+                stream,
+                sequence,
+                before: None,
+            }),
+        },
+    })
+    .await
+    .unwrap();
+    let ServerMessage::Attached {
+        mode: AttachMode::Resume,
+        binding: current,
+        control,
+        ..
+    } = shared_message(&mut c).await
+    else {
+        panic!("expected to resume before native retirement");
+    };
+    assert!(control.controller);
+    assert_eq!(current, None);
+    fs::write(cwd.join("retire-mcp"), "").unwrap();
+    let mut replayed_binding = None;
+    let mut returned = std::collections::HashMap::new();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let ServerMessage::Update { update, .. } =
+                c.recv::<ServerMessage>().await.unwrap().unwrap()
+            else {
+                panic!("expected a replay or retirement update");
+            };
+            match update {
+                Update::ChildResult {
+                    task,
+                    label,
+                    first_line,
+                } => {
+                    assert_eq!(first_line, "child answer");
+                    assert!(
+                        returned.insert(task, label).is_none(),
+                        "duplicate result preview"
+                    );
+                }
+                Update::Binding(Some(binding)) => replayed_binding = Some(binding),
+                Update::Binding(None) => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(replayed_binding, binding);
+    assert_eq!(
+        returned,
+        std::collections::HashMap::from([
+            (first.task.clone(), format!("task-{}", &first.task[..4])),
+            (second.task.clone(), "Managed".into()),
+        ])
+    );
+    let stale = mcp(
+        &native_endpoint,
+        7,
+        "tools/call",
+        json!({"name":"e_delegate", "arguments":args}),
+    );
+    assert!(
+        matches!(stale, Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::UnexpectedEof)),
+        "retired MCP endpoint must close, not leave a request waiting"
+    );
+    request(
+        &mut c,
+        control,
+        None,
+        1,
+        Action::Prompt {
+            text: "fixture-replacement-parent".into(),
+        },
+        None,
+    )
+    .await;
+    let fresh: Value =
+        serde_json::from_slice(&fs::read(cwd.join("managed-endpoint.json")).unwrap()).unwrap();
+    let mut expired = fresh.clone();
+    expired["http_headers"] = native_endpoint["http_headers"].clone();
+    assert_eq!(
+        mcp(
+            &expired,
+            7,
+            "tools/call",
+            json!({"name":"e_delegate", "arguments":args})
+        )
+        .unwrap()
+        .0,
+        401
+    );
+    let (ok, reason) = tool(&fresh, 8, "e_task_status", json!({"task_id":second.task}));
+    assert!(
+        !ok && reason
+            .as_str()
+            .unwrap()
+            .contains("different parent binding")
+    );
+    fs::write(cwd.join("finish-replacement"), "").unwrap();
+    while !matches!(
+        shared_message(&mut c).await,
+        ServerMessage::Update {
+            update: Update::Agent(AgentEvent::Session(SessionEvent::Status(AgentStatus::Idle))),
+            ..
+        }
+    ) {}
+    server.kill().await.unwrap();
+}

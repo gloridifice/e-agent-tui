@@ -641,10 +641,30 @@ impl RuntimeState {
                 )
             }
             TimelineFact::ToolResult {
-                starts_thinking, ..
+                activity_id,
+                starts_thinking,
+                mutation_hunks,
+                ..
             } => {
                 if *starts_thinking {
                     self.start_thinking();
+                }
+                if !mutation_hunks.is_empty() {
+                    let paths = super::mutation_targets(
+                        mutation_hunks,
+                        self.session.session_cwd.as_deref(),
+                    );
+                    if paths.len() > 1 {
+                        let targets = e_runtime::tool_data::ToolPreviewPrimary::Locations {
+                            paths,
+                            omitted: false,
+                        };
+                        if let Some(summary) = targets.activity_operand() {
+                            self.projector
+                                .tool_family
+                                .enrich_group_targets(activity_id, summary);
+                        }
+                    }
                 }
                 self.projector.tool_family.project_result(event, now_ms)
             }
@@ -708,6 +728,18 @@ impl RuntimeState {
                     .items
                     .iter()
                     .map(|item| crate::agent::tool::ToolItem {
+                        label: match &item.reference {
+                            crate::agent::tool::ToolReference::Path { path }
+                            | crate::agent::tool::ToolReference::Diff {
+                                path: Some(path), ..
+                            } if &item.label == path => {
+                                crate::agent::tool::workspace_relative_path(
+                                    path,
+                                    workspace.as_deref(),
+                                )
+                            }
+                            _ => item.label.clone(),
+                        },
                         reference: item.reference.relativized(workspace.as_deref()),
                         ..item.clone()
                     })
@@ -883,9 +915,11 @@ impl RuntimeState {
                 image_visibility_changed =
                     existing_row.read_images.is_empty() != row.read_images.is_empty();
                 *existing_row = row.clone();
-                if existing_row.label == "tool" {
+                if matches!(event.fact, TimelineFact::ToolResult { .. }) && row.label == "tool" {
                     existing_row.label = keep_label;
-                    existing_row.summary = keep_summary;
+                    if row.summary.is_empty() {
+                        existing_row.summary = keep_summary;
+                    }
                     existing_row.continuations = keep_continuations;
                 }
             }
@@ -964,7 +998,24 @@ impl RuntimeState {
                 self.render.transcript_cache.invalidate();
                 self.stop_thinking();
             }
-            TimelineFact::ToolResult { .. } => {}
+            TimelineFact::ToolResult { mutation_hunks, .. }
+                if !mutation_hunks.is_empty()
+                    && !self.projector.tool_family.is_group_row(&row.id) =>
+            {
+                let paths =
+                    super::mutation_targets(mutation_hunks, self.session.session_cwd.as_deref());
+                let missing = self.transcript.get(&row.id).is_some_and(|node| {
+                    matches!(&node.item, DisplayItem::Activity(existing) if existing.summary.is_empty())
+                });
+                if missing || paths.len() > 1 {
+                    row.summary = e_runtime::tool_data::ToolPreviewPrimary::Locations {
+                        paths,
+                        omitted: false,
+                    }
+                    .activity_operand()
+                    .unwrap_or_default();
+                }
+            }
             _ => {}
         }
 
@@ -1093,10 +1144,71 @@ impl RuntimeState {
                     self.projector.commands.insert(key, mutation_id(&mutation));
                     self.apply_activity_mutation(mutation);
                 }
-                CommandProjection::Nested { key, mutation } => {
-                    self.projector
-                        .nested_calls
-                        .insert(key, mutation_id(&mutation));
+                CommandProjection::Nested { key, mut mutation } => {
+                    let id = mutation_id(&mutation);
+                    match &event.fact {
+                        TimelineFact::SubagentStarted { activity, .. } => {
+                            if let ActivityMutation::Upsert(row) = &mutation {
+                                let call = TimelineRecord {
+                                    fact: TimelineFact::ToolCall(activity.clone()),
+                                    ..event.clone()
+                                };
+                                self.project_tool_indexes_and_preview(&call, row);
+                            }
+                            self.projector.nested_calls.insert(key, id);
+                        }
+                        TimelineFact::SubagentFinished {
+                            failed,
+                            output,
+                            output_truncated,
+                            update,
+                            ..
+                        } => {
+                            if let Some(DisplayItem::Activity(mut row)) =
+                                self.transcript.get(&id).map(|node| node.item.clone())
+                            {
+                                if let Some(activity) = update.as_deref().filter(|activity| {
+                                    row.summary.is_empty()
+                                        && (!activity.summary.is_empty()
+                                            || (row.label == "tool" && activity.label != "tool"))
+                                }) {
+                                    let call = TimelineRecord {
+                                        fact: TimelineFact::ToolCall(activity.clone()),
+                                        ..event.clone()
+                                    };
+                                    self.project_tool_indexes_and_preview(&call, &row);
+                                    if let ActivityMutation::Settle { label, summary, .. } =
+                                        &mut mutation
+                                    {
+                                        *label = Some(activity.label.clone());
+                                        *summary = Some(activity.summary.clone());
+                                    }
+                                }
+                                row.duration_ms = row
+                                    .start_ms
+                                    .map(|start| host_event_time(event).saturating_sub(start));
+                                let result = TimelineRecord {
+                                    fact: TimelineFact::ToolResult {
+                                        activity_id: key,
+                                        output: output.clone(),
+                                        state: if *failed {
+                                            crate::agent::ActivityState::Failure
+                                        } else {
+                                            crate::agent::ActivityState::Success
+                                        },
+                                        output_truncated: *output_truncated,
+                                        execution_metrics: None,
+                                        starts_thinking: false,
+                                        mutation_diff: None,
+                                        mutation_hunks: Vec::new(),
+                                    },
+                                    ..event.clone()
+                                };
+                                self.project_tool_indexes_and_preview(&result, &row);
+                            }
+                        }
+                        _ => {}
+                    }
                     self.apply_activity_mutation(mutation);
                 }
             }

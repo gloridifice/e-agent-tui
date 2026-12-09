@@ -3,7 +3,7 @@
 > Status: Current
 > Authority: DSH profile setup, bridge deployment, and upgrade workflow. Exact setup state and launcher behavior remain governed by [current contracts](../specs/dsh-bridge.md#deployment), source, and tests.
 
-`e` embeds the production bridge package and canonical protocol contract at build time. The bridge runs inside a dedicated DSH profile named `e`; replacing files in the repository does not update that deployed copy or a running DSH service.
+The DSH module in `e-server` embeds the production bridge package and canonical protocol contract at build time. The bridge runs inside a dedicated DSH profile named `e`; replacing files in the repository does not update that deployed copy or a running DSH service.
 
 ## DSH home and profiles
 
@@ -23,7 +23,8 @@ The normal source-install and update flow is:
 
 ```powershell
 node tools/sync-release-assets.mjs   # required after changing bridge/
-cargo install --path crates/e-agent --locked
+cargo dev
+cargo dev-server
 e dsh setup
 ```
 
@@ -55,6 +56,10 @@ e dsh setup
 ```
 
 Then restart DSH. Do not hand-edit the setup record.
+
+## Shared sessions
+
+The [shared DSH route](../specs/interaction-and-sessions.md#session-lifecycle) uses the same deployed profile and readiness check, run by `e-server`. Set `DSH_HOME` and any `DSH_PERMISSION_MODE` override before starting the service; a frontend joining a running service does not replace its environment. Closing a frontend does not stop the server's DSH connection. With the current host, use `EAGENT_SHARED_SESSION=0` to start a legacy in-process DSH session if you need multiple prompts. The shared route can confirm inbox admission but cannot prove that the exact operation has settled.
 
 ## Upgrade verification
 

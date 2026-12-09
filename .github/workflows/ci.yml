@@ -53,6 +53,10 @@ jobs:
         run: cargo fmt --all --check
       - name: Check Rust workspace
         run: cargo check --workspace --locked
+      - name: Check server and workspace boundaries
+        run: cargo test --locked -p e-server --test architecture -- server_production_modules workspace_has_two_product_bins e_tui_has_no_native_wire
+      - name: Test Unix local IPC
+        run: cargo test --locked -p e-runtime --lib local_ipc
       - name: Test bridge
         run: npm test --prefix bridge
       - name: Verify crate packages

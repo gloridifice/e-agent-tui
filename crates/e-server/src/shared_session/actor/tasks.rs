@@ -1,0 +1,648 @@
+use std::path::PathBuf;
+
+use anyhow::{ensure, Context};
+use e_runtime::{
+    agent::ModelSelection,
+    shared_session::{ChildDecision, ChildResponse, ChildReview, Update},
+    AgentEvent, AgentRequest, BackendId, Binding, OperationId,
+};
+use serde_json::{json, Value};
+
+use crate::{
+    backends::pi::process::PiLaunchOptions,
+    delegation::{
+        self, Action, Bridge, Caller, ChildTask, Delegation, Launch, NativeDelivery, NativeLaunch,
+        Parent, PendingInteraction, Progress, Request, Response,
+    },
+    model_aliases::Snapshot,
+    storage::{AppTask, TaskChildState, TaskId, ACTIVE_TASK_LIMIT, MAX_SUMMARY_BYTES},
+    worktrees,
+};
+
+use super::Actor;
+
+#[derive(Default)]
+pub(super) struct Tasks {
+    pub coordinator: Delegation,
+    pub decisions: Vec<ChildDecision>,
+    pub delivery: Option<NativeDelivery>,
+    pub bridge: Option<(Binding, Bridge)>,
+    pub aliases: Option<Snapshot>,
+    pi_receipt: Option<(Binding, Request)>,
+    pi_followup_settled: bool,
+    pending_results: bool,
+    started: bool,
+}
+
+impl Tasks {
+    pub(super) fn replace_parent(
+        &mut self,
+        binding: Binding,
+        bridge: Option<Bridge>,
+        aliases: Option<Snapshot>,
+    ) {
+        self.coordinator.retire_parent();
+        self.bridge = bridge.map(|bridge| (binding, bridge));
+        self.aliases = aliases;
+        self.pi_receipt = None;
+        self.pi_followup_settled = false;
+        self.pending_results = false;
+    }
+}
+
+pub(super) async fn receive(bridge: &mut Option<(Binding, Bridge)>) -> (Binding, Request) {
+    match bridge {
+        Some((binding, endpoint)) => (*binding, endpoint.recv().await),
+        None => std::future::pending().await,
+    }
+}
+
+impl Actor {
+    fn task_parent(&self) -> anyhow::Result<Parent> {
+        let (_, endpoint) = self
+            .tasks
+            .bridge
+            .as_ref()
+            .context("Send an ordinary message to attach the parent first")?;
+        let (binding, run) = self.log.as_ref().expect("committed binding").task_parent();
+        Ok(Parent {
+            binding,
+            epoch: endpoint.task_epoch(),
+            run,
+        })
+    }
+
+    pub(super) async fn start_child(&mut self, agent: &str, brief: String) -> anyhow::Result<()> {
+        let parent = self.task_parent()?;
+        ensure!(
+            !self.tasks.coordinator.awaiting_receipt(),
+            "Wait for the Pi result follow-up to settle before delegating"
+        );
+        ensure!(
+            !brief.trim_start().starts_with("--"),
+            "Use /delegate <pi|codex|antigravity> <brief>; manual launch options are unavailable"
+        );
+        let backend = child_backend(agent)?;
+        let cwd = self.child_workspace(None, None).await?;
+        let task = ChildTask::new(TaskId::random()?, None, brief)?;
+        self.admit_child(&parent, self.child_launch(backend, cwd, None)?, task)
+            .await?;
+        Ok(())
+    }
+
+    fn child_launch(
+        &self,
+        backend: BackendId,
+        cwd: PathBuf,
+        route: Option<ModelSelection>,
+    ) -> anyhow::Result<Launch> {
+        let executable = self.executable_for(backend);
+        if backend == BackendId::Pi {
+            // Start from native defaults, not the interactive parent's launch options.
+            let mut options = PiLaunchOptions::for_cwd(cwd);
+            if let Some(path) = executable {
+                ensure!(
+                    path.is_absolute(),
+                    "Configure an absolute native Pi executable path"
+                );
+                options.executable = path
+                    .into_os_string()
+                    .into_string()
+                    .ok()
+                    .context("Pi executable path must be UTF-8")?;
+            }
+            options.initial_route = route;
+            options.shared_extension_ui = true;
+            options.delegated_child = true;
+            return Ok(Launch::Pi {
+                options: Box::new(options),
+                compaction_path: crate::model_aliases::config_dir().join("compaction-model.json"),
+                retry: false,
+            });
+        }
+        let mut native = NativeLaunch::defaults(backend, cwd);
+        if executable.is_some() {
+            native = native.with_executable(executable);
+        }
+        Ok(Launch::Native(native, route))
+    }
+
+    async fn child_workspace(
+        &self,
+        cwd: Option<String>,
+        worktree: Option<String>,
+    ) -> anyhow::Result<PathBuf> {
+        ensure!(
+            cwd.is_none() || worktree.is_none(),
+            "Specify worktree or cwd, not both"
+        );
+        let selector = if let Some(cwd) = cwd {
+            ensure!(!cwd.trim().is_empty(), "Specify an existing worktree path");
+            Some(
+                std::path::absolute(self.cwd.join(cwd))?
+                    .into_os_string()
+                    .into_string()
+                    .ok()
+                    .context("Worktree path must be UTF-8")?,
+            )
+        } else {
+            worktree
+        };
+        if let Some(selector) = selector {
+            let checkout = self
+                .checkout
+                .as_ref()
+                .context("An explicit worktree requires a saved Git project")?;
+            return worktrees::resolve(&checkout.project, &selector).await;
+        }
+        ensure!(
+            worktrees::available(&self.cwd, self.checkout.as_ref()).await?,
+            "Saved workspace is unavailable or changed"
+        );
+        Ok(self.cwd.clone())
+    }
+
+    async fn admit_child(
+        &mut self,
+        parent: &Parent,
+        launch: Launch,
+        task: ChildTask,
+    ) -> anyhow::Result<Value> {
+        let backend = launch.backend();
+        ensure!(
+            launch.executable_available(),
+            "{}",
+            delegation::missing_executable(backend)
+        );
+        let label = task.label().to_owned();
+        let binding = self.allocate_binding()?;
+        let lease = self.lease.as_ref().expect("committed lease");
+        let (result, started) = self
+            .tasks
+            .coordinator
+            .start(lease, parent, launch, binding, task)
+            .await?;
+        if started {
+            self.tasks.started = true;
+            self.broadcast(Update::Notice(format!(
+                "Shared {} child started · {} · {label}",
+                backend.name(),
+                result["task_id"].as_str().expect("accepted task ID"),
+            )))?;
+        }
+        Ok(result)
+    }
+
+    async fn owned_task(&self, parent: &Parent, id: &str) -> anyhow::Result<AppTask> {
+        let task = delegation::lookup(self.lease.as_ref().expect("committed lease"), id).await?;
+        ensure!(
+            parent.owns(&task),
+            "Application task belongs to a different parent binding"
+        );
+        Ok(task)
+    }
+
+    pub(super) async fn cancel_child(&mut self, task: &str) -> anyhow::Result<()> {
+        let task = self.owned_task(&self.task_parent()?, task).await?;
+        self.tasks
+            .coordinator
+            .cancel(self.lease.as_ref().expect("committed lease"), &task)
+            .await?;
+        self.sync_child_decisions()
+    }
+
+    pub(super) async fn bridge_request(&mut self, binding: Binding, request: Request) {
+        let Request {
+            caller,
+            action,
+            reply,
+        } = request;
+        if reply.is_closed() {
+            return;
+        }
+        let caller_matches = match (&caller, self.backend) {
+            (Caller::Mcp, BackendId::Codex) => true,
+            (Caller::Pi { session_id }, BackendId::Pi) => self.matches_session(session_id),
+            _ => false,
+        };
+        let parent = match self.task_parent() {
+            Ok(parent) if caller_matches && self.binding() == Some(binding) => parent,
+            _ => {
+                let _ = reply.send(Response::error(
+                    403,
+                    "Parent binding or session is no longer active",
+                ));
+                return;
+            }
+        };
+        if matches!(action, Action::Receive) && matches!(caller, Caller::Pi { .. }) {
+            self.tasks.coordinator.register_receiver(reply);
+            return;
+        }
+        if let Action::Receipt { task_id, receipt } = &action {
+            if !matches!(caller, Caller::Pi { .. })
+                || !self.tasks.coordinator.matches_receipt(task_id, receipt)
+            {
+                let _ = reply.send(Response::error(
+                    409,
+                    "No matching result receipt for this binding",
+                ));
+                return;
+            }
+            if !self.tasks.pi_followup_settled {
+                if self
+                    .tasks
+                    .pi_receipt
+                    .as_ref()
+                    .is_some_and(|(_, request)| !request.reply.is_closed())
+                {
+                    let _ = reply.send(Response::error(
+                        409,
+                        "A result receipt is already awaiting settlement",
+                    ));
+                } else {
+                    self.tasks.pi_receipt = Some((
+                        binding,
+                        Request {
+                            caller,
+                            action,
+                            reply,
+                        },
+                    ));
+                }
+                return;
+            }
+        }
+        if !matches!(
+            action,
+            Action::Capabilities | Action::Receipt { .. } | Action::RefreshAliases
+        ) && (parent.run.is_none()
+            || !self.log.as_ref().is_some_and(|log| log.admitted())
+            || (matches!(caller, Caller::Pi { .. }) && self.tasks.coordinator.awaiting_receipt()))
+        {
+            let _ = reply.send(Response::run_pending());
+            return;
+        }
+        let response = match self.bridge_action(&parent, &caller, action).await {
+            Ok(body) => Response::ok(body),
+            Err(error) => Response::error(409, error),
+        };
+        let _ = reply.send(response);
+    }
+
+    async fn bridge_action(
+        &mut self,
+        parent: &Parent,
+        caller: &Caller,
+        action: Action,
+    ) -> anyhow::Result<Value> {
+        match action {
+            Action::RefreshAliases => {
+                self.tasks
+                    .aliases
+                    .as_mut()
+                    .context("No active Pi alias snapshot")?
+                    .refresh()
+                    .await?;
+                Ok(json!({}))
+            }
+            Action::Capabilities => {
+                let lease = self.lease.as_ref().expect("committed lease");
+                let targets = [BackendId::Codex, BackendId::Pi, BackendId::Antigravity].map(|backend| {
+                    let reason = match self.child_launch(backend, self.cwd.clone(), None) {
+                        Ok(launch) if launch.executable_available() => None,
+                        Ok(_) => Some(delegation::missing_executable(backend).into()),
+                        Err(error) => Some(error.to_string()),
+                    };
+                    let mut target = json!({"agent":backend.name(), "available":reason.is_none(), "mode":"native", "max_prompt_bytes":MAX_SUMMARY_BYTES});
+                    if let Some(reason) = reason {
+                        target["reason"] = json!(reason);
+                    }
+                    target
+                });
+                Ok(
+                    json!({"parent_agent":self.backend.name(), "max_active_tasks":ACTIVE_TASK_LIMIT,
+                    "active_tasks":lease.active_task_count().await?, "targets":targets,
+                    "unavailable_agents":[{"agent":"dsh", "available":false,"reason":delegation::DSH_UNAVAILABLE}]}),
+                )
+            }
+            Action::Delegate {
+                agent,
+                prompt,
+                label,
+                cwd,
+                worktree,
+                model,
+                reasoning_effort,
+                call_id,
+            } => {
+                let backend = child_backend(&agent)?;
+                let cwd = self.child_workspace(cwd, worktree).await?;
+                let route = if let Some(model) = model {
+                    let (provider, model) = model
+                        .split_once('/')
+                        .context("Use an exact provider/model-id")?;
+                    ensure!(
+                        valid_route_part(provider) && valid_route_part(model),
+                        "Use an exact provider/model-id"
+                    );
+                    ensure!(
+                        reasoning_effort.as_deref().is_none_or(valid_route_part),
+                        "Use an exact native reasoning effort"
+                    );
+                    Some(ModelSelection {
+                        provider: provider.into(),
+                        model: model.into(),
+                        reasoning_effort,
+                    })
+                } else {
+                    ensure!(
+                        reasoning_effort.is_none(),
+                        "Specify a model when setting reasoning effort"
+                    );
+                    None
+                };
+                let (_, bridge) = self.tasks.bridge.as_ref().context("Task bridge retired")?;
+                let id = bridge.task_id(
+                    parent.run.as_ref().context("No active parent run")?,
+                    caller,
+                    &call_id,
+                )?;
+                self.admit_child(
+                    parent,
+                    self.child_launch(backend, cwd, route)?,
+                    ChildTask::new(id, label, prompt)?,
+                )
+                .await
+            }
+            Action::Status { task_id } => Ok(delegation::status(
+                &self.owned_task(parent, &task_id).await?,
+            )),
+            Action::Cancel { task_id } => {
+                let task = self.owned_task(parent, &task_id).await?;
+                let result = self
+                    .tasks
+                    .coordinator
+                    .cancel(self.lease.as_ref().expect("committed lease"), &task)
+                    .await?;
+                self.sync_child_decisions()?;
+                Ok(result)
+            }
+            Action::Receipt { task_id, receipt } if matches!(caller, Caller::Pi { .. }) => {
+                let task = self.owned_task(parent, &task_id).await?;
+                self.tasks
+                    .coordinator
+                    .receipt(
+                        self.lease.as_ref().expect("committed lease"),
+                        &task,
+                        &receipt,
+                    )
+                    .await?;
+                Ok(json!({"task_id": task.id, "status":"consumed"}))
+            }
+            Action::Receive | Action::Receipt { .. } => {
+                anyhow::bail!("Result receipts are available only to Pi parents")
+            }
+        }
+    }
+
+    pub(super) fn answer_child(
+        &mut self,
+        task: &str,
+        response: ChildResponse,
+    ) -> anyhow::Result<()> {
+        let parent = self.task_parent()?;
+        let task = TaskId::parse(task)?;
+        let request = match response {
+            ChildResponse::Approval { key, decision } => {
+                AgentRequest::DecideApproval { key, decision }
+            }
+            ChildResponse::Answers {
+                request_id,
+                answers,
+            } => AgentRequest::AnswerQuestions {
+                request_id,
+                answers,
+            },
+            ChildResponse::CancelQuestions { request_id } => {
+                AgentRequest::CancelQuestions { request_id }
+            }
+        };
+        self.tasks
+            .coordinator
+            .answer_child(&parent, &task, &request)?;
+        self.sync_child_decisions()
+    }
+
+    fn sync_child_decisions(&mut self) -> anyhow::Result<()> {
+        let parent = self.binding().and_then(|_| self.task_parent().ok());
+        let decisions: Vec<_> = parent
+            .iter()
+            .flat_map(|parent| self.tasks.coordinator.scoped_interactions(parent))
+            .map(|(task, pending)| {
+                let review = match pending {
+                    PendingInteraction::Approval {
+                        review: Some(review),
+                        label,
+                        reason,
+                        ..
+                    } => ChildReview::Approval {
+                        label: label.clone(),
+                        reason: reason.clone(),
+                        review: review.clone(),
+                    },
+                    PendingInteraction::Questions {
+                        id,
+                        session_id,
+                        questions,
+                        ..
+                    } => ChildReview::Questions {
+                        request_id: id.clone(),
+                        session_id: session_id.clone(),
+                        questions: questions.clone(),
+                    },
+                    PendingInteraction::Approval { review: None, .. } => {
+                        anyhow::bail!("Child approval did not include a review")
+                    }
+                };
+                Ok(ChildDecision {
+                    task: task.as_str().into(),
+                    review,
+                })
+            })
+            .collect::<anyhow::Result<_>>()?;
+        if decisions != self.tasks.decisions {
+            self.broadcast(Update::ChildDecisions(decisions.clone()))?;
+            self.tasks.decisions = decisions;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn task_progress(&mut self, progress: Progress) -> anyhow::Result<()> {
+        match progress {
+            Progress::Interaction(event) => self.tasks.coordinator.interact(*event),
+            Progress::Child(Ok((task, backend, result))) => {
+                let settled = self.tasks.coordinator.settled(&task);
+                let epoch = settled.as_ref().map(|(epoch, _)| *epoch);
+                let result = result.map(|outcome| (outcome.state, outcome.first_line));
+                match result {
+                    Ok((
+                        TaskChildState::Completed
+                        | TaskChildState::Failed
+                        | TaskChildState::Cancelled,
+                        first_line,
+                    )) => {
+                        if let (Some((_, label)), Some(first_line)) = (settled, first_line) {
+                            self.broadcast(Update::ChildResult {
+                                task: task.as_str().into(),
+                                label,
+                                first_line,
+                            })?;
+                        }
+                        if epoch.is_some()
+                            && epoch == self.task_parent().ok().map(|parent| parent.epoch)
+                        {
+                            self.tasks.pending_results = true;
+                        } else {
+                            self.lease
+                                .as_ref()
+                                .expect("task lease")
+                                .retire_task_result(task)
+                                .await?;
+                        }
+                    }
+                    Ok(_) => self.broadcast(Update::Failure(format!(
+                        "{} Settlement is uncertain. Inspect history tasks.",
+                        delegation::label(&task, backend.name())
+                    )))?,
+                    Err(error) => return Err(error),
+                }
+            }
+            Progress::Child(Err(error)) => {
+                self.tasks.coordinator.lost_child(error.id());
+                return Err(error.into());
+            }
+            Progress::NativeDeliveryExpired => return self.finish_task_delivery(false).await,
+            Progress::ReceiptExpired => {
+                self.tasks.pi_receipt = None;
+                self.tasks
+                    .coordinator
+                    .expire(self.lease.as_ref().expect("committed lease"))
+                    .await?;
+                return self.broadcast(Update::Failure("Pi did not confirm a child result. Inspect history tasks; results are not replayed.".into()));
+            }
+            Progress::RetryChanged => return Ok(()),
+        }
+        self.sync_child_decisions()
+    }
+
+    pub(super) async fn offer_task_result(&mut self) -> anyhow::Result<()> {
+        if !self.tasks.pending_results || self.tasks.delivery.is_some() || !self.verified_idle() {
+            return Ok(());
+        }
+        let parent = self.task_parent()?;
+        if self.backend == BackendId::Pi {
+            if !self.tasks.coordinator.awaiting_receipt() {
+                self.tasks.pi_followup_settled = false;
+                self.tasks
+                    .coordinator
+                    .offer(self.lease.as_ref().expect("committed lease"), &parent)
+                    .await?;
+            }
+            return Ok(());
+        }
+        let Some((delivery, prompt)) = NativeDelivery::begin(
+            self.lease.as_ref().expect("committed lease"),
+            &parent,
+            self.tasks.bridge.is_some(),
+        )
+        .await?
+        else {
+            self.tasks.pending_results = false;
+            return Ok(());
+        };
+        self.tasks.delivery = Some(delivery);
+        match self.dispatch(AgentRequest::Input { prompt }).await {
+            Ok(operation) => self
+                .tasks
+                .delivery
+                .as_mut()
+                .expect("reserved delivery")
+                .dispatched(operation),
+            Err(error) => {
+                self.finish_task_delivery(false).await?;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn settle_pi_followup(&mut self) {
+        if self.tasks.coordinator.awaiting_receipt() {
+            self.tasks.pi_followup_settled = true;
+            // The companion's agent_end hook can reach HTTP before JSONL settlement.
+            if let Some((binding, receipt)) = self.tasks.pi_receipt.take() {
+                self.bridge_request(binding, receipt).await;
+            }
+        }
+    }
+
+    pub(super) async fn observe_task_result(
+        &mut self,
+        operation: Option<OperationId>,
+        event: &AgentEvent,
+    ) -> anyhow::Result<()> {
+        let settled = self.log.as_ref().is_some_and(|log| log.switch_ready());
+        if let Some(consumed) = self
+            .tasks
+            .delivery
+            .as_mut()
+            .and_then(|delivery| delivery.observe(BackendId::Codex, operation, event, settled))
+        {
+            self.finish_task_delivery(consumed).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn finish_task_delivery(&mut self, consumed: bool) -> anyhow::Result<()> {
+        if let Some(delivery) = self.tasks.delivery.take() {
+            delivery
+                .finish(self.lease.as_ref().expect("committed lease"), consumed)
+                .await?;
+            if !consumed {
+                self.broadcast(Update::Failure("Codex did not confirm a child result. Inspect history tasks; results are not replayed.".into()))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn stop_tasks(&mut self) -> anyhow::Result<()> {
+        if self.tasks.started {
+            self.tasks.coordinator.shutdown().await;
+            if !self.tasks.decisions.is_empty() {
+                self.broadcast(Update::ChildDecisions(Vec::new()))?;
+            }
+            self.tasks = Tasks::default();
+            self.lease
+                .as_ref()
+                .expect("committed lease")
+                .recover_tasks()
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+fn valid_route_part(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && !id.starts_with('-')
+        && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn child_backend(agent: &str) -> anyhow::Result<BackendId> {
+    let backend =
+        BackendId::from_name(agent).context("Unknown target; choose codex, pi or antigravity")?;
+    ensure!(backend != BackendId::Dsh, "{}", delegation::DSH_UNAVAILABLE);
+    Ok(backend)
+}

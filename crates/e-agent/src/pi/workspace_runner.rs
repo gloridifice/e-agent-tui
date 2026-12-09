@@ -25,7 +25,8 @@ mod delegation_tasks;
 mod file_opener_ui;
 
 #[path = "resume_picker.rs"]
-mod resume_picker;
+mod resume;
+use crate::resume_picker;
 
 #[path = "side_startup.rs"]
 mod side_startup;
@@ -112,7 +113,7 @@ struct Conversation {
     candidate: Option<Candidate>,
     bridge: Option<delegation::Bridge>,
     delegation: delegation::Delegation,
-    native_delivery: Option<delegation_tasks::NativeDelivery>,
+    native_delivery: Option<delegation::NativeDelivery>,
     last_native_result_op: Option<e_runtime::OperationId>,
     pending_native_results: bool,
     native_children_unverified: bool,
@@ -129,15 +130,16 @@ struct Conversation {
     command_port: super::super::command_port::CommandPort,
     ports: AppRuntimePorts,
     presentation: e_tui::ui::Presentation,
-    availability: Option<e_pi::Availability>,
+    availability: Option<e_server::composition::pi::Availability>,
     spinner: Option<Instant>,
     ready: bool,
     failed: bool,
     failure: Option<String>,
     editor: Option<String>,
-    artifact: Option<e_pi::side::PreparedSideFile>,
+    artifact: Option<e_server::composition::pi::side::PreparedSideFile>,
     pending_config: Option<Config>,
     saved_preview_width: Option<e_tui::config::PaneWidthPercent>,
+    resume_picker: Option<resume_picker::Picker>,
 }
 
 impl Conversation {
@@ -232,6 +234,7 @@ impl Conversation {
             artifact: None,
             pending_config: None,
             saved_preview_width: None,
+            resume_picker: None,
         })
     }
 
@@ -341,7 +344,7 @@ impl Conversation {
                 ))
             }
             BackendId::Dsh => {
-                let factory = e_dsh::runtime::DshFactory::new(
+                let factory = e_server::composition::dsh::runtime::DshFactory::new(
                     options.dsh_url.clone(),
                     config.default_mode.clone(),
                     crate::dsh::wire_frame_limit(
@@ -597,8 +600,7 @@ impl Conversation {
             }
             false
         });
-        self.delegation
-            .sync_interactions(&mut self.state.lock().unwrap());
+        delegation::sync_interactions(&self.delegation, &mut self.state.lock().unwrap());
         let mut execution =
             execute_ui_actions(actions, &mut self.command_port, scheduler, &mut self.ports).await;
         if let Some(rejection) = self.command_port.take_rejection() {
@@ -1511,6 +1513,7 @@ impl Conversation {
     }
 
     fn shutdown(mut self) -> impl std::future::Future<Output = WorkerCleanup> {
+        self.resume_picker = None;
         self.bridge = None;
         if let Some(candidate) = &mut self.candidate {
             candidate.bridge = None;
@@ -1579,6 +1582,7 @@ enum Inbound {
     Effect(EffectResult),
     TaskBridge(delegation::Request),
     TaskProgress(delegation::Progress),
+    ResumePicker(u64, resume_picker::Update),
     Candidate {
         epoch: u64,
         inbound: Option<Box<Inbound>>,
@@ -1599,6 +1603,7 @@ async fn next_inbound(conversations: &mut [Conversation]) -> (SessionId, Inbound
         }, if first.candidate.is_some() => (first.id, value),
         value = first.ports.shell.next() => (first.id, Inbound::Effect(value)),
         value = first.ports.paste_files.next() => (first.id, Inbound::Effect(value)),
+        (generation, update) = resume_picker::Picker::next(&mut first.resume_picker) => (first.id, Inbound::ResumePicker(generation, update)),
         value = async { first.bridge.as_mut().expect("guarded bridge").recv().await }, if first.bridge.is_some() => (first.id, Inbound::TaskBridge(value)),
         value = first.delegation.next(first.native_delivery.as_ref().map(|offer| offer.deadline)) => (first.id, Inbound::TaskProgress(value)),
         value = Box::pin(next_inbound(rest)) => value,
@@ -1970,6 +1975,7 @@ pub(super) async fn run_frontend(
                     }
                     Inbound::TaskBridge(request) => slot.bridge_request(request, &options, &config).await,
                     Inbound::TaskProgress(progress) => slot.task_progress(progress).await,
+                    Inbound::ResumePicker(generation, update) => slot.apply_resume_picker(generation, update),
                 }
                 if let Some(creation) = workspace.pending().filter(|creation| slot.failed && creation.session() == id) {
                     workspace.settle_side(creation);
@@ -2350,9 +2356,7 @@ pub(super) async fn run_frontend(
             let side_preparing = workspace
                 .pending()
                 .is_some_and(|creation| creation.source() == slot.id);
-            if slot.load_resume_picker(&store).await {
-                scheduler.request(DirtyReason::Interactive, Instant::now());
-            }
+            slot.sync_resume_picker(&store, state_dir);
             let resume = slot.state.lock().unwrap().resume_conversation.take();
             if let Some(resume) = resume {
                 match Box::pin(slot.reopen_from_picker(

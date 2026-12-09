@@ -1,0 +1,84 @@
+#![forbid(unsafe_code)]
+
+use std::{env, io, path::PathBuf, process::ExitCode};
+
+use e_runtime::local_ipc::Endpoint;
+use e_server::{shared_session::Service, storage::Store};
+use tokio::task::JoinSet;
+
+const MAX_CLIENTS: usize = 32;
+const USAGE: &str = "Usage: e-server --state-dir <absolute path>";
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("e-server: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> io::Result<()> {
+    let mut args = env::args_os().skip(1);
+    let option = args.next();
+    let path = match (option.as_deref(), args.next(), args.next()) {
+        (Some(option), Some(path), None) if option == "--state-dir" => PathBuf::from(path),
+        (Some(option), None, None) if option == "--help" || option == "-h" => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
+    };
+    let endpoint = Endpoint::new(path)?;
+    let mut listener = endpoint.listen()?;
+    let service = Service::new(
+        Store::open(Some(endpoint.state_dir().to_owned()))
+            .await
+            .map_err(io::Error::other)?,
+    );
+    let mut handlers = JoinSet::new();
+    let shutdown = shutdown();
+    tokio::pin!(shutdown);
+    let result = loop {
+        tokio::select! {
+            result = &mut shutdown => break result,
+            _ = handlers.join_next(), if !handlers.is_empty() => (),
+            incoming = listener.accept(), if handlers.len() < MAX_CLIENTS => {
+                match incoming {
+                    Ok(incoming) => {
+                        let service = service.clone();
+                        handlers.spawn(async move {
+                            if let Ok(connection) = incoming.negotiate().await {
+                                let _ = service.serve(connection).await;
+                            }
+                        });
+                    }
+                    #[cfg(unix)]
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => continue,
+                    Err(error) => break Err(error),
+                }
+            }
+        }
+    };
+    handlers.shutdown().await;
+    service.shutdown().await;
+    result
+}
+
+#[cfg(unix)]
+async fn shutdown() -> io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result,
+        _ = terminate.recv() => Ok(()),
+    }
+}
+
+#[cfg(windows)]
+async fn shutdown() -> io::Result<()> {
+    tokio::signal::ctrl_c().await
+}

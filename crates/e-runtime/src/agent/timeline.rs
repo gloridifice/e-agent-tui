@@ -4,14 +4,14 @@ use super::tool::ToolActivity;
 
 use crate::tool_data::{MutationDiff, MutationHunk};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SurfaceOperation {
     Append,
     Replace { start: u64, end: u64 },
     Invalid,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ContentBlock {
     Text(String),
     Reasoning(String),
@@ -19,7 +19,7 @@ pub enum ContentBlock {
     Custom { namespace: String, kind: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct MessageSource {
     pub kind: Option<String>,
     pub form: Option<String>,
@@ -27,7 +27,7 @@ pub struct MessageSource {
     pub producer: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -35,14 +35,14 @@ pub struct TokenUsage {
     pub cache_write_tokens: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LifecycleOutcome {
     Success,
     Failure,
     Cancelled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RetryStep {
     pub turn: u64,
     pub step: u64,
@@ -67,7 +67,7 @@ pub fn retry_reason(message: Option<&str>) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ToolExecutionMetrics {
     pub duration_ms: Option<u64>,
     pub output_lines: Option<usize>,
@@ -76,7 +76,7 @@ pub struct ToolExecutionMetrics {
     pub ended_unix_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TimelineFact {
     UserMessage {
         text: String,
@@ -207,13 +207,14 @@ pub enum TimelineFact {
     SubagentStarted {
         root_id: String,
         parent_id: String,
-        id: String,
-        name: String,
-        summary: String,
+        activity: ToolActivity,
     },
     SubagentFinished {
         id: String,
         failed: bool,
+        output: String,
+        output_truncated: bool,
+        update: Option<Box<ToolActivity>>,
     },
     WorkflowStarted {
         id: String,
@@ -276,7 +277,7 @@ pub enum TimelineFact {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TimelineRecord {
     pub sequence: Option<u64>,
     pub time_ms: Option<u64>,

@@ -1,21 +1,11 @@
 use super::*;
-use crate::delegation::{self, Action, Caller, Parent, Progress, Request, Response};
-use e_agent::storage::{TaskChildState, TaskDeliveryState, TaskId};
-use e_runtime::{
-    agent::{InteractionEvent, ModelSelection, TimelineEvent, TimelineFact},
-    Binding, OperationId,
+use crate::delegation::{
+    self, Action, Caller, ChildTask, NativeDelivery, Parent, Progress, Request, Response,
 };
+use e_agent::storage::{TaskChildState, TaskId};
+use e_runtime::{agent::ModelSelection, Binding, OperationId};
 use e_tui::runtime::state::AppTaskAction;
 use serde_json::{json, Value};
-
-const TASK_LABEL_LIMIT: usize = 20;
-
-pub(super) struct NativeDelivery {
-    id: TaskId,
-    operation: OperationId,
-    completed: bool,
-    pub deadline: tokio::time::Instant,
-}
 
 #[derive(Default)]
 struct TargetOptions {
@@ -106,7 +96,12 @@ impl Conversation {
             session.is_none_or(|session| session == log.session()),
             "Pi session is no longer active"
         );
-        Ok(log.task_parent(self.projection_epoch))
+        let (binding, run) = log.task_parent();
+        Ok(Parent {
+            binding,
+            epoch: self.projection_epoch,
+            run,
+        })
     }
 
     pub(super) async fn app_task_command(
@@ -158,18 +153,8 @@ impl Conversation {
         (agent, target): (&str, TargetOptions),
         prompt: String,
     ) -> anyhow::Result<Value> {
-        let label = match target.label {
-            Some(label) => {
-                anyhow::ensure!(
-                    !label.is_empty()
-                        && label.chars().count() <= TASK_LABEL_LIMIT
-                        && label.chars().all(char::is_alphanumeric),
-                    "Task label must be one word of up to {TASK_LABEL_LIMIT} letters or digits"
-                );
-                label
-            }
-            None => format!("task-{}", &id.as_str()[..4]),
-        };
+        let task = ChildTask::new(id.clone(), target.label, prompt)?;
+        let label = task.label().to_owned();
         let backend = BackendId::from_name(agent)
             .context("Unknown target; choose codex, pi or antigravity")?;
         anyhow::ensure!(backend != BackendId::Dsh, "{}", delegation::DSH_UNAVAILABLE);
@@ -226,7 +211,7 @@ impl Conversation {
         let lease = self.local().lease().clone();
         let (result, started) = self
             .delegation
-            .start(&lease, parent, launch, binding, id.clone(), prompt)
+            .start(&lease, parent, launch, binding, task)
             .await?;
         if started {
             self.state
@@ -313,6 +298,7 @@ impl Conversation {
         caller: &Caller,
     ) -> anyhow::Result<Value> {
         let task_id = match action {
+            Action::RefreshAliases => anyhow::bail!("Aliases are refreshed by the frontend"),
             Action::Capabilities => {
                 let targets = [BackendId::Codex, BackendId::Pi, BackendId::Antigravity]
                     .map(|backend| options.native_launch(backend, &self.local().cwd));
@@ -383,10 +369,37 @@ impl Conversation {
     pub(super) async fn task_progress(&mut self, progress: Progress) {
         match progress {
             Progress::Child(Ok((id, agent, result))) => {
-                let current = self.delegation.settled(&id) == Some(self.projection_epoch);
-                self.settle_task_strip(&id, matches!(&result, Ok(TaskChildState::Completed)));
+                let settled = self.delegation.settled(&id);
+                let current = settled
+                    .as_ref()
+                    .is_some_and(|(epoch, _)| *epoch == self.projection_epoch);
+                {
+                    let mut state = self.state.lock().unwrap();
+                    let succeeded = result
+                        .as_ref()
+                        .is_ok_and(|outcome| outcome.state == TaskChildState::Completed);
+                    let slot =
+                        state
+                            .session
+                            .settle_app_task(id.as_str(), succeeded, Instant::now());
+                    if let (Some((_, label)), Some(first_line)) = (
+                        settled,
+                        result
+                            .as_ref()
+                            .ok()
+                            .and_then(|outcome| outcome.first_line.as_ref()),
+                    ) {
+                        state.push_task_return(
+                            id.as_str(),
+                            label,
+                            slot.unwrap_or_default(),
+                            first_line.clone(),
+                        );
+                    }
+                }
                 match result {
-                    Ok(state) => {
+                    Ok(outcome) => {
+                        let state = outcome.state;
                         if matches!(
                             state,
                             TaskChildState::Completed
@@ -419,14 +432,17 @@ impl Conversation {
             }
             Progress::Child(Err(error)) => {
                 if let Some(id) = self.delegation.lost_child(error.id()) {
-                    self.settle_task_strip(&id, false);
+                    self.state.lock().unwrap().session.settle_app_task(
+                        id.as_str(),
+                        false,
+                        Instant::now(),
+                    );
                 }
                 self.error(format!("Application task worker stopped: {error}. Reopen the conversation to reconcile its ledger."));
             }
             Progress::Interaction(event) => self.delegation.interact(*event),
             Progress::RetryChanged => {
-                self.delegation
-                    .sync_retry_status(&mut self.state.lock().unwrap());
+                delegation::sync_retry_status(&self.delegation, &mut self.state.lock().unwrap());
                 return;
             }
             Progress::ReceiptExpired => {
@@ -441,8 +457,7 @@ impl Conversation {
             }
             Progress::NativeDeliveryExpired => self.finish_native_delivery(false).await,
         }
-        self.delegation
-            .sync_interactions(&mut self.state.lock().unwrap());
+        delegation::sync_interactions(&self.delegation, &mut self.state.lock().unwrap());
         if self.frontend == e_tui::FrontendKind::Pi && self.candidate.is_none() {
             if let Ok(parent) = self.task_parent(None) {
                 let lease = self.local().lease().clone();
@@ -451,14 +466,6 @@ impl Conversation {
                 }
             }
         }
-    }
-
-    fn settle_task_strip(&self, id: &TaskId, succeeded: bool) {
-        self.state
-            .lock()
-            .unwrap()
-            .session
-            .settle_app_task(id.as_str(), succeeded, Instant::now());
     }
 
     pub(super) async fn offer_native_result(&mut self) -> anyhow::Result<bool> {
@@ -471,32 +478,16 @@ impl Conversation {
             return Ok(false);
         }
         let parent = self.task_parent(None)?;
-        let Some(task) = self
-            .local()
-            .lease()
-            .pending_task_result(parent.binding, parent.epoch as i64)
-            .await?
+        let Some((mut delivery, prompt)) =
+            NativeDelivery::begin(self.local().lease(), &parent, true).await?
         else {
             self.pending_native_results = false;
             return Ok(false);
         };
-        let prompt = PromptInput::text(delegation::result_prompt(&task));
-        self.local()
-            .lease()
-            .transition_task_delivery(
-                task.id.clone(),
-                TaskDeliveryState::Pending,
-                TaskDeliveryState::Delivered,
-            )
-            .await?;
         let submission = self.command_port.send_input(prompt, Vec::new()).await;
         let operation = self.command_port.last_operation();
-        self.native_delivery = Some(NativeDelivery {
-            id: task.id,
-            operation,
-            completed: false,
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(15 * 60),
-        });
+        delivery.dispatched(operation);
+        self.native_delivery = Some(delivery);
         if let Err(error) = submission {
             self.command_port.take_rejection();
             self.finish_native_delivery(false).await;
@@ -509,7 +500,7 @@ impl Conversation {
     pub(super) fn owns_native_delivery(&self, operation: Option<OperationId>) -> bool {
         self.native_delivery
             .as_ref()
-            .is_some_and(|delivery| Some(delivery.operation) == operation)
+            .is_some_and(|delivery| delivery.owns(operation))
     }
 
     pub(super) async fn observe_native_delivery(
@@ -517,41 +508,20 @@ impl Conversation {
         operation: Option<OperationId>,
         event: &AgentEvent,
     ) {
-        if !self.owns_native_delivery(operation) {
+        let transcript_settled = self
+            .command_port
+            .transcript()
+            .as_ref()
+            .is_some_and(|log| log.switch_ready());
+        let Some(backend) = self.active_plan.as_ref().map(|plan| plan.backend) else {
             return;
-        }
-        let delivery = self
+        };
+        if let Some(consumed) = self
             .native_delivery
             .as_mut()
-            .expect("matched delivery operation");
-        match event {
-            AgentEvent::Timeline(TimelineEvent::Append(record)) => {
-                if let TimelineFact::TurnEnd {
-                    reason,
-                    error_message,
-                    error_code,
-                } = &record.fact
-                {
-                    delivery.completed = error_message.is_none()
-                        && error_code.is_none()
-                        && matches!(
-                            (self.frontend, reason.as_deref()),
-                            (e_tui::FrontendKind::Codex, Some("completed"))
-                                | (e_tui::FrontendKind::Antigravity, Some("end_turn"))
-                        );
-                }
-            }
-            AgentEvent::Interaction(InteractionEvent::PromptSettlement { confirmed, .. }) => {
-                let consumed = *confirmed
-                    && delivery.completed
-                    && self
-                        .command_port
-                        .transcript()
-                        .as_ref()
-                        .is_some_and(|log| log.switch_ready());
-                self.finish_native_delivery(consumed).await;
-            }
-            _ => {}
+            .and_then(|delivery| delivery.observe(backend, operation, event, transcript_settled))
+        {
+            self.finish_native_delivery(consumed).await;
         }
     }
 
@@ -559,17 +529,7 @@ impl Conversation {
         let Some(delivery) = self.native_delivery.take() else {
             return;
         };
-        let state = if consumed {
-            TaskDeliveryState::Consumed
-        } else {
-            TaskDeliveryState::Unreconciled
-        };
-        if let Err(error) = self
-            .local()
-            .lease()
-            .transition_task_delivery(delivery.id, TaskDeliveryState::Delivered, state)
-            .await
-        {
+        if let Err(error) = delivery.finish(self.local().lease(), consumed).await {
             self.error(format!(
                 "Could not reconcile application task delivery: {error}"
             ));

@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { basename, dirname, join } from 'node:path'
+import { syncReleaseAssets } from './sync-release-assets.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const allowDirty = process.argv.includes('--allow-dirty')
@@ -24,7 +25,8 @@ function run(command, args, options = {}) {
 }
 
 function verify() {
-  run(process.execPath, ['tools/sync-release-assets.mjs', '--check'])
+  syncReleaseAssets({ check: true })
+  run(process.execPath, ['tools/sync-protocol-contract.mjs', '--check'])
   const metadata = JSON.parse(run(cargo, [
     'metadata', '--no-deps', '--format-version', '1', '--locked',
   ], { stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8' }))
@@ -57,6 +59,11 @@ function verify() {
     for (const member of members) {
       run('tar', ['-xzf', `${member}.crate`, '-C', basename(verificationRoot)], { cwd: packageRoot })
     }
+    const server = packages.find((pkg) => pkg.name === 'e-server')
+    syncReleaseAssets({
+      check: true,
+      mirrorRoot: join(verificationRoot, `e-server-${server.version}`, 'assets', 'bridge'),
+    })
 
     // Only archived sources may satisfy internal dependencies, never crates.io or the checkout.
     const patches = packages.map((pkg, index) =>
@@ -75,11 +82,15 @@ function verify() {
 
     // Keep workspace and previous archive artifacts out of this verification.
     // Build separately so feature unification cannot hide missing dependencies.
+    const targetDir = join(verificationRoot, 'target')
     for (const pkg of packages) {
       run(cargo, [
-        'build', '--package', pkg.name, '--locked',
-        '--target-dir', join(verificationRoot, 'target'),
+        'build', '--package', pkg.name, '--locked', '--target-dir', targetDir,
       ], { cwd: verificationRoot })
+    }
+    const suffix = process.platform === 'win32' ? '.exe' : ''
+    for (const bin of ['e', 'e-server']) {
+      run(join(targetDir, 'debug', bin + suffix), ['--help'], { cwd: verificationRoot })
     }
   } finally {
     rmSync(verificationRoot, { recursive: true, force: true })

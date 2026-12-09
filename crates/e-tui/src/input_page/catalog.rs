@@ -1,12 +1,18 @@
 //! Catalog-backed Input Page state.
 
 use super::*;
+use crate::resume::FrontendPresence;
 use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub struct ApplicationResumeRow {
     pub session: SessionSummary,
     pub workspace: String,
+}
+
+pub(crate) struct ApplicationResumeDetails {
+    pub(crate) workspace: String,
+    pub(crate) presence: Option<FrontendPresence>,
 }
 
 /// `/resume` session list. The page is visible immediately in a loading
@@ -22,7 +28,7 @@ pub struct ResumePage {
     pub titles_pending: bool,
     pub paging: crate::resume::ResumePaging,
     pub(crate) age_refresh: Option<std::time::Instant>,
-    application_workspaces: Option<HashMap<String, String>>,
+    application_rows: Option<HashMap<String, ApplicationResumeDetails>>,
 }
 
 impl ResumePage {
@@ -36,26 +42,46 @@ impl ResumePage {
             titles_pending: false,
             paging: crate::resume::ResumePaging::default(),
             age_refresh: None,
-            application_workspaces: None,
+            application_rows: None,
         }
     }
 
     pub(super) fn application() -> Self {
         Self {
-            application_workspaces: Some(HashMap::new()),
+            application_rows: Some(HashMap::new()),
             ..Self::loading()
         }
     }
 
     pub(crate) fn is_application(&self) -> bool {
-        self.application_workspaces.is_some()
+        self.application_rows.is_some()
     }
 
-    pub(crate) fn application_workspace(&self, id: &str) -> Option<&str> {
-        self.application_workspaces
-            .as_ref()?
-            .get(id)
-            .map(String::as_str)
+    pub(crate) fn application_details(&self, id: &str) -> Option<&ApplicationResumeDetails> {
+        self.application_rows.as_ref()?.get(id)
+    }
+
+    /// Update loaded application rows by exact conversation ID; `None` clears a
+    /// known value and omitted IDs are unchanged. Returns whether a row changed.
+    pub fn update_application_presence<'a>(
+        &mut self,
+        updates: impl IntoIterator<Item = (&'a str, Option<FrontendPresence>)>,
+    ) -> bool {
+        let Some(rows) = &mut self.application_rows else {
+            return false;
+        };
+        let mut changed = false;
+        for (id, presence) in updates {
+            if let Some(row) = rows.get_mut(id) {
+                changed |= std::mem::replace(&mut row.presence, presence) != presence;
+            }
+        }
+        changed
+    }
+
+    /// Identifies one opening of the application picker, even for identical rows.
+    pub fn application_generation(&self) -> Option<u64> {
+        self.is_application().then_some(self.paging.generation)
     }
 
     pub fn needs_application_list(&self) -> bool {
@@ -68,7 +94,7 @@ impl ResumePage {
         }
         match result {
             Ok(rows) => {
-                let (sessions, workspaces) = rows
+                let (sessions, details) = rows
                     .into_iter()
                     .map(
                         |ApplicationResumeRow {
@@ -76,12 +102,16 @@ impl ResumePage {
                              workspace,
                          }| {
                             session.title = bounded_resume_title(&session.title);
-                            let workspace = (session.id.clone(), plain_resume_field(&workspace));
-                            (session, workspace)
+                            let details = ApplicationResumeDetails {
+                                workspace: plain_resume_field(&workspace),
+                                presence: None,
+                            };
+                            let id = session.id.clone();
+                            (session, (id, details))
                         },
                     )
                     .unzip();
-                self.application_workspaces = Some(workspaces);
+                self.application_rows = Some(details);
                 self.replace_sessions(sessions, false);
             }
             Err(error) => {
@@ -165,8 +195,8 @@ impl ResumePage {
                 session.title.to_lowercase().contains(&query)
                     || session.id.to_lowercase().contains(&query)
                     || self
-                        .application_workspace(&session.id)
-                        .is_some_and(|workspace| workspace.to_lowercase().contains(&query))
+                        .application_details(&session.id)
+                        .is_some_and(|row| row.workspace.to_lowercase().contains(&query))
             })
             .collect();
         for row in rows.iter().rev() {

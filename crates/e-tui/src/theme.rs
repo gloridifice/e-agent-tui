@@ -466,6 +466,18 @@ impl Theme {
     pub fn from_name(name: &str) -> Self {
         builtin_theme(name)
     }
+
+    pub(crate) fn task_color(&self, slot: usize) -> Color {
+        let palette = [
+            self.link,
+            self.running,
+            self.ok,
+            self.markdown.inline_code.fg,
+            self.markdown.strong.fg,
+            self.fg,
+        ];
+        palette[slot % palette.len()]
+    }
 }
 
 impl Default for Theme {

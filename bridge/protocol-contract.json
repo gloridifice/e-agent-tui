@@ -1,5 +1,5 @@
 {
-  "protocolVersion": 10,
+  "protocolVersion": 11,
   "limits": {
     "snapshotEvents": 600,
     "historyEvents": 2000,
@@ -42,6 +42,7 @@
   "clientMessages": [
     "hello",
     "input",
+    "shared-input",
     "new-input",
     "command",
     "interrupt",
@@ -62,6 +63,8 @@
   ],
   "serverMessages": [
     "welcome",
+    "input-admitted",
+    "input-settled",
     "snapshot",
     "event",
     "status",
@@ -270,6 +273,10 @@
           "mode": "string"
         }
       },
+      "shared-input": {
+        "required": { "sessionId": "string", "requestId": "integer", "text": "string" },
+        "optional": {}
+      },
       "new-input": {
         "required": {
           "mode": "string",
@@ -383,12 +390,22 @@
         "optional": {
           "protocolVersion": "integer",
           "maxFrameBytes": "integer",
+          "inputAdmission": "boolean",
+          "inputSettlement": "boolean",
           "provider": "string",
           "model": "string",
           "mode": "string",
           "title": "string",
           "cwd": "string"
         }
+      },
+      "input-admitted": {
+        "required": { "sessionId": "string", "requestId": "integer", "messageId": "string" },
+        "optional": {}
+      },
+      "input-settled": {
+        "required": { "sessionId": "string", "requestId": "integer", "messageId": "string" },
+        "optional": {}
       },
       "snapshot": {
         "required": {

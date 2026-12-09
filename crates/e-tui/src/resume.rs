@@ -1,6 +1,6 @@
 //! Provider-neutral demand and completion values for incremental session discovery.
 
-pub use e_runtime::resume::*;
+pub use e_runtime::{resume::*, shared_session::FrontendPresence};
 
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -35,7 +35,7 @@ pub(crate) fn relative_age(modified: SystemTime, now: SystemTime) -> (String, Du
 }
 
 pub struct ResumePaging {
-    generation: u64,
+    pub(crate) generation: u64,
     workspace: Option<String>,
     offset: usize,
     pending: Option<ResumeRequest>,

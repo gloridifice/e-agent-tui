@@ -62,6 +62,7 @@ struct ToolCallState {
     row_id: DisplayId,
     start_ms: u64,
     hide_metrics: bool,
+    preparing: bool,
     kind: ActivityKind,
     read_images: Vec<ImageSource>,
 }
@@ -120,6 +121,7 @@ impl ToolProjectionState {
                     row_id: row_id.clone(),
                     start_ms: now_ms,
                     hide_metrics: true,
+                    preparing: true,
                     kind: ActivityKind::Tool,
                     read_images: Vec::new(),
                 });
@@ -148,10 +150,13 @@ impl ToolProjectionState {
             self.ignored_calls.insert(call_id.clone());
             return Some(ToolMutation::Ignore);
         }
-        let existing_group = self
-            .calls
-            .get(call_id)
-            .and_then(|call| self.groups.get(&call.row_id));
+        let previous = self.calls.get(call_id);
+        let existing_group = previous.and_then(|call| self.groups.get(&call.row_id));
+        let keep_standalone =
+            previous.is_some_and(|call| !call.preparing) && existing_group.is_none();
+        let multi_target = activity.preview.as_ref().is_some_and(|preview| {
+            matches!(&preview.primary, e_runtime::tool_data::ToolPreviewPrimary::Locations { paths, omitted } if paths.len() > 1 || *omitted)
+        });
         let file = classify_file_call(activity, session_cwd).or_else(|| {
             let item = existing_group?
                 .items
@@ -164,10 +169,10 @@ impl ToolProjectionState {
         } else {
             Vec::new()
         };
-        if let Some((action, path)) = file
-            .as_ref()
-            .filter(|(action, _)| action.foldable() && merge_files)
-        {
+        if let Some((action, path)) = file.as_ref().filter(|(action, _)| {
+            existing_group.is_some()
+                || (action.foldable() && merge_files && !keep_standalone && !multi_target)
+        }) {
             let group_id = if let Some(id) = existing_group
                 .map(|group| group.id.clone())
                 .or_else(|| self.open_group.clone())
@@ -225,6 +230,7 @@ impl ToolProjectionState {
                     row_id: group_id,
                     start_ms: now_ms,
                     hide_metrics: false,
+                    preparing: false,
                     kind: ActivityKind::Tool,
                     read_images: Vec::new(),
                 },
@@ -259,21 +265,24 @@ impl ToolProjectionState {
             ActivityKind::Tool
         };
         let id = DisplayId::correlated("tool-call", call_id);
-        if live {
-            if let Some(previous) = self.calls.get(call_id) {
-                if pictures.is_empty() {
-                    pictures.clone_from(&previous.read_images);
-                } else {
-                    renew_paths(&mut pictures, &previous.read_images);
-                }
+        let previous = self.calls.get(call_id);
+        let start_ms = previous
+            .filter(|call| !call.preparing)
+            .map_or(now_ms, |call| call.start_ms);
+        if let Some(previous) = previous.filter(|_| live) {
+            if pictures.is_empty() {
+                pictures.clone_from(&previous.read_images);
+            } else {
+                renew_paths(&mut pictures, &previous.read_images);
             }
         }
         self.calls.insert(
             call_id.clone(),
             ToolCallState {
                 row_id: id.clone(),
-                start_ms: now_ms,
+                start_ms,
                 hide_metrics: create || skill,
+                preparing: false,
                 kind,
                 read_images: pictures.clone(),
             },
@@ -297,10 +306,12 @@ impl ToolProjectionState {
                 });
             }
         }
-        row.start_ms = state.is_active().then_some(now_ms);
+        row.start_ms = state.is_active().then_some(start_ms);
         if !create && !skill && state.is_active() {
             row.output_lines = Some(0);
-            row.live_duration_since = Some(std::time::Instant::now());
+            row.live_duration_since = std::time::Instant::now().checked_sub(
+                std::time::Duration::from_millis(now_ms.saturating_sub(start_ms)),
+            );
         }
         Some(ToolMutation::Upsert(row))
     }
@@ -341,11 +352,7 @@ impl ToolProjectionState {
             row.read_images = call.read_images;
         }
         // The existing row supplies label/summary during merge in AppState.
-        row.state = if ok {
-            ActivityState::Success
-        } else {
-            ActivityState::Failure
-        };
+        row.state = display_activity_state(*state);
         row.kind = call.kind;
         row.start_ms = Some(call.start_ms);
         if !call.hide_metrics {
@@ -379,8 +386,23 @@ impl ToolProjectionState {
         }
     }
 
+    pub(crate) fn enrich_group_targets(&mut self, call_id: &str, summary: String) {
+        if let Some(item) = self
+            .calls
+            .get(call_id)
+            .and_then(|call| self.groups.get_mut(&call.row_id))
+            .and_then(|group| group.items.iter_mut().find(|item| item.call_id == call_id))
+        {
+            item.file = summary;
+        }
+    }
+
     pub fn row_for_call(&self, call_id: &str) -> Option<&DisplayId> {
         self.calls.get(call_id).map(|call| &call.row_id)
+    }
+
+    pub(crate) fn is_group_row(&self, id: &DisplayId) -> bool {
+        self.groups.contains_key(id)
     }
 
     pub fn group_items(&self, id: &DisplayId) -> Option<Vec<FileItemProjection>> {
@@ -521,6 +543,19 @@ fn classify_file_call(
         ToolCapability::Create => FileAction::Create,
         _ => return None,
     };
+    if let Some(preview) = &activity.preview {
+        if let e_runtime::tool_data::ToolPreviewPrimary::Locations { paths, omitted } =
+            &preview.primary
+        {
+            let first = crate::agent::tool::workspace_relative_path(paths.first()?, workspace);
+            let summary = match (paths.len() - 1, *omitted) {
+                (_, true) => format!("{first} (+more)"),
+                (0, false) => first,
+                (n, false) => format!("{first} (+{n})"),
+            };
+            return Some((action, summary));
+        }
+    }
     let path = match activity.reference.as_ref()? {
         ToolReference::Path { path } | ToolReference::Lines { path, .. } => path,
         ToolReference::Diff {

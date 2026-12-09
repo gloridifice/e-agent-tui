@@ -1,47 +1,23 @@
 use super::*;
 use e_agent::storage::{ConversationId, Store};
-use e_tui::{
-    agent::SessionSummary,
-    input_page::{ApplicationResumeRow, InputPage},
-};
-use std::time::{Duration, UNIX_EPOCH};
 
 impl Conversation {
-    pub(super) async fn load_resume_picker(&self, store: &Store) -> bool {
-        let requested = matches!(
-            self.state.lock().unwrap().interaction.input_page.as_ref().map(|s| &s.page),
-            Some(InputPage::Resume(page)) if page.needs_application_list()
-        );
-        if !requested {
-            return false;
-        }
-        let local = self.local();
-        let recent = store
-            .recent_for_picker(&local.cwd, local.checkout.as_ref().map(|c| &c.project))
-            .await;
-        let list = recent.map(|rows| {
-            rows.into_iter()
-                .map(|row| ApplicationResumeRow {
-                    session: SessionSummary {
-                        id: row.id.as_str().into(),
-                        title: row.title,
-                        live: &row.id == local.id(),
-                        created_at: 0,
-                        modified_at: row.activity_unix_ms.and_then(|ms| {
-                            let elapsed = Duration::from_millis(ms.try_into().ok()?);
-                            UNIX_EPOCH.checked_add(elapsed)
-                        }),
-                    },
-                    workspace: row.workspace,
-                })
-                .collect()
+    pub(super) fn sync_resume_picker(&mut self, store: &Store, state_dir: Option<&Path>) {
+        let local = self.local.as_ref().expect("initialized conversation");
+        resume_picker::Picker::sync(&mut self.resume_picker, &self.state, state_dir, || {
+            (
+                local.id().clone(),
+                local.cwd.clone(),
+                resume_picker::Source::Workspace {
+                    store: store.clone(),
+                    project: local.checkout.as_ref().map(|c| c.project.clone()),
+                },
+            )
         });
-        if let Some(page) = self.state.lock().unwrap().interaction.input_page.as_mut() {
-            if let InputPage::Resume(page) = &mut page.page {
-                page.apply_application_list(list.map_err(|err| err.to_string()));
-            }
-        }
-        true
+    }
+
+    pub(super) fn apply_resume_picker(&self, generation: u64, update: resume_picker::Update) {
+        resume_picker::Picker::apply(&self.state, generation, update);
     }
 
     pub(super) async fn reopen_from_picker(

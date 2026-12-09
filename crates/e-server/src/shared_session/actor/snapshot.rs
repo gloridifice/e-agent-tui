@@ -1,0 +1,231 @@
+use std::sync::Arc;
+
+use e_runtime::{
+    agent::{
+        AgentStatus, CatalogEvent, InteractionEvent, SessionEvent, TimelineEvent, TimelineFact,
+        TimelineRecord,
+    },
+    shared_session::{ServerMessage, Update},
+    AgentEvent, BackendId,
+};
+
+use super::Wire;
+
+const MAX_ROWS: usize = 512;
+const TOOL_BYTES: usize = 4096;
+const CHUNK_BYTES: usize = 4096;
+const TRUNCATED: &str = "\n[Stream truncated for reattachment]\n";
+
+#[derive(Default)]
+pub(super) struct LiveState {
+    attached: Option<Wire>,
+    status: Option<Wire>,
+    settlement: Option<Wire>,
+    catalog: Option<Wire>,
+    turn: Option<Wire>,
+    retry: Option<Wire>,
+    compaction: Option<(String, Wire)>,
+    approval: Option<Wire>,
+    question: Option<Wire>,
+    rows: Vec<TimelineRecord>,
+}
+
+impl LiveState {
+    pub(super) fn observe(&mut self, backend: BackendId, update: &Update, bytes: usize) {
+        let Update::Agent(event) = update else {
+            if matches!(update, Update::Binding(None)) {
+                *self = Self::default();
+            }
+            return;
+        };
+        let slot = match event {
+            AgentEvent::Session(SessionEvent::Attached(_)) => &mut self.attached,
+            AgentEvent::Session(SessionEvent::Status(status)) => {
+                if *status == AgentStatus::Idle {
+                    self.clear_turn();
+                }
+                &mut self.status
+            }
+            AgentEvent::Session(SessionEvent::ExtensionStatus { key, .. })
+                if (backend == BackendId::Antigravity && key == "antigravity-settlement")
+                    || (backend == BackendId::Dsh && key == super::dsh::STATUS_KEY) =>
+            {
+                &mut self.settlement
+            }
+            AgentEvent::Catalog(CatalogEvent::Models { .. }) => &mut self.catalog,
+            AgentEvent::Interaction(InteractionEvent::Approval { .. }) => &mut self.approval,
+            AgentEvent::Interaction(InteractionEvent::Question { .. }) => &mut self.question,
+            AgentEvent::Timeline(TimelineEvent::Append(record)) => match &record.fact {
+                TimelineFact::TurnStart => {
+                    self.clear_turn();
+                    &mut self.turn
+                }
+                TimelineFact::TurnEnd { .. } => {
+                    if backend == BackendId::Antigravity {
+                        self.turn = None;
+                        self.retry = None;
+                        self.rows
+                            .retain(|row| matches!(row.fact, TimelineFact::ToolCall(_)));
+                    } else {
+                        self.clear_turn();
+                    }
+                    return;
+                }
+                TimelineFact::CompactionStarted { id, .. }
+                | TimelineFact::AutoCompactionStarted { id } => {
+                    self.compaction = Some((id.clone(), state_event(event.clone())));
+                    return;
+                }
+                TimelineFact::CompactionFinished { id, .. }
+                | TimelineFact::AutoCompactionFinished { id, .. } => {
+                    if self
+                        .compaction
+                        .as_ref()
+                        .is_some_and(|(active, _)| active == id)
+                    {
+                        self.compaction = None;
+                    }
+                    return;
+                }
+                TimelineFact::RetryScheduled { .. } | TimelineFact::RetryStarted { .. } => {
+                    &mut self.retry
+                }
+                TimelineFact::RetryPaused { .. } | TimelineFact::RetryFinished { .. } => {
+                    self.retry = None;
+                    return;
+                }
+                _ => {
+                    self.row(record, bytes);
+                    return;
+                }
+            },
+            _ => return,
+        };
+        *slot = Some(state_event(event.clone()));
+    }
+
+    pub(super) fn compacting(&self) -> bool {
+        self.compaction.is_some()
+    }
+
+    fn clear_turn(&mut self) {
+        self.turn = None;
+        self.retry = None;
+        self.rows.clear();
+    }
+
+    fn row(&mut self, record: &TimelineRecord, bytes: usize) {
+        match &record.fact {
+            TimelineFact::ToolCall(call) => {
+                let mut record = record.clone();
+                if bytes > TOOL_BYTES {
+                    if let TimelineFact::ToolCall(call) = &mut record.fact {
+                        call.reference = None;
+                        call.preview = None;
+                        call.items.clear();
+                        call.summary
+                            .truncate(call.summary.floor_char_boundary(2048));
+                        call.summary.push('…');
+                    }
+                }
+                if let Some(previous) = self.rows.iter_mut().find(|row| tool(row, &call.id)) {
+                    *previous = record;
+                } else if self.rows.len() < MAX_ROWS {
+                    self.rows.push(record);
+                }
+            }
+            TimelineFact::ToolResult { activity_id, .. } => {
+                self.rows.retain(|row| !tool(row, activity_id));
+            }
+            TimelineFact::AssistantMessage { turn, step, .. } => {
+                self.rows.retain(|row| !chunk(row, *turn, *step));
+            }
+            TimelineFact::AssistantChunk {
+                text,
+                reasoning,
+                turn,
+                step,
+                ..
+            } => {
+                if let Some(previous) = self.rows.iter_mut().find(|row| chunk(row, *turn, *step)) {
+                    if let TimelineFact::AssistantChunk {
+                        text: old_text,
+                        reasoning: old_reasoning,
+                        ..
+                    } = &mut previous.fact
+                    {
+                        append(old_text, text);
+                        append(old_reasoning, reasoning);
+                    }
+                } else if self.rows.len() < MAX_ROWS {
+                    let mut record = record.clone();
+                    if let TimelineFact::AssistantChunk {
+                        text, reasoning, ..
+                    } = &mut record.fact
+                    {
+                        bound(text);
+                        bound(reasoning);
+                    }
+                    self.rows.push(record);
+                }
+            }
+            _ => (),
+        }
+    }
+
+    pub(super) fn events(&self, approval: bool, question: bool) -> Vec<Wire> {
+        let mut events = Vec::new();
+        events.extend(
+            [
+                &self.attached,
+                &self.catalog,
+                &self.status,
+                &self.settlement,
+                &self.turn,
+            ]
+            .into_iter()
+            .filter_map(Clone::clone),
+        );
+        events.extend(self.rows.iter().map(|record| {
+            state_event(AgentEvent::Timeline(TimelineEvent::Append(record.clone())))
+        }));
+        events.extend(self.retry.iter().cloned());
+        events.extend(self.compaction.iter().map(|(_, event)| event.clone()));
+        if approval {
+            events.extend(self.approval.iter().cloned());
+        }
+        if question {
+            events.extend(self.question.iter().cloned());
+        }
+        events
+    }
+}
+
+fn tool(record: &TimelineRecord, id: &str) -> bool {
+    matches!(&record.fact, TimelineFact::ToolCall(call) if call.id == id)
+}
+
+fn chunk(record: &TimelineRecord, turn: Option<u64>, step: Option<u64>) -> bool {
+    matches!(&record.fact, TimelineFact::AssistantChunk { turn: t, step: s, .. } if *t == turn && *s == step)
+}
+
+fn append(existing: &mut String, next: &str) {
+    if existing.len() <= CHUNK_BYTES {
+        let remaining = CHUNK_BYTES.saturating_sub(existing.len());
+        existing.push_str(&next[..next.floor_char_boundary(remaining)]);
+        if next.len() > remaining {
+            existing.push_str(TRUNCATED);
+        }
+    }
+}
+
+fn bound(text: &mut String) {
+    if text.len() > CHUNK_BYTES {
+        text.truncate(text.floor_char_boundary(CHUNK_BYTES));
+        text.push_str(TRUNCATED);
+    }
+}
+
+fn state_event(event: AgentEvent) -> Wire {
+    Arc::new(ServerMessage::SnapshotEvent { event })
+}

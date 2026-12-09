@@ -1,0 +1,40 @@
+//! Native agent backends. Provider contracts stay behind the composition boundary.
+
+pub mod artifacts;
+mod backends;
+#[doc(hidden)]
+pub mod delegation;
+pub mod history;
+#[doc(hidden)]
+pub mod live_transcript;
+pub(crate) mod model_aliases;
+#[doc(hidden)]
+pub mod shared_session;
+pub mod storage;
+#[doc(hidden)]
+pub mod worktrees;
+
+/// In-process composition entry points used until the frontend migrates to IPC.
+#[doc(hidden)]
+pub mod composition {
+    pub mod antigravity {
+        pub use crate::backends::antigravity::AntigravityFactory;
+    }
+
+    pub mod codex {
+        pub use crate::backends::codex::CodexFactory;
+    }
+
+    pub mod dsh {
+        pub use crate::backends::dsh::{
+            bridge, discover_models, launcher, protocol, runtime, setup,
+        };
+    }
+
+    pub mod pi {
+        pub use crate::backends::pi::{
+            adapter, auth, discover_models, process, protocol, session_index, session_worker, side,
+            Availability,
+        };
+    }
+}

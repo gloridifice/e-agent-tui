@@ -1,5 +1,7 @@
 use super::*;
-use e_agent::storage::{Store, TaskAdmission, TaskChildState, TaskDeliveryState, TaskId};
+use e_agent::storage::{
+    RecordContent, Store, TaskAdmission, TaskChildState, TaskDeliveryState, TaskId,
+};
 use e_runtime::{
     agent::{AgentStatus, SessionEvent},
     RuntimeEvent, RuntimeEventKind,
@@ -80,8 +82,9 @@ async fn switch_with_application_tasks_keeps_old_results_out_of_replacement() ->
     let first = TaskId::random()?;
     let second = TaskId::random()?;
     let active = TaskId::random()?;
+    let mut first_child = None;
     for id in [&first, &second, &active] {
-        lease
+        let child = lease
             .queue_task(TaskAdmission {
                 id: id.clone(),
                 parent_binding: old.binding.clone(),
@@ -92,6 +95,14 @@ async fn switch_with_application_tasks_keeps_old_results_out_of_replacement() ->
                 workspace: slot.local().cwd.clone(),
             })
             .await?;
+        if id == &first {
+            child
+                .append(RecordContent::Assistant {
+                    text: "old child transcript".into(),
+                })
+                .await?;
+            first_child = Some(child.id().clone());
+        }
         lease
             .transition_task_child(
                 id.clone(),
@@ -163,7 +174,10 @@ async fn switch_with_application_tasks_keeps_old_results_out_of_replacement() ->
         .pending_task_result(replacement.binding, replacement.epoch as i64)
         .await?
         .is_none());
-    for id in [first, second] {
+    let first_child = first_child.unwrap();
+    let list = slot.local().task_command(AppTaskAction::List).await?;
+    assert!(list.contains(first_child.as_str()));
+    for id in [first.clone(), second] {
         let details = slot
             .local()
             .task_command(AppTaskAction::Show(id.as_str().into()))
@@ -173,6 +187,10 @@ async fn switch_with_application_tasks_keeps_old_results_out_of_replacement() ->
                 && details.contains("old result")
                 && details.contains("old error")
         );
+        if id == first {
+            assert!(details.contains("old child transcript"));
+            assert!(details.contains(&format!("e history read {}", first_child.as_str())));
+        }
         assert!(lease
             .transition_task_delivery(
                 id,

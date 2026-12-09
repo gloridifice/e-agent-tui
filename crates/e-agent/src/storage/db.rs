@@ -14,7 +14,7 @@ use crate::artifacts::{self, Artifact, ArtifactId, ArtifactKind};
 use super::{model::*, root, Error, Result};
 
 const APPLICATION_ID: i64 = 0x45414754;
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 pub(super) struct Database {
     pub(super) sql: Connection,
@@ -99,6 +99,13 @@ impl Database {
                     ) STRICT;",
                 )?;
             }
+            if version < 11 {
+                tx.execute_batch(
+                    "ALTER TABLE conversations ADD COLUMN delegated_task TEXT REFERENCES app_tasks(id) ON DELETE CASCADE;
+                     CREATE UNIQUE INDEX delegated_conversation_by_task ON conversations(delegated_task)
+                         WHERE delegated_task IS NOT NULL;",
+                )?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             root::sync_parent(&root.join("history.sqlite3"))?;
@@ -159,6 +166,14 @@ impl Database {
         Ok(())
     }
 
+    pub(super) fn is_delegated(&self, id: &ConversationId) -> Result<bool> {
+        Ok(self.sql.query_row(
+            "SELECT EXISTS (SELECT 1 FROM conversations WHERE id = ? AND delegated_task IS NOT NULL)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(super) fn workspace_is_referenced(&self, workspace: &str) -> Result<bool> {
         Ok(self.sql.query_row(
             "SELECT EXISTS (SELECT 1 FROM recoverable_conversations WHERE workspace = ? OR previous_workspace = ?)",
@@ -177,7 +192,7 @@ impl Database {
     ) -> Result<Vec<ConversationInfo>> {
         let mut query = self.sql.prepare(
             "SELECT id, workspace, title, active_binding, project_root, git_common_dir, previous_workspace, worktree_root
-            FROM recoverable_conversations WHERE id > ? ORDER BY id LIMIT ?",
+            FROM recoverable_conversations WHERE delegated_task IS NULL AND id > ? ORDER BY id LIMIT ?",
         )?;
         let rows = query.query_map(
             params![
@@ -216,7 +231,7 @@ impl Database {
         let mut query = self.sql.prepare(
             "SELECT c.id, c.title, c.workspace, b.agent_instance, nullif(c.activity_ms, 0)
              FROM recoverable_conversations c LEFT JOIN bindings b ON b.conversation = c.id AND b.id = c.active_binding
-             ORDER BY c.activity_ms DESC, c.id DESC LIMIT ?",
+             WHERE c.delegated_task IS NULL ORDER BY c.activity_ms DESC, c.id DESC LIMIT ?",
         )?;
         let rows = query.query_map([PAGE_SIZE as i64], |row| {
             Ok(ResumeSummary {
@@ -240,7 +255,7 @@ impl Database {
         let mut query = self.sql.prepare(
             "SELECT id, title, workspace, nullif(activity_ms, 0)
              FROM recoverable_conversations
-             WHERE git_common_dir = ?1 OR (git_common_dir IS NULL AND workspace = ?2)
+             WHERE delegated_task IS NULL AND (git_common_dir = ?1 OR (git_common_dir IS NULL AND workspace = ?2))
              ORDER BY activity_ms DESC, id DESC LIMIT ?3",
         )?;
         let recent = query.query_map(params![common_dir, workspace, PAGE_SIZE as i64], |row| {

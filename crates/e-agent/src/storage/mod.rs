@@ -9,7 +9,9 @@ mod tests;
 
 pub use error::{Error, Result};
 pub use model::*;
-pub use tasks::{AppTask, TaskAdmission, TaskChildState, TaskDeliveryState, ACTIVE_TASK_LIMIT};
+pub use tasks::{
+    AppTask, TaskAdmission, TaskChildState, TaskDeliveryState, TaskTranscript, ACTIVE_TASK_LIMIT,
+};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -249,6 +251,11 @@ impl Store {
         let key = id.clone();
         let file = self
             .request(move |db| {
+                if db.is_delegated(&key)? {
+                    return Err(Error::Conflict(
+                        "delegated child history is read-only; use /tasks or history read",
+                    ));
+                }
                 db.require_recoverable(&key)?;
                 let file = db.acquire(&key)?;
                 db.require_recoverable(&key)?;
@@ -259,9 +266,40 @@ impl Store {
         Ok(Conversation::new(self.clone(), id, file))
     }
 
+    pub async fn delegated_watermark(&self, id: ConversationId) -> Result<Option<Watermark>> {
+        self.request(move |db| {
+            if !db.is_delegated(&id)? {
+                return Ok(None);
+            }
+            db.require_recoverable(&id)?;
+            Ok(Some(db.watermark(&id)?))
+        })
+        .await
+    }
+
+    pub async fn delegated_records(
+        &self,
+        id: ConversationId,
+        through: Watermark,
+        after: Watermark,
+    ) -> Result<RecordPage> {
+        self.request(move |db| {
+            if !db.is_delegated(&id)? {
+                return Err(Error::Missing("delegated child conversation not found"));
+            }
+            db.records(&id, through, after, false)
+        })
+        .await
+    }
+
     /// Also retries interrupted deletion. Stop native control and drop every lease first.
     pub async fn delete(&self, id: ConversationId) -> Result<()> {
         self.request(move |db| {
+            if db.is_delegated(&id)? {
+                return Err(Error::Conflict(
+                    "delegated child history belongs to its parent task",
+                ));
+            }
             let _file = db.acquire(&id)?;
             db.delete(&id)
         })

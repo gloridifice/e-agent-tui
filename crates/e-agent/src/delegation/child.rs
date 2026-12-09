@@ -1,6 +1,9 @@
 use std::{collections::HashSet, time::Duration};
 
-use e_agent::storage::{Conversation, TaskChildState as State, TaskId, MAX_SUMMARY_BYTES};
+use e_agent::storage::{
+    Conversation, RecordContent, RunOutcome, TaskChildState as State, TaskId, TaskTranscript,
+    MAX_SUMMARY_BYTES,
+};
 use e_runtime::{
     agent::{
         ActivityState, AgentStatus, CatalogEvent, InteractionEvent, ModelSelection, SessionEvent,
@@ -82,6 +85,7 @@ pub(super) struct Ports {
 
 struct Input {
     prompt: String,
+    brief: String,
     route: Option<ModelSelection>,
     backend: BackendId,
 }
@@ -108,9 +112,11 @@ pub(super) async fn run(
     launch: Launch,
     brief: String,
     ports: Ports,
+    transcript: TaskTranscript,
 ) -> anyhow::Result<State> {
     let input = Input {
         prompt: format_child_task_prompt(&launch.cwd().to_string_lossy(), &brief),
+        brief,
         route: launch.route().cloned(),
         backend: launch.backend(),
     };
@@ -121,7 +127,16 @@ pub(super) async fn run(
         match launch.open(binding) {
             Ok(mut child) => {
                 let retry = ports.retry.clone();
-                let outcome = execute(&mut child, &lease, &task, &mut phase, input, ports).await;
+                let outcome = execute(
+                    &mut child,
+                    &lease,
+                    &task,
+                    &mut phase,
+                    input,
+                    ports,
+                    &transcript,
+                )
+                .await;
                 retry.set(false);
                 let cleanup = child.shutdown().await;
                 let outcome = outcome?;
@@ -136,6 +151,17 @@ pub(super) async fn run(
         }
     };
     let Outcome(state, result, reason) = outcome;
+    let recorded = match state {
+        State::Completed => Some(RunOutcome::Completed),
+        State::Failed => Some(RunOutcome::Failed),
+        State::Cancelled => Some(RunOutcome::Interrupted),
+        _ => None,
+    };
+    if let Some(outcome) = recorded {
+        let _ = transcript
+            .append(RecordContent::RunOutcome { outcome })
+            .await;
+    }
     if phase == State::Queued && state == State::Cancelled {
         lease
             .transition_task_child(task.clone(), phase, State::Cancelling, None, None)
@@ -152,6 +178,83 @@ pub(super) async fn run(
         )
         .await?;
     Ok(state)
+}
+
+fn history_content(fact: &TimelineFact) -> Option<RecordContent> {
+    if matches!(fact, TimelineFact::ToolCall(_)) {
+        Some(RecordContent::ToolSummary {
+            tool: "native tool".into(),
+            summary: "Started".into(),
+        })
+    } else {
+        crate::transcript::finalized_content(fact)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use e_runtime::agent::{ToolActivity, ToolCapability, ToolReference};
+    use serde_json::json;
+
+    #[test]
+    fn delegated_history_projects_only_safe_fields() {
+        let records: Vec<_> = [
+            TimelineFact::ToolCall(ToolActivity {
+                id: "raw-tool-id".into(),
+                capability: ToolCapability::Command,
+                label: "raw-label".into(),
+                summary: "raw-args".into(),
+                state: ActivityState::Running,
+                reference: Some(ToolReference::Text {
+                    text: "raw-tool-data".into(),
+                }),
+                items: vec![],
+                preview: None,
+            }),
+            TimelineFact::ToolResult {
+                activity_id: "raw-tool-id".into(),
+                output: "raw-output".into(),
+                state: ActivityState::Success,
+                output_truncated: false,
+                execution_metrics: None,
+                starts_thinking: false,
+                mutation_diff: None,
+                mutation_hunks: vec![],
+            },
+            TimelineFact::AssistantChunk {
+                text: "draft".into(),
+                reasoning: "hidden-draft".into(),
+                turn: None,
+                step: None,
+                usage: None,
+            },
+            TimelineFact::AssistantMessage {
+                text: "Final answer".into(),
+                reasoning: "hidden-final".into(),
+                content: vec![],
+                turn: None,
+                step: None,
+                usage: None,
+            },
+            TimelineFact::TurnEnd {
+                reason: Some("completed".into()),
+                error_message: Some("raw-error".into()),
+                error_code: None,
+            },
+        ]
+        .iter()
+        .filter_map(history_content)
+        .collect();
+        assert_eq!(
+            json!(records),
+            json!([
+                {"kind":"tool_summary", "tool":"native tool", "summary":"Started"},
+                {"kind":"tool_summary", "tool":"native tool", "summary":"Completed"},
+                {"kind":"assistant", "text":"Final answer"},
+            ])
+        );
+    }
 }
 
 fn settled(reason: Option<&str>, answer: String, timed_out: bool, phase: State) -> Outcome {
@@ -175,6 +278,7 @@ async fn execute(
     phase: &mut State,
     Input {
         prompt,
+        brief,
         route,
         backend,
     }: Input,
@@ -184,6 +288,7 @@ async fn execute(
         events,
         retry,
     }: Ports,
+    transcript: &TaskTranscript,
 ) -> anyhow::Result<Outcome> {
     let startup = timeout(Duration::from_secs(30), async {
         let mut current = None;
@@ -245,6 +350,7 @@ async fn execute(
     let mut deadline = Instant::now() + Duration::from_secs(15 * 60);
     let mut timed_out = false;
     let mut dispatched = false;
+    let mut brief = Some(brief);
     let mut outcome = None;
     let mut answer = String::new();
     let mut reply_op = INTERRUPT.0;
@@ -261,7 +367,12 @@ async fn execute(
                     RuntimeEventKind::Error(error) if event.operation == Some(PROMPT) && (error.kind == RuntimeErrorKind::Rejected || !dispatched) => return Ok(Outcome::failed(error.message)),
                     RuntimeEventKind::Retrying(active) if event.operation == Some(PROMPT) && *phase == State::Running => retry.set(active),
                     RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::PromptDispatched { request_id, .. }))
-                        if event.operation == Some(PROMPT) || (pi && request_id.starts_with("pie-prompt-")) => dispatched = true,
+                        if event.operation == Some(PROMPT) || (pi && request_id.starts_with("pie-prompt-")) => {
+                            dispatched = true;
+                            if let Some(text) = brief.take() {
+                                let _ = transcript.append(RecordContent::User { text }).await;
+                            }
+                        },
                     RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::PromptRejected { .. })) if pi => return Ok(Outcome::failed("Pi rejected the delegated prompt")),
                     RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::Error { code, message }))
                         if pi && code == "input-failed" => return Ok(Outcome::failed(message)),
@@ -276,7 +387,11 @@ async fn execute(
                             return Ok(Outcome::uncertain("Could not relay the child interaction"));
                         }
                     }
-                    RuntimeEventKind::Agent(AgentEvent::Timeline(TimelineEvent::Append(record))) if (pi && dispatched) || event.operation == Some(PROMPT) => match record.fact {
+                    RuntimeEventKind::Agent(AgentEvent::Timeline(TimelineEvent::Append(record))) if (pi && dispatched) || event.operation == Some(PROMPT) => {
+                        if let Some(content) = history_content(&record.fact) {
+                            let _ = transcript.append(content).await;
+                        }
+                        match record.fact {
                         TimelineFact::RunStarted if pi => { pi_run_finished = false; outcome = None; answer.clear(); }
                         TimelineFact::RunFinished if pi => pi_run_finished = true,
                         TimelineFact::RetryScheduled { id, .. } | TimelineFact::RetryStarted { id, .. }
@@ -297,6 +412,7 @@ async fn execute(
                         },
                         TimelineFact::TurnEnd { reason, .. } => outcome = reason,
                         _ => {}
+                        }
                     },
                     RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::PromptSettlement { confirmed, .. })) if event.operation == Some(PROMPT) => {
                         return Ok(if confirmed {
@@ -319,7 +435,7 @@ async fn execute(
                 }
                 continue;
             }
-            _ = cancel.wait_for(|value| *value), if *phase == State::Running => {}
+            _ = async { let _ = cancel.wait_for(|value| *value).await; }, if *phase == State::Running => {}
             _ = tokio::time::sleep_until(deadline) => {
                 if *phase == State::Cancelling { return Ok(Outcome::uncertain("Worker did not confirm child settlement after interruption")); }
                 timed_out = true;

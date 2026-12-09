@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use anyhow::Context;
 use e_agent::storage::{
     AppTask, Conversation, ConversationId, GitCheckout, LocalRecord, RecordContent, Store, TaskId,
     Watermark, DEFAULT_CONVERSATION_TITLE,
@@ -65,6 +66,9 @@ fn task_line(task: &AppTask) -> String {
     );
     if let Some(workspace) = &task.workspace {
         line.push_str(&format!(" · {workspace}"));
+    }
+    if let Some(child) = &task.child_conversation {
+        line.push_str(&format!(" · child {}", child.as_str()));
     }
     line
 }
@@ -319,13 +323,13 @@ impl LocalConversation {
                 }
                 let mut lines = vec!["Application tasks (native Pi tasks are separate):".into()];
                 lines.extend(tasks.iter().map(task_line));
+                lines.push(
+                    "Use /tasks show <task-id> to read the result and recent child history.".into(),
+                );
                 Ok(lines.join("\n"))
             }
             AppTaskAction::Show(raw) => {
-                let lease = self
-                    .lease
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("No saved application tasks"))?;
+                let lease = self.lease.as_ref().context("No saved application tasks")?;
                 let task = crate::delegation::lookup(lease, &raw).await?;
                 let mut details = task_line(&task);
                 if let Some(result) = task.result_summary {
@@ -333,6 +337,47 @@ impl LocalConversation {
                 }
                 if let Some(error) = task.error_reason {
                     details.push_str(&format!("\nError:\n{error}"));
+                }
+                let Some(child) = task.child_conversation else {
+                    details.push_str("\nThis task has no saved child history.");
+                    return Ok(details);
+                };
+                let id = child.as_str();
+                details.push_str(&format!("\n\nRecent child history (read-only): {id}\nFull history (same state root): e history read {id}"));
+                let page = match lease.task_history(task.id).await {
+                    Ok(Some(page)) => page,
+                    Ok(None) => {
+                        details.push_str("\nChild history is unavailable.");
+                        return Ok(details);
+                    }
+                    Err(error) => {
+                        details
+                            .push_str(&format!("\nCould not read recent child history: {error}"));
+                        return Ok(details);
+                    }
+                };
+                let mut lines = Vec::new();
+                let mut remaining = 12 * 1024;
+                for (_, entry) in page.entries.into_iter().rev() {
+                    let LocalRecord::Captured(record) = entry else {
+                        continue;
+                    };
+                    let mut line = serde_json::to_string(&record.content)?;
+                    if line.len() > remaining {
+                        line.truncate(line.floor_char_boundary(remaining));
+                        line.push_str(" …");
+                        lines.push(line);
+                        break;
+                    }
+                    remaining -= line.len();
+                    lines.push(line);
+                }
+                if lines.is_empty() {
+                    details.push_str("\nNo transcript entries have been captured yet.");
+                }
+                for line in lines.into_iter().rev() {
+                    details.push('\n');
+                    details.push_str(&line);
                 }
                 Ok(details)
             }

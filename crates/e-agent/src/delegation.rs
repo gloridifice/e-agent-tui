@@ -59,6 +59,7 @@ type ChildExit = (TaskId, BackendId, anyhow::Result<TaskChildState>);
 struct Child {
     job: tokio::task::Id,
     binding: Binding,
+    parent_epoch: u64,
     cancel: watch::Sender<bool>,
     replies: mpsc::Sender<AgentRequest>,
     retry: ChildRetry,
@@ -180,6 +181,7 @@ impl Delegation {
             Child {
                 job: job.id(),
                 binding,
+                parent_epoch: parent.epoch,
                 cancel: signal,
                 replies: reply,
                 retry,
@@ -327,10 +329,10 @@ impl Delegation {
         }
     }
 
-    pub fn settled(&mut self, id: &TaskId) {
-        if let Some(child) = self.children.remove(id) {
-            self.interactions.retire(child.binding);
-        }
+    pub fn settled(&mut self, id: &TaskId) -> Option<u64> {
+        let child = self.children.remove(id)?;
+        self.interactions.retire(child.binding);
+        Some(child.parent_epoch)
     }
 
     pub fn lost_child(&mut self, job: tokio::task::Id) -> Option<TaskId> {
@@ -385,6 +387,11 @@ impl Delegation {
 
     pub fn drop_receiver(&mut self) {
         self.waiting = None;
+    }
+
+    pub fn retire_parent(&mut self) {
+        self.drop_receiver();
+        self.offer = None;
     }
 
     pub fn stop(&mut self) {

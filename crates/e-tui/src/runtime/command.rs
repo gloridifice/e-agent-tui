@@ -879,6 +879,7 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
             } else {
                 match raw_input.split_whitespace().collect::<Vec<_>>().as_slice() {
                     [] => app.app_task_action = Some(AppTaskAction::List),
+                    ["show", id] => app.app_task_action = Some(AppTaskAction::Show((*id).into())),
                     ["dismiss", id] => {
                         app.app_task_action = Some(AppTaskAction::Dismiss((*id).into()))
                     }

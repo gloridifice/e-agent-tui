@@ -57,6 +57,7 @@ pub use crate::{
 
 pub enum AppTaskAction {
     List,
+    Show(String),
     Dismiss(String),
     Cancel(String),
     Delegate { agent: String, prompt: String },

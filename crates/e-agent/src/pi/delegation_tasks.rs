@@ -94,8 +94,8 @@ impl Conversation {
             "The companion route is available only to Pi parents"
         );
         anyhow::ensure!(
-            self.candidate.is_none() && !self.command_port.pi_branch_pending(),
-            "Wait for the current agent or branch change to settle before delegating"
+            !self.command_port.pi_branch_pending(),
+            "Wait for the native Pi branch change to settle"
         );
         let log = self
             .command_port
@@ -117,6 +117,10 @@ impl Conversation {
     ) -> anyhow::Result<Option<String>> {
         match action {
             AppTaskAction::Delegate { agent, prompt } => {
+                anyhow::ensure!(
+                    self.candidate.is_none(),
+                    "Wait for the agent switch to settle before delegating"
+                );
                 let parent = self.task_parent(None)?;
                 let id = TaskId::random()?;
                 let (target, prompt) = TargetOptions::from_command(&prompt)?;
@@ -248,6 +252,10 @@ impl Conversation {
         if reply.is_closed() {
             return;
         }
+        if self.candidate.is_some() && !matches!(action, Action::Receipt { .. }) {
+            let _ = reply.send(Response::error(409, "An agent switch is being prepared"));
+            return;
+        }
         let session = match &caller {
             Caller::Pi { session_id } => Some(session_id.as_str()),
             Caller::Mcp
@@ -361,8 +369,10 @@ impl Conversation {
             Action::Cancel { .. } => self.delegation.cancel(&lease, &task).await,
             Action::Receipt { receipt, .. } => {
                 self.delegation.receipt(&lease, &task, &receipt).await?;
-                if let Err(error) = self.delegation.offer(&lease, parent).await {
-                    self.error(format!("Application task delivery failed: {error}"));
+                if self.candidate.is_none() {
+                    if let Err(error) = self.delegation.offer(&lease, parent).await {
+                        self.error(format!("Application task delivery failed: {error}"));
+                    }
                 }
                 Ok(json!({"task_id":task.id, "status":"consumed"}))
             }
@@ -373,17 +383,27 @@ impl Conversation {
     pub(super) async fn task_progress(&mut self, progress: Progress) {
         match progress {
             Progress::Child(Ok((id, agent, result))) => {
-                self.delegation.settled(&id);
+                let current = self.delegation.settled(&id) == Some(self.projection_epoch);
                 self.settle_task_strip(&id, matches!(&result, Ok(TaskChildState::Completed)));
                 match result {
                     Ok(state) => {
-                        self.pending_native_results |= self.frontend != e_tui::FrontendKind::Pi
-                            && matches!(
-                                state,
-                                TaskChildState::Completed
-                                    | TaskChildState::Failed
-                                    | TaskChildState::Cancelled
-                            );
+                        if matches!(
+                            state,
+                            TaskChildState::Completed
+                                | TaskChildState::Failed
+                                | TaskChildState::Cancelled
+                        ) {
+                            if current {
+                                self.pending_native_results |=
+                                    self.frontend != e_tui::FrontendKind::Pi;
+                            } else if let Err(error) =
+                                self.local().lease().retire_task_result(id.clone()).await
+                            {
+                                self.error(format!(
+                                    "Could not reconcile retired application task result: {error}"
+                                ));
+                            }
+                        }
                         if state == TaskChildState::Uncertain {
                             self.error(format!(
                                 "{} Child settlement could not be confirmed. Inspect /tasks.",
@@ -423,7 +443,7 @@ impl Conversation {
         }
         self.delegation
             .sync_interactions(&mut self.state.lock().unwrap());
-        if self.frontend == e_tui::FrontendKind::Pi {
+        if self.frontend == e_tui::FrontendKind::Pi && self.candidate.is_none() {
             if let Ok(parent) = self.task_parent(None) {
                 let lease = self.local().lease().clone();
                 if let Err(error) = self.delegation.offer(&lease, &parent).await {

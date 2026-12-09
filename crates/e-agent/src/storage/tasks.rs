@@ -119,6 +119,23 @@ impl Store {
     }
 }
 
+pub(super) fn retire_parent(
+    tx: &rusqlite::Transaction<'_>,
+    conversation: &ConversationId,
+    parent: Option<&BindingId>,
+) -> Result<()> {
+    if let Some(parent) = parent {
+        tx.execute(
+            "UPDATE app_tasks SET delivery_state = 'Unreconciled',
+                 updated_unix_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+             WHERE conversation = ? AND parent_binding = ? AND delivery_state IN ('Pending', 'Delivered')
+               AND child_state IN ('Completed', 'Failed', 'Cancelled')",
+            params![conversation, parent],
+        )?;
+    }
+    Ok(())
+}
+
 impl Conversation {
     /// Call once for an interactive reopen, under the exclusive lease and before startup.
     pub async fn recover_tasks(&self) -> Result<usize> {
@@ -171,6 +188,7 @@ impl Conversation {
                 &format!("SELECT {COLUMNS}, workspace FROM app_tasks WHERE conversation = ? AND parent_binding = ?
                     AND parent_epoch = ? AND child_state IN ('Completed', 'Failed', 'Cancelled')
                     AND delivery_state = 'Pending' AND dismissed_unix_ms IS NULL
+                    AND parent_binding = (SELECT active_binding FROM conversations WHERE id = ?1 AND deleted = 0)
                     ORDER BY updated_unix_ms, id LIMIT 1"),
                 params![id, binding, epoch], task_row,
             ).optional()?)
@@ -292,6 +310,20 @@ impl Conversation {
                    AND parent_binding = (SELECT active_binding FROM conversations WHERE id = ? AND deleted = 0)",
                 params![next, id, task, expected, id])?)
         }).await
+    }
+
+    pub async fn retire_task_result(&self, task: TaskId) -> Result<()> {
+        self.request(move |db, id| {
+            db.sql.execute(
+                "UPDATE app_tasks SET delivery_state = 'Unreconciled',
+                     updated_unix_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+                 WHERE conversation = ? AND id = ? AND delivery_state = 'Pending'
+                   AND child_state IN ('Completed', 'Failed', 'Cancelled')",
+                params![id, task],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// Explicitly dispose of an unresolved delivery without claiming consumption.

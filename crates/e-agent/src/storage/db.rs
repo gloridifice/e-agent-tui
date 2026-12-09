@@ -381,6 +381,7 @@ impl Database {
                 "active binding changed or already selected",
             ));
         }
+        super::tasks::retire_parent(&tx, id, expected.as_ref())?;
         let notice = activation_notice(&tx, id, expected.as_ref(), &target)?;
         let mark = append_record(
             &tx,

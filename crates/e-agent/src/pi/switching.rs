@@ -4,6 +4,10 @@ use e_agent::storage::{BindingId, NativeSession, Watermark};
 use e_runtime::{agent::AttachedSession, Binding, NativeContinuation};
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+#[path = "switching_tests.rs"]
+mod tests;
+
 pub(super) struct LaunchPlan {
     pub binding: Binding,
     pub backend: BackendId,
@@ -366,11 +370,6 @@ impl Conversation {
         Ok(())
     }
 
-    pub(super) async fn switch_barrier(&mut self, side_preparing: bool) -> anyhow::Result<()> {
-        self.task_switch_barrier().await?;
-        self.idle_source_barrier(side_preparing)
-    }
-
     pub(super) fn idle_source_barrier(&mut self, side_preparing: bool) -> anyhow::Result<()> {
         anyhow::ensure!(!self.native_children_unverified, "Cannot verify that native collaboration is settled. Keep this binding or use a separate /new conversation");
         anyhow::ensure!(
@@ -396,7 +395,7 @@ impl Conversation {
             && state.interaction.question.is_none() && state.shell.active.is_none()
             && self.first_admission.is_none()
             && !state.session.delegation.as_ref().is_some_and(|delegation| delegation.entries.iter().any(|task| task.status == e_runtime::agent::DelegatedStatus::Running)),
-            "Wait for current work, queues, approvals, shell and child tasks to settle before switching");
+            "Wait for current work, queues, approvals, shell and native child tasks to settle before switching");
         anyhow::ensure!(self.command_port.transcript().as_ref().is_some_and(|log| log.switch_ready()), "Native delivery is unsettled; close and inspect `e history pending <e-id>` if acceptance is uncertain");
         Ok(())
     }
@@ -559,7 +558,6 @@ impl Conversation {
             return Ok(());
         }
         if pending {
-            self.task_switch_barrier().await?;
             self.local().ensure_no_unsettled_input(
                 "Unsettled native delivery. Inspect `e history pending <e-id>` after closing; do not replay uncertain input",
             ).await?;
@@ -590,7 +588,7 @@ impl Conversation {
             return Ok(());
         }
         if same_backend && target != BackendId::Codex {
-            self.switch_barrier(side_preparing).await?;
+            self.idle_source_barrier(side_preparing)?;
             if let Some(route) = route {
                 self.command_port
                     .send_agent_request(AgentRequest::ModelSet {
@@ -616,10 +614,11 @@ impl Conversation {
             ),
             "Switch-away is not qualified for this backend; use a separate /new conversation"
         );
-        self.switch_barrier(side_preparing).await?;
+        self.idle_source_barrier(side_preparing)?;
         let mut plan = LaunchPlan::reserve(self, options, target, same_backend).await?;
         plan.route = route;
         self.candidate = Some(self.spawn(options, config, plan, None).await?);
+        self.delegation.drop_receiver();
         self.state
             .lock()
             .unwrap()
@@ -653,7 +652,8 @@ impl Conversation {
             }
             Ok(Some((log, notice))) => {
                 self.bridge = None;
-                self.delegation.drop_receiver();
+                self.delegation.retire_parent();
+                self.native_delivery = None;
                 if let Some(worker) = self.worker.take() {
                     retire(worker, cleanup);
                 }
@@ -675,7 +675,6 @@ impl Conversation {
                     state.session.session_id = None;
                     state.session.cost_usd = None;
                     state.session.delegation = None;
-                    state.session.clear_app_tasks();
                     let history = Arc::clone(&self.ports.history);
                     self.ports
                         .set_frontend(self.frontend, &mut state)
@@ -756,7 +755,7 @@ impl Conversation {
             )
             .map_err(anyhow::Error::msg)?;
         let context = self.prepare_context(&candidate.plan).await?;
-        self.switch_barrier(side_preparing).await?;
+        self.idle_source_barrier(side_preparing)?;
         anyhow::ensure!(
             self.active_plan
                 .as_ref()

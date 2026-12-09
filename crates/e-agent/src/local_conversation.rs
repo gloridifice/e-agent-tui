@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use e_agent::storage::{
-    Conversation, ConversationId, GitCheckout, LocalRecord, RecordContent, Store, TaskId,
+    AppTask, Conversation, ConversationId, GitCheckout, LocalRecord, RecordContent, Store, TaskId,
     Watermark, DEFAULT_CONVERSATION_TITLE,
 };
 
@@ -48,6 +48,25 @@ pub(crate) struct LocalConversation {
     before: Option<Watermark>,
     draft: Option<SavedComposer>,
     initial: Vec<LocalTranscriptEntry>,
+}
+
+fn task_line(task: &AppTask) -> String {
+    let mut line = format!(
+        "{} {} · {} / {}{}",
+        crate::delegation::label(&task.id, &task.target_agent),
+        task.id.as_str(),
+        task.child_state.as_str(),
+        task.delivery_state.as_str(),
+        if task.dismissed_unix_ms.is_some() {
+            " (dismissed)"
+        } else {
+            ""
+        },
+    );
+    if let Some(workspace) = &task.workspace {
+        line.push_str(&format!(" · {workspace}"));
+    }
+    line
 }
 
 impl LocalConversation {
@@ -299,27 +318,23 @@ impl LocalConversation {
                     return Ok("No application tasks (native Pi tasks are separate).".into());
                 }
                 let mut lines = vec!["Application tasks (native Pi tasks are separate):".into()];
-                for task in tasks {
-                    lines.push(format!(
-                        "{} {} · {} / {}{}",
-                        crate::delegation::label(&task.id, &task.target_agent),
-                        task.id.as_str(),
-                        task.child_state.as_str(),
-                        task.delivery_state.as_str(),
-                        if task.dismissed_unix_ms.is_some() {
-                            " (dismissed)"
-                        } else {
-                            ""
-                        }
-                    ));
-                    if let Some(workspace) = task.workspace {
-                        lines
-                            .last_mut()
-                            .expect("task line")
-                            .push_str(&format!(" · {workspace}"));
-                    }
-                }
+                lines.extend(tasks.iter().map(task_line));
                 Ok(lines.join("\n"))
+            }
+            AppTaskAction::Show(raw) => {
+                let lease = self
+                    .lease
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("No saved application tasks"))?;
+                let task = crate::delegation::lookup(lease, &raw).await?;
+                let mut details = task_line(&task);
+                if let Some(result) = task.result_summary {
+                    details.push_str(&format!("\nResult:\n{result}"));
+                }
+                if let Some(error) = task.error_reason {
+                    details.push_str(&format!("\nError:\n{error}"));
+                }
+                Ok(details)
             }
             AppTaskAction::Dismiss(raw) => {
                 let task = TaskId::parse(&raw)?;

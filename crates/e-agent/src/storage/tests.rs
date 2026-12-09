@@ -1,6 +1,137 @@
 use super::*;
 
 #[tokio::test]
+async fn delegated_history_survives_reopen_and_stays_out_of_resume_pages() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    #[cfg(unix)]
+    let root = dir.path().canonicalize()?;
+    #[cfg(not(unix))]
+    let root = dir.path().to_owned();
+    let state = root.join("state");
+    let store = Store::open(Some(state.clone())).await?;
+    let id = |n: usize| ConversationId::parse(&format!("{:032x}", u128::MAX - n as u128)).unwrap();
+    let parent_id = id(0);
+    let parent = store
+        .create(parent_id.clone(), root.clone(), "Parent".into())
+        .await?;
+    for n in 1..PAGE_SIZE {
+        store.create(id(n), root.clone(), "Regular".into()).await?;
+    }
+    let binding = BindingId::random()?;
+    parent
+        .add_binding(Binding {
+            id: binding.clone(),
+            agent_instance: "pi".into(),
+            compatibility: "test".into(),
+            native: None,
+        })
+        .await?;
+    parent
+        .activate(None, binding.clone(), RecordId::random()?)
+        .await?;
+    let task = TaskId::random()?;
+    let admission = || TaskAdmission {
+        id: task.clone(),
+        parent_binding: binding.clone(),
+        parent_epoch: 1,
+        parent_run: None,
+        target_agent: "pi".into(),
+        prompt_summary: "Brief".into(),
+        workspace: root.clone(),
+    };
+    let child = parent.queue_task(admission()).await?;
+    let child_id = child.id().clone();
+    assert_ne!(child_id, parent_id);
+    assert!(parent.queue_task(admission()).await.is_err());
+    assert_eq!(
+        parent.task(task.clone()).await?.unwrap().child_conversation,
+        Some(child_id.clone())
+    );
+    assert_eq!(
+        store
+            .request(|db| Ok(db
+                .sql
+                .query_row("SELECT count(*) FROM conversations", [], |r| r
+                    .get::<_, i64>(0))?))
+            .await?,
+        PAGE_SIZE as i64 + 1
+    );
+    parent
+        .transition_task_child(
+            task.clone(),
+            TaskChildState::Queued,
+            TaskChildState::Running,
+            None,
+            None,
+        )
+        .await?;
+    for n in 0..=PAGE_SIZE {
+        child
+            .append(RecordContent::Assistant {
+                text: n.to_string(),
+            })
+            .await?;
+    }
+    let page = parent.task_history(task.clone()).await?.unwrap();
+    assert!(page.next_after.is_some());
+    assert!(
+        matches!(&page.entries[0].1, LocalRecord::Captured(Record { content: RecordContent::Assistant { text }, .. }) if text == "1")
+    );
+    let through = store.delegated_watermark(child_id.clone()).await?.unwrap();
+    child
+        .append(RecordContent::Assistant {
+            text: "after snapshot".into(),
+        })
+        .await?;
+    let first = store
+        .delegated_records(child_id.clone(), through, Watermark::default())
+        .await?;
+    let rest = store
+        .delegated_records(child_id.clone(), through, first.next_after.unwrap())
+        .await?;
+    assert_eq!(rest.records.len(), 1);
+    assert!(
+        matches!(&rest.records[0].1.content, RecordContent::Assistant { text } if text == &PAGE_SIZE.to_string())
+    );
+    let listed = store.list(None).await?;
+    let recent = store.recent().await?;
+    let picker = store.recent_for_picker(&root, None).await?;
+    assert_eq!(
+        listed.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+        (0..PAGE_SIZE).rev().map(id).collect::<Vec<_>>()
+    );
+    assert_eq!(recent.len(), PAGE_SIZE);
+    assert!(recent.iter().all(|row| row.id != child_id));
+    assert_eq!(picker.len(), PAGE_SIZE);
+    assert!(picker.iter().all(|row| row.id != child_id));
+    assert!(matches!(
+        store.acquire(child_id.clone()).await,
+        Err(Error::Conflict(_))
+    ));
+    drop(child);
+    drop(parent);
+    drop(store);
+
+    let tasks = Store::inspect_tasks(Some(state.clone()), parent_id.clone(), None).await?;
+    assert_eq!(tasks[0].child_conversation.as_ref(), Some(&child_id));
+    let reopened = Store::open(Some(state)).await?;
+    let parent = reopened.acquire(parent_id.clone()).await?;
+    parent.recover_tasks().await?;
+    assert_eq!(
+        parent.task(task.clone()).await?.unwrap().child_state,
+        TaskChildState::Uncertain
+    );
+    let page = parent.task_history(task).await?.unwrap();
+    assert!(
+        matches!(&page.entries.last().unwrap().1, LocalRecord::Captured(Record { content: RecordContent::Assistant { text }, .. }) if text == "after snapshot")
+    );
+    drop(parent);
+    reopened.delete(parent_id).await?;
+    assert_eq!(reopened.delegated_watermark(child_id).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn empty_catalog_replaces_only_its_own_backend_after_reopen() -> Result<()> {
     use e_runtime::agent::{ModelDescriptor, ModelReasoning, ReasoningEffort};
 

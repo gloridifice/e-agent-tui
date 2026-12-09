@@ -191,6 +191,72 @@ fn history_content(fact: &TimelineFact) -> Option<RecordContent> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use e_runtime::agent::{ToolActivity, ToolCapability, ToolReference};
+    use serde_json::json;
+
+    #[test]
+    fn delegated_history_projects_only_safe_fields() {
+        let records: Vec<_> = [
+            TimelineFact::ToolCall(ToolActivity {
+                id: "raw-tool-id".into(),
+                capability: ToolCapability::Command,
+                label: "raw-label".into(),
+                summary: "raw-args".into(),
+                state: ActivityState::Running,
+                reference: Some(ToolReference::Text {
+                    text: "raw-tool-data".into(),
+                }),
+                items: vec![],
+                preview: None,
+            }),
+            TimelineFact::ToolResult {
+                activity_id: "raw-tool-id".into(),
+                output: "raw-output".into(),
+                state: ActivityState::Success,
+                output_truncated: false,
+                execution_metrics: None,
+                starts_thinking: false,
+                mutation_diff: None,
+                mutation_hunks: vec![],
+            },
+            TimelineFact::AssistantChunk {
+                text: "draft".into(),
+                reasoning: "hidden-draft".into(),
+                turn: None,
+                step: None,
+                usage: None,
+            },
+            TimelineFact::AssistantMessage {
+                text: "Final answer".into(),
+                reasoning: "hidden-final".into(),
+                content: vec![],
+                turn: None,
+                step: None,
+                usage: None,
+            },
+            TimelineFact::TurnEnd {
+                reason: Some("completed".into()),
+                error_message: Some("raw-error".into()),
+                error_code: None,
+            },
+        ]
+        .iter()
+        .filter_map(history_content)
+        .collect();
+        assert_eq!(
+            json!(records),
+            json!([
+                {"kind":"tool_summary", "tool":"native tool", "summary":"Started"},
+                {"kind":"tool_summary", "tool":"native tool", "summary":"Completed"},
+                {"kind":"assistant", "text":"Final answer"},
+            ])
+        );
+    }
+}
+
 fn settled(reason: Option<&str>, answer: String, timed_out: bool, phase: State) -> Outcome {
     match reason {
         Some("completed" | "end_turn" | "stop") => Outcome(State::Completed, Some(answer), None),

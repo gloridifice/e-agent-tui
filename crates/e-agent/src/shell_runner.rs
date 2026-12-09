@@ -1,4 +1,4 @@
-//! Adapter-owned noninteractive shell execution and process lifetime.
+//! Frontend-owned noninteractive shell execution and process lifetime.
 
 use e_tui::{
     display::DisplayId,

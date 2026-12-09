@@ -248,6 +248,10 @@ pub enum RuntimeEventKind {
     HostTool(HostToolRequest),
     /// Live native retry status for the owning turn, not a transcript event.
     Retrying(bool),
+    /// The current run demonstrated the native correlation required for steering.
+    SteeringAvailable,
+    /// The backend confirmed consumption of this operation in the enclosing run.
+    SteerConsumed(crate::agent::TimelineRecord),
     Error(RuntimeError),
 }
 

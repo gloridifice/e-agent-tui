@@ -20,7 +20,7 @@ The Pi frontend requires the official Pi runtime on `PATH`:
 npm install --global @earendil-works/pi-coding-agent
 ```
 
-The Pi runtime must expose `queue_update`, `clear_queue`, and prompt admission acknowledgments (the 0.85.0 RPC contract). ASAP cancellation uses Pi's whole backend queue clear; see [prompt queues](../specs/interaction-and-sessions.md#prompt-queues) for the interaction semantics.
+See [prompt queues](../specs/interaction-and-sessions.md#prompt-queues) for the controls currently exposed by the session service.
 
 ## Install with Cargo
 
@@ -32,9 +32,10 @@ See [DSH integration](dsh-integration.md) before changing or deploying the bridg
 
 ## Build and run
 
-The workspace default is `e-agent`. `cargo run` launches `e`; building the package produces both product binaries (`e` and `e-server`, with `.exe` on Windows).
+The workspace default is `e-agent`. Build both product binaries (`e` and `e-server`, with `.exe` on Windows) before using `cargo run`; that command alone only builds `e`. Interactive startup requires the compatible sibling server or an already-running compatible service.
 
 ```powershell
+cargo build -p e-agent --bins
 cargo run                 # Pi by default
 cargo run -- --agent dsh
 cargo build --release -p e-agent --bins
@@ -46,23 +47,11 @@ cargo build --release --no-default-features # omit GPU highlighting; keep gramma
 
 Use `e history list` to find application history IDs, `e history read <id>` to read captured records, `e history index <id>` to publish a bounded local index with readable records, and `e history pending <id>` to inspect unresolved delivery metadata. `e history guidance <id>` prints optional reference instructions for manual use with an agent that already has access to the index and its parts. Supply the same `--state-dir <absolute path>` prefix used when starting the application, if any. These commands do not read a native session, change permissions, or submit model work.
 
-In the TUI, use `/resume` to search recent e conversations in the focused pane's workspace and its Git worktrees, and reopen one in that pane. From the shell, use `e resume` to list recent conversations and `e resume <e-id>` (also `--resume` or `-r`) to reopen one in its saved workspace. This restores only application data; a native session ID or file is not accepted. New and reopened panes do not start a backend until an eligible send. Use `e --help` for launch options and application maintenance commands.
+In the TUI, use `/resume` to search recent e conversations in the current workspace and its Git worktrees, and subscribe to the selected conversation. From the shell, use `e resume` to list recent conversations and `e resume <e-id>` (also `--resume` or `-r`) to reopen one in its saved workspace. This restores only application data; a native session ID or file is not accepted. New and reopened panes do not start a backend until an eligible send. Use `e --help` for launch options and application maintenance commands.
 
 ## Pi workflows
 
-### Authentication
-
-Use `/login [provider]` for native API-key, OAuth, browser, device-code, and multi-step setup, and `/logout` to remove a stored credential. Authentication uses Pi's public SDK and native credential store, not frontend configuration.
-
-Provider discovery uses Pi's SDK service catalog, including providers registered by Pi AI, `models.json`, and user extension factories. Providers registered only later inside the live conversation process, or by Pi built-in extension factories unavailable through the public SDK, are not listed. See [authentication pages](../specs/interaction-and-sessions.md#authentication-pages) for admission, cancellation, and secret handling.
-
-### Fork, clone, and resume
-
-Use `/fork` to branch before a selected earlier user message and restore its text to the composer, or `/clone` to duplicate the current branch with an empty composer. Both accept an optional message sent only after the replacement session is ready. These operations affect native conversation history, not workspace files or Git branches. Reopening a local e conversation does not fork or clone its native history; see [session lifecycle](../specs/interaction-and-sessions.md#session-lifecycle).
-
-### Herdr status
-
-Inside a Herdr pane, `e` in Pi mode reports idle, working, and waiting-for-input states under the existing `pie` status source without a Pi plugin. Herdr decides whether a completed result is idle or unseen/done. Reporting is best-effort and does not restore sessions after a Herdr server restart. Resume explicitly with the CLI options above; `e` prints a recovery command on exit for the saved session. See [Herdr status reporting](../specs/runtime-and-adapters.md#herdr-status-reporting).
+Configure credentials in native Pi before using them from `e`. Reopening an e conversation is not a native fork or clone. See [interactive availability](../specs/interaction-and-sessions.md#interactive-availability) for the controls not exposed by the service.
 
 ## Dependencies
 

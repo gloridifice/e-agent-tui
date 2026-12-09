@@ -1,13 +1,13 @@
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use anyhow::{bail, ensure, Context, Result};
-use e_tui::file_opener::{Editor, FileOpenerConfig, Handler, Variable};
+use e_tui::file_opener::{FileOpenerConfig, Handler, Variable};
 use tokio::sync::mpsc;
 use url::Url;
 
@@ -17,40 +17,20 @@ pub(crate) fn run_pane_helper() -> Result<()> {
     panes::run_pane_helper()
 }
 
-pub(crate) struct LocalFile {
+struct LocalFile {
     path: PathBuf,
     cwd: PathBuf,
 }
 
-pub(crate) enum Request {
-    Open {
-        destination: Arc<str>,
-        cwd: PathBuf,
-        config: FileOpenerConfig,
-    },
-    Choose {
-        file: LocalFile,
-        editor: Editor,
-        config_path: PathBuf,
-    },
-    Count,
-    Close,
-}
-
-pub(crate) enum Opened {
-    Done,
-    ChooseEditor(LocalFile),
-}
-
-pub(crate) struct Completion {
-    pub result: Result<Opened>,
-    pub saved: Option<FileOpenerConfig>,
-    pub count: usize,
+pub(crate) struct Request {
+    pub destination: Arc<str>,
+    pub cwd: PathBuf,
+    pub config: FileOpenerConfig,
 }
 
 pub(crate) struct Worker {
     tx: mpsc::Sender<Request>,
-    rx: mpsc::Receiver<Completion>,
+    rx: mpsc::Receiver<Result<()>>,
     _warm_owner: Option<panes::WarmOwner>,
 }
 
@@ -77,13 +57,15 @@ impl Worker {
                     if completed.is_closed() {
                         break;
                     }
-                    let (result, saved) = execute(request, &mut panes);
-                    let completion = Completion {
-                        result,
-                        saved,
-                        count: panes.count(),
-                    };
-                    if completed.blocking_send(completion).is_err() {
+                    let Request {
+                        destination,
+                        cwd,
+                        config,
+                    } = request;
+                    if completed
+                        .blocking_send(open(&destination, &cwd, &config, &mut panes))
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -99,43 +81,9 @@ impl Worker {
         self.tx.try_send(request).is_ok()
     }
 
-    pub async fn next(&mut self) -> Option<Completion> {
+    pub async fn next(&mut self) -> Option<Result<()>> {
         self.rx.recv().await
     }
-}
-
-fn execute(
-    request: Request,
-    panes: &mut panes::PaneEngine,
-) -> (Result<Opened>, Option<FileOpenerConfig>) {
-    let result = match request {
-        Request::Count => Ok(Opened::Done),
-        Request::Close => panes.close_owned().map(|()| Opened::Done),
-        Request::Open {
-            destination,
-            cwd,
-            config,
-        } => open(&destination, &cwd, &config, panes),
-        Request::Choose {
-            file,
-            editor,
-            config_path,
-        } => {
-            match file
-                .verify()
-                .and_then(|_| save_editor(&config_path, editor))
-            {
-                Ok(saved) => {
-                    let routes = saved.routes().expect("saved editor config is validated");
-                    let result = launch(&routes.handlers[editor.id()], editor.id(), &file, panes)
-                        .map(|()| Opened::Done);
-                    return (result, Some(saved));
-                }
-                Err(error) => Err(error),
-            }
-        }
-    };
-    (result, None)
 }
 
 enum Target {
@@ -278,16 +226,13 @@ fn open(
     cwd: &Path,
     config: &FileOpenerConfig,
     panes: &mut panes::PaneEngine,
-) -> Result<Opened> {
+) -> Result<()> {
     let routes = config
         .routes()
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     ensure!(routes.enabled, "File opener is disabled");
     let file = match target(destination, cwd)? {
-        Target::Web(url) => {
-            open_system(url.as_str().as_ref())?;
-            return Ok(Opened::Done);
-        }
+        Target::Web(url) => return open_system(url.as_str().as_ref()),
         Target::Local(file) => file,
     };
     let metadata = file.verify()?;
@@ -306,15 +251,14 @@ fn open(
         );
         if inside_herdr() && is_text(&file.path)? {
             let Some(editor) = routes.preferred_editor else {
-                return Ok(Opened::ChooseEditor(file));
+                bail!("Set file_opener.preferred_editor in config.toml, /reload, then reopen the link");
             };
             editor.id()
         } else {
             routes.default.as_str()
         }
     };
-    launch(&routes.handlers[id], id, &file, panes)?;
-    Ok(Opened::Done)
+    launch(&routes.handlers[id], id, &file, panes)
 }
 
 pub(crate) fn inside_herdr() -> bool {
@@ -611,44 +555,4 @@ fn open_system(target: &std::ffi::OsStr) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-}
-
-pub(crate) static CONFIG_WRITE: Mutex<()> = Mutex::new(());
-
-fn save_editor(path: &Path, editor: Editor) -> Result<FileOpenerConfig> {
-    let _guard = CONFIG_WRITE.lock().unwrap();
-    let source = match fs::read_to_string(path) {
-        Ok(source) => source,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error).context("Read shared frontend config"),
-    };
-    let mut document = source
-        .parse::<toml_edit::DocumentMut>()
-        .context("Parse shared frontend config")?;
-    let opener = document
-        .entry("file_opener")
-        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
-    let opener = opener
-        .as_table_like_mut()
-        .context("file_opener is not a table")?;
-    opener.insert("preferred_editor", toml_edit::value(editor.id()));
-    let patched = document.to_string();
-    let validated = e_tui::Config::from_user_toml(&patched)
-        .map_err(anyhow::Error::msg)
-        .context("Validate shared frontend config")?;
-    ensure!(
-        validated
-            .file_opener
-            .routes()
-            .is_ok_and(|routes| routes.enabled && routes.preferred_editor == Some(editor)),
-        "The selected editor is disabled or invalid in the current shared config"
-    );
-    let directory = path.parent().context("Invalid frontend config path")?;
-    fs::create_dir_all(directory).context("Create frontend config directory")?;
-    let mut temp =
-        tempfile::NamedTempFile::new_in(directory).context("Create temporary frontend config")?;
-    temp.write_all(patched.as_bytes())
-        .context("Write editor preference")?;
-    temp.persist(path).context("Save editor preference")?;
-    Ok(validated.file_opener)
 }

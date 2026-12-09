@@ -1,7 +1,5 @@
 use e_agent::storage::{self, ConversationId, Store};
 
-pub(crate) use e_server::live_transcript::{ContextReference, LiveTranscript};
-
 pub(crate) async fn list(store: &Store, after: Option<ConversationId>) -> anyhow::Result<()> {
     for info in store.list(after).await? {
         println!("{}\t{}", info.id.as_str(), info.title);

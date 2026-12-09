@@ -58,7 +58,7 @@ async fn probe(options: &PiLaunchOptions) -> Result<Vec<ModelProvider>, RuntimeE
         }
         _ => return Err(unsupported()),
     };
-    let mut child = crate::background_process::async_command(node)
+    let mut child = e_runtime::background_process::async_command(node)
         .args(["--max-old-space-size=128", "--experimental-import-meta-resolve", "--input-type=module", "-e", HELPER, "--", kind])
         .arg(entry)
         .current_dir(&options.cwd)

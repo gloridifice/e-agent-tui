@@ -470,6 +470,41 @@ pub async fn route_auth_action(
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn auth_refresh_control_uses_correlated_json_arguments() {
+        let (rpc, mut commands) = mpsc::channel(1);
+        let mut pending = VecDeque::new();
+        route_auth_action(
+            AuthAction::RefreshRuntime {
+                flow_id: "flow-1".into(),
+                provider: "provider with spaces".into(),
+            },
+            &rpc,
+            &mut pending,
+        )
+        .await
+        .unwrap();
+        let RpcCommand::Prompt { message, .. } = commands.recv().await.unwrap() else {
+            panic!("expected refresh prompt")
+        };
+        let payload = message
+            .strip_prefix(&format!("/{AUTH_REFRESH_COMMAND} "))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(payload).unwrap(),
+            serde_json::json!({
+                "flowId": "flow-1",
+                "provider": "provider with spaces",
+            })
+        );
+        assert!(pending.is_empty());
+    }
+}
+
 struct WorkerInbox {
     switch_idle: watch::Sender<bool>,
     requests: mpsc::Receiver<CommandEnvelope>,

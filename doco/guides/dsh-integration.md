@@ -46,7 +46,7 @@ Keep `tools/mount-bridge.ps1` compatible with Windows PowerShell 5.1. PowerShell
 
 ## Setup readiness
 
-Successful setup is recorded at `%DSH_HOME%\profiles\e\.dshe-setup.json`. The record identifies the setup schema, profile, embedded bridge digest, and wire protocol. On the first eligible send, `e` checks that the record matches the executable and that the required profile structure exists before acquiring the service. Opening and closing a detached DSH pane does not check the setup or start DSH.
+Successful setup is recorded at `%DSH_HOME%\profiles\e\.dshe-setup.json`. The record identifies the setup schema, profile, embedded bridge digest, and wire protocol. On the first eligible send, `e-server` checks that the record matches the executable and that the required profile structure exists before acquiring DSH. Opening and closing a detached DSH pane does not check the setup or start DSH.
 
 A missing, outdated, malformed, or structurally damaged setup is repaired by rerunning:
 
@@ -58,7 +58,9 @@ Then restart DSH. Do not hand-edit the setup record.
 
 ## Shared sessions
 
-The [shared DSH route](../specs/interaction-and-sessions.md#session-lifecycle) uses the same deployed profile and readiness check, run by `e-server`. Set `DSH_HOME` and any `DSH_PERMISSION_MODE` override before starting the service; a frontend joining a running service does not replace its environment. Closing a frontend does not stop the server's DSH connection. With the current host, use `EAGENT_SHARED_SESSION=0` to start a legacy in-process DSH session if you need multiple prompts. The shared route can confirm inbox admission but cannot prove that the exact operation has settled.
+Interactive DSH runs through `e-server`; there is no in-process fallback. Set `DSH_HOME` and any `DSH_PERMISSION_MODE` override before starting the service. A frontend joining a running service does not replace its environment. `e dsh setup` and `e dsh clean` do not require `e-server`.
+
+With the current host, DSH can confirm inbox admission but not settlement of that exact input. `e-server` therefore does not send a second prompt or replay the first in that binding. The [session contract](../specs/interaction-and-sessions.md#session-lifecycle) describes what remains available on reattach and after worker retirement.
 
 ## Upgrade verification
 

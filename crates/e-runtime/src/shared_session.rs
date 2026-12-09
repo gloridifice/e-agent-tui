@@ -114,6 +114,9 @@ pub enum Action {
     QueueAfterTurn {
         text: String,
     },
+    Steer {
+        text: String,
+    },
     CancelQueuedPrompt,
     Interrupt,
     DelegateCodex {
@@ -208,6 +211,8 @@ pub enum ServerMessage {
         control: Control,
         binding: Option<Binding>,
         before: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_discovery_us: Option<u64>,
     },
     Update {
         sequence: u64,
@@ -221,6 +226,9 @@ pub enum ServerMessage {
     },
     SnapshotPromptQueue {
         prompts: Vec<String>,
+    },
+    SnapshotSteering {
+        text: String,
     },
     History {
         before: Option<u64>,
@@ -276,6 +284,7 @@ pub enum Update {
         first_line: String,
     },
     PromptQueue(Vec<String>),
+    Steering(Option<String>),
     Notice(String),
     Failure(String),
 }

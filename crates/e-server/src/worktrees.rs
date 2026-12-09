@@ -215,7 +215,7 @@ async fn list(common_dir: &Path) -> anyhow::Result<Vec<Worktree>> {
 }
 
 async fn git<const N: usize>(args: [&std::ffi::OsStr; N]) -> anyhow::Result<Option<String>> {
-    let mut command = crate::background_process::async_command("git");
+    let mut command = e_runtime::background_process::async_command("git");
     // Resolve the saved checkout, not a repository or index inherited from the caller.
     command
         .args(args)

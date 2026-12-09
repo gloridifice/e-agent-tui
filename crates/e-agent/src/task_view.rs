@@ -3,7 +3,7 @@ use e_agent::storage::{AppTask, LocalRecord, TaskDetails};
 fn line(task: &AppTask) -> String {
     let mut line = format!(
         "{} {} · {} / {}{}",
-        crate::delegation::label(&task.id, &task.target_agent),
+        e_server::delegation::label(&task.id, &task.target_agent),
         task.id.as_str(),
         task.child_state.as_str(),
         task.delivery_state.as_str(),

@@ -34,7 +34,7 @@ use crate::{
     worktrees,
 };
 
-use super::{activation, dsh, measure, pi, presence, Command, Wire};
+use super::{activation, dsh, lifecycle, measure, pi, presence, Command, Wire};
 
 mod routes;
 mod snapshot;
@@ -74,6 +74,12 @@ struct PendingPrompt {
     operation: Option<OperationId>,
 }
 
+struct PendingSteer {
+    request: (u64, u64),
+    operation: OperationId,
+    text: String,
+}
+
 struct Actor {
     store: Store,
     id: ConversationId,
@@ -96,11 +102,14 @@ struct Actor {
     seed_draft: Option<String>,
     initial_history: Wire,
     initial_before: Option<Watermark>,
+    worktree_discovery_us: Option<u64>,
     worker: Option<RuntimeHandle>,
     switching: Option<routes::Switching>,
     native_children_unverified: bool,
     starting: Option<Starting>,
     prompt: Option<PendingPrompt>,
+    steer: Option<PendingSteer>,
+    steering_available: bool,
     queue: PendingPromptQueue,
     pi_idle: Option<watch::Receiver<bool>>,
     log: Option<LiveTranscript>,
@@ -122,15 +131,27 @@ struct Actor {
     tasks: Tasks,
 }
 
+enum Event {
+    Deadline,
+    SwitchDeadline,
+    Candidate(Option<RuntimeEvent>),
+    Command(Option<Command>),
+    Bridge(Binding, crate::delegation::Request),
+    Task(crate::delegation::Progress),
+    PiIdle,
+    Native(Option<RuntimeEvent>),
+}
+
 pub(super) async fn run(
     store: Store,
     id: ConversationId,
     instance: u64,
     new: Option<activation::New>,
     mut commands: mpsc::Receiver<Command>,
-    mut stop: watch::Receiver<bool>,
     presence: presence::Publisher,
+    activity: lifecycle::Activity,
 ) {
+    let mut stop = activity.stop_signal();
     let mut actor = match Actor::open(store, id, instance, new).await {
         Ok(actor) => actor,
         Err(error) => {
@@ -174,41 +195,76 @@ pub(super) async fn run(
             .delivery
             .as_ref()
             .map(|delivery| delivery.deadline);
-        tokio::select! {
+        // Sample the Pi watch version before evaluating the actor's idle fence.
+        let pi_fence = actor.pi_idle.clone().map(|mut fence| {
+            fence.borrow_and_update();
+            fence
+        });
+        let idle = actor.shutdown_idle();
+        activity.report(idle, pi_fence.filter(|_| idle));
+        let event = tokio::select! {
             _ = async { let _ = stop.wait_for(|stop| *stop).await; } => break,
-            _ = until(deadline) => {
-                if detached_deadline.is_some() { break; }
-                actor.retire("Timed out waiting for native readiness; nothing was sent").await;
+            _ = until(deadline) => Event::Deadline,
+            _ = until(switch_deadline) => Event::SwitchDeadline,
+            event = routes::receive(&mut actor.switching) => Event::Candidate(event),
+            command = commands.recv() => Event::Command(command),
+            (binding, request) = tasks::receive(&mut actor.tasks.bridge) => Event::Bridge(binding, request),
+            progress = actor.tasks.coordinator.next(delivery_deadline) => Event::Task(progress),
+            _ = idle_changed(&mut actor.pi_idle) => Event::PiIdle,
+            event = receive(&mut actor.worker) => Event::Native(event),
+        };
+        if !activity.begin() {
+            break;
+        }
+        match event {
+            Event::Deadline if detached_deadline.is_some() => break,
+            Event::Deadline => {
+                actor
+                    .retire("Timed out waiting for native readiness; nothing was sent")
+                    .await
             }
-            _ = until(switch_deadline) => actor.cancel_switch("Native route confirmation timed out"),
-            event = routes::receive(&mut actor.switching) => {
-                actor.candidate_event(event).await;
-            }
-            command = commands.recv() => match command {
-                Some(Command::Join { client, cursor, out, reply }) => {
-                    let joined = actor.join(client, cursor, out).await.map_err(|err| err.to_string());
-                    let failed = joined.is_err();
-                    if reply.send(joined).is_err() || failed { actor.leave(client); }
+            Event::SwitchDeadline => actor.cancel_switch("Native route confirmation timed out"),
+            Event::Candidate(event) => actor.candidate_event(event).await,
+            Event::Command(Some(Command::Join {
+                client,
+                cursor,
+                out,
+                reply,
+            })) => {
+                let joined = actor
+                    .join(client, cursor, out)
+                    .await
+                    .map_err(|err| err.to_string());
+                let failed = joined.is_err();
+                if reply.send(joined).is_err() || failed {
+                    actor.leave(client);
                 }
-                Some(Command::Leave { client }) => actor.leave(client),
-                Some(Command::Message { client, message }) => actor.message(client, message).await,
-                None => break,
-            },
-            (binding, request) = tasks::receive(&mut actor.tasks.bridge) => {
-                actor.bridge_request(binding, request).await;
             }
-            progress = actor.tasks.coordinator.next(delivery_deadline) => {
+            Event::Command(Some(Command::Leave { client, attachment })) => {
+                actor.leave(client);
+                drop(attachment);
+            }
+            Event::Command(Some(Command::Message { client, message })) => {
+                actor.message(client, message).await
+            }
+            Event::Command(None) => break,
+            Event::Bridge(binding, request) => actor.bridge_request(binding, request).await,
+            Event::Task(progress) => {
                 if let Err(error) = actor.task_progress(progress).await {
                     actor.retire(&error.to_string()).await;
                 }
             }
-            _ = idle_changed(&mut actor.pi_idle) => {},
-            event = receive(&mut actor.worker) => match event {
-                Some(event) => {
-                    if let Err(error) = actor.native(event).await { actor.retire(&error.to_string()).await; }
+            Event::PiIdle => (),
+            Event::Native(Some(event)) => {
+                if let Err(error) = actor.native(event).await {
+                    actor.retire(&error.to_string()).await;
                 }
-                None => actor.retire("Native worker disconnected; unsettled input will not be replayed").await,
-            },
+            }
+            Event::Native(None) => {
+                actor
+                    .retire("Native worker disconnected; unsettled input will not be replayed")
+                    .await
+            }
         }
         if actor
             .switching
@@ -269,6 +325,16 @@ async fn idle_changed(idle: &mut Option<watch::Receiver<bool>>) {
     std::future::pending().await
 }
 
+async fn discover_worktree(
+    cwd: &std::path::Path,
+    timing: &mut Option<u64>,
+) -> anyhow::Result<Option<GitCheckout>> {
+    let start = Instant::now();
+    let checkout = worktrees::discover(cwd).await?;
+    *timing = Some(start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+    Ok(checkout)
+}
+
 fn validate_prompt(text: &str) -> anyhow::Result<()> {
     ensure!(
         !text.trim().is_empty()
@@ -288,6 +354,7 @@ impl Actor {
     ) -> anyhow::Result<Self> {
         let mut owned_scratch = None;
         let mut pi_approval = None;
+        let mut worktree_discovery_us = None;
         let (
             lease,
             backend,
@@ -319,7 +386,7 @@ impl Actor {
                 if owned_scratch.is_some() || store.is_scratch_workspace(cwd.clone()).await? {
                     None
                 } else {
-                    worktrees::discover(&cwd).await?
+                    discover_worktree(&cwd, &mut worktree_discovery_us).await?
                 };
             (
                 None,
@@ -374,7 +441,9 @@ impl Actor {
             if info.checkout.is_none()
                 && !store.is_scratch_workspace(info.workspace.clone()).await?
             {
-                if let Some(checkout) = worktrees::discover(&info.workspace).await? {
+                if let Some(checkout) =
+                    discover_worktree(&info.workspace, &mut worktree_discovery_us).await?
+                {
                     lease.remember_project(&checkout).await?;
                     info.checkout = Some(checkout);
                 }
@@ -415,11 +484,14 @@ impl Actor {
             seed_draft,
             initial_history,
             initial_before,
+            worktree_discovery_us,
             worker: None,
             switching: None,
             native_children_unverified: false,
             starting: None,
             prompt: None,
+            steer: None,
+            steering_available: false,
             queue: PendingPromptQueue::default(),
             pi_idle: None,
             log: None,
@@ -514,6 +586,13 @@ impl Actor {
                 measure(&queue)?;
                 state.push(Arc::new(queue));
             }
+            if let Some(steer) = &self.steer {
+                let pending = ServerMessage::SnapshotSteering {
+                    text: steer.text.clone(),
+                };
+                measure(&pending)?;
+                state.push(Arc::new(pending));
+            }
             let mode = AttachMode::Snapshot {
                 durable_through: durable.sequence(),
                 state_events: state.len(),
@@ -539,6 +618,7 @@ impl Actor {
             control,
             binding,
             before: before.map(Watermark::sequence),
+            worktree_discovery_us: self.worktree_discovery_us.take(),
         };
         measure(&attached)?;
         initial.insert(0, Arc::new(attached));
@@ -666,7 +746,9 @@ impl Actor {
                 binding,
                 action,
             } => {
-                let prompt = matches!(action, Action::Prompt { .. });
+                let compaction =
+                    self.supports_queue() && self.binding().is_some() && self.live.compacting();
+                let prompt = matches!(action, Action::Prompt { .. }) && !compaction;
                 let result = async {
                     self.fence(client, id, generation)?;
                     ensure!(
@@ -695,6 +777,12 @@ impl Actor {
                             self.switch_workspace(&selector).await?;
                             Ok(None)
                         }
+                        Action::Prompt { text } | Action::Steer { text } if compaction => {
+                            self.act(Action::QueueAfterTurn { text }).await
+                        }
+                        Action::Steer { text } => {
+                            self.start_steer(client, id, text).await.map(Some)
+                        }
                         action => self.act(action).await,
                     }
                 }
@@ -710,7 +798,11 @@ impl Actor {
                         if self
                             .switching
                             .as_ref()
-                            .is_some_and(|switching| switching.request == (client, id)) => {}
+                            .is_some_and(|switching| switching.request == (client, id))
+                            || self
+                                .steer
+                                .as_ref()
+                                .is_some_and(|steer| steer.request == (client, id)) => {}
                     result => self.reply(client, id, result.err().map(|error| error.to_string())),
                 }
             }
@@ -816,12 +908,58 @@ impl Actor {
         Ok(())
     }
 
+    async fn start_steer(
+        &mut self,
+        client: u64,
+        id: u64,
+        text: String,
+    ) -> anyhow::Result<OperationId> {
+        validate_prompt(&text)?;
+        self.require_no_local_shell()?;
+        ensure!(
+            self.backend == BackendId::Codex,
+            "{} cannot confirm native steering consumption in shared sessions",
+            self.backend.name()
+        );
+        ensure!(
+            self.steer.is_none(),
+            "Wait for the outstanding Codex steer to be consumed"
+        );
+        ensure!(
+            self.steering_available && self.status == AgentStatus::Running
+                && self.prompt.is_none() && self.approval.is_none() && self.question.is_none()
+                && self.tasks.delivery.is_none() && !self.tasks.coordinator.awaiting_receipt(),
+            "Codex steering requires an active turn with confirmed native input identity and no pending decision"
+        );
+        let operation = self
+            .dispatch(AgentRequest::Steer {
+                prompt: PromptInput::text(text.clone()),
+            })
+            .await?;
+        self.steer = Some(PendingSteer {
+            request: (client, id),
+            operation,
+            text: text.clone(),
+        });
+        self.broadcast(Update::Steering(Some(text)))?;
+        Ok(operation)
+    }
+
+    fn finish_steer(&mut self, error: Option<String>) -> anyhow::Result<()> {
+        if let Some(pending) = self.steer.take() {
+            self.broadcast(Update::Steering(None))?;
+            self.reply(pending.request.0, pending.request.1, error);
+        }
+        Ok(())
+    }
+
     fn supports_queue(&self) -> bool {
         matches!(self.backend, BackendId::Pi | BackendId::Codex)
     }
 
     fn verified_idle(&self) -> bool {
         self.status == AgentStatus::Idle
+            && self.steer.is_none()
             && !self.live.compacting()
             && self.prompt.is_none()
             && self.approval.is_none()
@@ -832,6 +970,18 @@ impl Actor {
                     .pi_idle
                     .as_ref()
                     .is_some_and(|idle| idle.has_changed().is_ok() && *idle.borrow()))
+    }
+
+    fn shutdown_idle(&self) -> bool {
+        self.starting.is_none()
+            && self.switching.is_none()
+            && self.local_shell.is_none()
+            && !self.tasks.coordinator.has_live_children()
+            && if self.worker.is_some() {
+                self.settled_binding().is_ok()
+            } else {
+                self.queue.is_empty()
+            }
     }
 
     fn queued_text(&self) -> Vec<String> {
@@ -991,6 +1141,7 @@ impl Actor {
                 | Action::CancelQuestions { .. } => self.backend != BackendId::Antigravity,
                 Action::AnswerConfirmation { .. } => self.backend == BackendId::Pi,
                 Action::Prompt { .. } | Action::Interrupt | Action::DismissTask { .. } => true,
+                Action::Steer { .. } => unreachable!("handled by the session owner"),
                 Action::AcquireLocalShell
                 | Action::SelectRoute { .. }
                 | Action::SwitchWorkspace { .. } => {
@@ -1005,6 +1156,7 @@ impl Actor {
         );
         let request = match action {
             Action::AcquireLocalShell
+            | Action::Steer { .. }
             | Action::SwitchWorkspace { .. }
             | Action::SelectRoute { .. } => {
                 unreachable!("handled by the session owner")
@@ -1025,6 +1177,10 @@ impl Actor {
                 return Ok(None);
             }
             Action::CancelQueuedPrompt => {
+                ensure!(
+                    self.steer.is_none(),
+                    "Codex cannot clear a native steer; wait for consumption"
+                );
                 ensure!(
                     self.queue.cancel_latest().is_some(),
                     "No cancellable queued prompt"
@@ -1106,6 +1262,10 @@ impl Actor {
                 }
             }
             Action::Interrupt => {
+                ensure!(
+                    self.steer.is_none(),
+                    "Wait for outstanding steering before interrupting"
+                );
                 ensure!(
                     self.queue.is_empty(),
                     "Cancel queued prompts before interrupting"
@@ -1338,6 +1498,8 @@ impl Actor {
         if self.backend == BackendId::Dsh && is_input {
             log.prepare_shared_dsh(operation, &mut request, !self.dsh_admission)
                 .await?;
+        } else if let AgentRequest::Steer { prompt } = &request {
+            log.prepare_steer(operation, prompt).await?;
         } else {
             log.before_send(operation, &mut request, Vec::new()).await?;
         }
@@ -1482,6 +1644,30 @@ impl Actor {
         }
         let operation = event.operation;
         match event.kind {
+            RuntimeEventKind::SteeringAvailable => {
+                ensure!(
+                    self.backend == BackendId::Codex
+                        && self.log.as_ref().is_some_and(|log| log.owns(operation)),
+                    "Unexpected native steering capability"
+                );
+                self.steering_available = true;
+            }
+            RuntimeEventKind::SteerConsumed(record) => {
+                let steer = self
+                    .steer
+                    .as_ref()
+                    .filter(|steer| Some(steer.operation) == operation)
+                    .context("Unexpected native steering consumption")?;
+                self.log
+                    .as_mut()
+                    .context("No steering transcript")?
+                    .consume_steer(steer.operation)
+                    .await?;
+                self.broadcast(Update::Agent(AgentEvent::Timeline(TimelineEvent::Append(
+                    record,
+                ))))?;
+                self.finish_steer(None)?;
+            }
             RuntimeEventKind::Agent(mut event) => {
                 let is_pi = self.backend == BackendId::Pi;
                 if self.backend == BackendId::Dsh {
@@ -1529,7 +1715,10 @@ impl Actor {
                         TimelineEvent::Snapshot { .. } | TimelineEvent::History { .. },
                     ) => anyhow::bail!("Unexpected native attachment or history replacement"),
                     AgentEvent::Session(SessionEvent::Status(status)) => {
-                        self.status = status.clone()
+                        self.status = status.clone();
+                        if *status == AgentStatus::Idle {
+                            self.steering_available = false;
+                        }
                     }
                     AgentEvent::Catalog(CatalogEvent::Models { current, .. }) => {
                         self.model.clone_from(current)
@@ -1677,6 +1866,25 @@ impl Actor {
                 }
             }
             RuntimeEventKind::Error(error) => {
+                if self
+                    .steer
+                    .as_ref()
+                    .is_some_and(|steer| Some(steer.operation) == operation)
+                {
+                    if self
+                        .log
+                        .as_mut()
+                        .context("No steering transcript")?
+                        .rejection(operation, error.kind)
+                        .await?
+                        .is_some()
+                    {
+                        self.steering_available = false;
+                        return self
+                            .finish_steer(Some(format!("Codex rejected steering: {error}")));
+                    }
+                    return Err(error.into());
+                }
                 if self.backend == BackendId::Dsh
                     && error.kind == RuntimeErrorKind::Uncertain
                     && self.owns_prompt(operation)
@@ -1732,6 +1940,7 @@ impl Actor {
 
     async fn stop_worker(&mut self) {
         self.tasks.bridge = None;
+        self.steering_available = false;
         self.starting = None;
         self.pi_idle = None;
         if let Some(mut worker) = self.worker.take() {
@@ -1750,6 +1959,9 @@ impl Actor {
             };
             let _ = self.finish_prompt(Some(message));
         }
+        let _ = self.finish_steer(Some(format!(
+            "Steering consumption is unknown; it was not retried: {error}"
+        )));
         let message = if self.backend == BackendId::Dsh
             && self.log.as_ref().is_some_and(|log| !log.switch_ready())
         {

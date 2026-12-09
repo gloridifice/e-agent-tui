@@ -21,6 +21,8 @@ pub struct LiveTranscript {
     session: String,
     backend: BackendId,
     native_input: Option<Input>,
+    pending_steer: Option<SteeringInput>,
+    consumed_steers: Vec<storage::OperationId>,
     dsh_observation: Option<DshObservation>,
     context: Option<ContextReference>,
     pi_inputs: VecDeque<String>,
@@ -39,6 +41,13 @@ enum DshCapture {
     BeforeEcho(String),
     AfterEcho,
     Finished,
+}
+
+struct SteeringInput {
+    op: OperationId,
+    delivery: storage::OperationId,
+    run: RunId,
+    text: String,
 }
 
 struct Input {
@@ -156,6 +165,8 @@ impl LiveTranscript {
             session: attached.id.clone(),
             backend,
             native_input: None,
+            pending_steer: None,
+            consumed_steers: Vec::new(),
             dsh_observation: None,
             context,
             pi_inputs: VecDeque::new(),
@@ -192,6 +203,8 @@ impl LiveTranscript {
     pub fn switch_ready(&self) -> bool {
         !self.failed
             && self.native_input.is_none()
+            && self.pending_steer.is_none()
+            && self.consumed_steers.is_empty()
             && self.pi_inputs.is_empty()
             && self.pi_run.is_none()
     }
@@ -284,6 +297,71 @@ impl LiveTranscript {
                 .map(String::from));
         }
         Ok(None)
+    }
+
+    pub(crate) async fn prepare_steer(
+        &mut self,
+        op: OperationId,
+        prompt: &e_runtime::PromptInput,
+    ) -> storage::Result<()> {
+        if self.failed
+            || self.backend != BackendId::Codex
+            || !self.admitted()
+            || self.pending_steer.is_some()
+            || self.consumed_steers.len() >= 32
+        {
+            return Err(storage::Error::Conflict(
+                "No steering slot on the admitted turn",
+            ));
+        }
+        let input = SteeringInput {
+            op,
+            delivery: storage::OperationId::random()?,
+            run: RunId::random()?,
+            text: prompt
+                .plain_text()
+                .ok_or(storage::Error::Invalid("Steering requires text"))?
+                .into(),
+        };
+        self.conversation
+            .prepare_delivery(Delivery {
+                operation: input.delivery.clone(),
+                binding: self.binding.clone(),
+                kind: DeliveryKind::Input {
+                    run: input.run.clone(),
+                },
+                state: DeliveryState::Prepared,
+            })
+            .await?;
+        self.conversation
+            .transition_delivery(
+                input.delivery.clone(),
+                DeliveryState::Prepared,
+                DeliveryState::Uncertain,
+            )
+            .await?;
+        self.pending_steer = Some(input);
+        Ok(())
+    }
+
+    pub(crate) async fn consume_steer(&mut self, op: OperationId) -> storage::Result<()> {
+        let input = self
+            .pending_steer
+            .as_ref()
+            .filter(|input| input.op == op)
+            .ok_or(storage::Error::Conflict("Unowned steering consumption"))?;
+        let user = self.record(
+            Some(input.run.clone()),
+            RecordContent::User {
+                text: input.text.clone(),
+            },
+        )?;
+        self.conversation
+            .accept_input(input.delivery.clone(), user)
+            .await?;
+        self.consumed_steers
+            .push(self.pending_steer.take().expect("owned steering").delivery);
+        Ok(())
     }
 
     async fn prepare_native_input(
@@ -474,6 +552,22 @@ impl LiveTranscript {
         op: Option<OperationId>,
         kind: RuntimeErrorKind,
     ) -> storage::Result<Option<String>> {
+        if let Some(steer) = self.pending_steer.as_ref().filter(|steer| {
+            Some(steer.op) == op
+                && matches!(
+                    kind,
+                    RuntimeErrorKind::Rejected | RuntimeErrorKind::Unsupported
+                )
+        }) {
+            self.conversation
+                .transition_delivery(
+                    steer.delivery.clone(),
+                    DeliveryState::Uncertain,
+                    DeliveryState::Rejected,
+                )
+                .await?;
+            return Ok(self.pending_steer.take().map(|input| input.text));
+        }
         if self.owns(op)
             && self.native_input.as_ref().is_some_and(|input| {
                 input.state == DeliveryState::Uncertain
@@ -630,6 +724,11 @@ impl LiveTranscript {
             return Ok(());
         };
         if input.state == DeliveryState::Accepted {
+            for delivery in self.consumed_steers.drain(..) {
+                self.conversation
+                    .transition_delivery(delivery, DeliveryState::Accepted, DeliveryState::Settled)
+                    .await?;
+            }
             if let Some(context) = &input.context {
                 self.conversation
                     .transition_delivery(

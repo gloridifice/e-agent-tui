@@ -110,6 +110,14 @@ async fn queue_after_turn() {
         }
     };
     assert_eq!(reply(&mut a, 1).await, None);
+    loop {
+        if matches!(next(&mut a).await, ServerMessage::Update { update: Update::Agent(
+            AgentEvent::Timeline(TimelineEvent::Append(record))), .. }
+            if matches!(record.fact, TimelineFact::AutoCompactionStarted { .. }))
+        {
+            break;
+        }
+    }
     let queue = |text: &str| Action::QueueAfterTurn { text: text.into() };
     let mut b = endpoint.connect().await.unwrap();
     b.send(&ClientMessage::Attach {
@@ -147,8 +155,13 @@ async fn queue_after_turn() {
         (5, "must not start"),
         (6, "cancelled"),
     ] {
+        let action = match id {
+            3 => Action::Steer { text: text.into() },
+            4 => Action::Prompt { text: text.into() },
+            _ => queue(text),
+        };
         assert_eq!(
-            act(&mut a, control.generation, id, binding, queue(text)).await,
+            act(&mut a, control.generation, id, binding, action).await,
             None
         );
     }
@@ -190,6 +203,17 @@ async fn queue_after_turn() {
             break;
         }
     }
+    assert_rejected(
+        &mut a,
+        control.generation,
+        9,
+        binding,
+        Action::Steer {
+            text: "do not fake a steer".into(),
+        },
+        "pi cannot confirm native steering consumption",
+    )
+    .await;
     let mut watch = endpoint.connect().await.unwrap();
     watch
         .send(&ClientMessage::WatchPresence {

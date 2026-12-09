@@ -556,5 +556,4 @@ The client sends `hello.protocolVersion`; `welcome` replies with optional
 `mode`. Older peers may omit optional fields. The `list-sessions` response is
 progressive: the bridge may first send `sessions{sessions,titlesPending:true}`,
 then send a final `sessions{sessions}`. Clients preserve selection by session
-id across the refresh. A legacy bridge that emits larger frames requires an
-explicit `EAGENT_DSH_LEGACY_MAX_FRAME_MB` client override.
+id across the refresh. Clients enforce a bounded frame size.

@@ -20,6 +20,8 @@ pub mod tool_data;
 pub use action::{AgentRequest, PromptImage, PromptInput, PromptPart, QuestionAnswer};
 pub use agent::AgentEvent;
 mod approval;
+#[doc(hidden)]
+pub mod background_process;
 mod history;
 
 pub use approval::*;

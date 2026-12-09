@@ -191,7 +191,7 @@ pub fn probe(url: &str) -> bool {
 fn spawn_dsh(argv: &[String], full_access: bool) -> std::io::Result<Child> {
     #[cfg(windows)]
     let mut cmd = {
-        let mut cmd = crate::background_process::command("cmd");
+        let mut cmd = e_runtime::background_process::command("cmd");
         cmd.arg("/C").args(argv);
         cmd
     };
@@ -267,7 +267,7 @@ fn remove_lock_checked(path: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn process_exists(pid: u32) -> Option<bool> {
     let filter = format!("PID eq {pid}");
-    let output = crate::background_process::command("tasklist")
+    let output = e_runtime::background_process::command("tasklist")
         .args(["/FI", &filter, "/FO", "CSV", "/NH"])
         .output()
         .ok()?;
@@ -353,7 +353,7 @@ fn reusable_lock(lock: &InstanceLock, service_reachable: bool) -> bool {
 pub fn kill_process(pid: u32) -> bool {
     #[cfg(windows)]
     {
-        crate::background_process::command("taskkill")
+        e_runtime::background_process::command("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .output()
             .map(|output| output.status.success())

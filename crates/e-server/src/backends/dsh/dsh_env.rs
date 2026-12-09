@@ -46,7 +46,7 @@ pub fn current_dsh_home() -> PathBuf {
 
 pub(crate) fn command_exists(cmd: &str) -> bool {
     #[cfg(windows)]
-    let out = crate::background_process::command("where")
+    let out = e_runtime::background_process::command("where")
         .arg(cmd)
         .output();
     #[cfg(not(windows))]

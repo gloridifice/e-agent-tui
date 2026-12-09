@@ -23,6 +23,7 @@ use ratatui::{
 pub struct PhaseTimers {
     enabled: bool,
     last: Instant,
+    samples: Option<Vec<(&'static str, Duration)>>,
 }
 
 impl Default for PhaseTimers {
@@ -36,7 +37,28 @@ impl PhaseTimers {
         Self {
             enabled,
             last: Instant::now(),
+            samples: None,
         }
+    }
+
+    pub fn buffered(enabled: bool) -> Self {
+        Self {
+            samples: enabled.then(Vec::new),
+            ..Self::new(enabled)
+        }
+    }
+
+    pub fn flush(&mut self) {
+        if let Some(samples) = &mut self.samples {
+            for (name, elapsed) in samples.drain(..) {
+                Self::report(name, elapsed);
+            }
+        }
+    }
+
+    fn report(name: &'static str, elapsed: Duration) {
+        let ms = elapsed.as_secs_f64() * 1000.0;
+        eprintln!("[e timing] {name:>34}: {ms:10.2} ms");
     }
 
     pub fn mark(&mut self, name: &'static str) {
@@ -44,9 +66,13 @@ impl PhaseTimers {
             return;
         }
         let now = Instant::now();
-        let ms = now.duration_since(self.last).as_secs_f64() * 1000.0;
+        let elapsed = now.duration_since(self.last);
         self.last = now;
-        eprintln!("[e timing] {name:>34}: {ms:10.2} ms");
+        if let Some(samples) = &mut self.samples {
+            samples.push((name, elapsed));
+        } else {
+            Self::report(name, elapsed);
+        }
     }
 }
 

@@ -44,22 +44,22 @@ impl Actor {
             self.backend != BackendId::Dsh,
             "Attached DSH does not participate in route switching"
         );
-        ensure!(
-            self.verified_idle() && self.queue.is_empty(),
-            "Wait for native input, decisions and the prompt queue to settle"
-        );
-        ensure!(
-            !self.native_children_unverified,
-            "Cannot verify that native collaboration is settled"
-        );
-        ensure!(
-            self.tasks.decisions.is_empty(),
-            "The source binding still owns a pending child decision"
-        );
-        ensure!(
-            self.tasks.delivery.is_none() && !self.tasks.coordinator.awaiting_receipt(),
-            "Wait for the in-flight child result receipt"
-        );
+        self.settled_binding().map_err(anyhow::Error::msg)
+    }
+
+    pub(super) fn settled_binding(&self) -> Result<(), &'static str> {
+        if !self.verified_idle() || !self.queue.is_empty() {
+            return Err("Wait for native input, decisions and the prompt queue to settle");
+        }
+        if self.native_children_unverified {
+            return Err("Cannot verify that native collaboration is settled");
+        }
+        if !self.tasks.decisions.is_empty() {
+            return Err("The source binding still owns a pending child decision");
+        }
+        if self.tasks.delivery.is_some() || self.tasks.coordinator.awaiting_receipt() {
+            return Err("Wait for the in-flight child result receipt");
+        }
         Ok(())
     }
 

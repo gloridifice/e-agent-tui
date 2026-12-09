@@ -34,6 +34,7 @@ const TOOL_TAIL_BYTES: usize = 32 * 1024;
 pub(crate) async fn run(
     executable: Option<PathBuf>,
     command_approvals: bool,
+    shared_steering: bool,
     launch: LaunchRequest,
     mut endpoint: RuntimeEndpoint,
 ) -> Result<(), RuntimeError> {
@@ -47,7 +48,7 @@ pub(crate) async fn run(
         )
     })?;
     let mut wire = Wire::spawn(&executable, &launch.cwd)?;
-    let mut actor = Actor::new(&endpoint, command_approvals);
+    let mut actor = Actor::new(&endpoint, command_approvals, shared_steering);
     let result = tokio::select! {
         biased;
         _ = endpoint.shutdown.wait_for(|stop| *stop) => Ok(()),
@@ -79,6 +80,8 @@ struct Actor {
     models: Vec<ModelProvider>,
     active: Option<Active>,
     interrupt: Option<InterruptRpc>,
+    steer: Option<SteerRpc>,
+    shared_steering: bool,
     pending: Option<Pending>,
     child_policy: Option<ChildPolicy>,
     system_guidance: Vec<String>,
@@ -95,6 +98,7 @@ struct Active {
     rpc: Option<(Id, Instant)>,
     id: Option<String>,
     started: bool,
+    steering_available: bool,
     deferred_interrupt: Option<OperationId>,
     completed: Option<TurnStatus>,
     retry: RetryState,
@@ -147,6 +151,14 @@ impl Active {
     }
 }
 
+struct SteerRpc {
+    id: Option<Id>,
+    operation: OperationId,
+    text: String,
+    consumed: bool,
+    deadline: Instant,
+}
+
 struct InterruptRpc {
     id: Option<Id>,
     operation: OperationId,
@@ -166,7 +178,7 @@ struct Resolved {
 }
 
 impl Actor {
-    fn new(endpoint: &RuntimeEndpoint, command_approvals: bool) -> Self {
+    fn new(endpoint: &RuntimeEndpoint, command_approvals: bool, shared_steering: bool) -> Self {
         Self {
             output: endpoint.events.clone(),
             thread: String::new(),
@@ -175,6 +187,8 @@ impl Actor {
             models: Vec::new(),
             active: None,
             interrupt: None,
+            steer: None,
+            shared_steering,
             pending: None,
             child_policy: None,
             system_guidance: Vec::new(),
@@ -204,9 +218,10 @@ impl Actor {
                 .and_then(|a| a.rpc.as_ref().map(|r| r.1))
                 .into_iter()
                 .chain(self.interrupt.as_ref().map(|i| i.deadline))
+                .chain(self.steer.as_ref().map(|steer| steer.deadline))
                 .min();
             tokio::select! {
-                _ = wait_deadline(deadline) => return Err(uncertain("Codex did not confirm admission or interruption before its deadline; do not replay the turn")),
+                _ = wait_deadline(deadline) => return Err(uncertain("Codex did not confirm input, steering consumption or interruption before its deadline; do not replay the input")),
                 frame = wire.read() => self.frame(wire, frame?).await?,
                 command = commands.recv() => {
                     let Some(command) = command else { return Ok(()) };
@@ -520,8 +535,11 @@ impl Actor {
                 Rejected,
                 "Codex session discovery requires an idle binding",
             )),
+            AgentRequest::Steer { prompt } if self.shared_steering => {
+                self.submit_steer(wire, operation, prompt).await
+            }
             AgentRequest::Steer { .. } | AgentRequest::ClearAsap => Err(unsupported(
-                "Codex steering/queue controls are not qualified",
+                "This Codex binding does not support that steering control",
             )),
             AgentRequest::ModelSet { .. }
             | AgentRequest::CapturePromptState { .. }
@@ -582,6 +600,7 @@ impl Actor {
             rpc: None,
             id: None,
             started: false,
+            steering_available: false,
             deferred_interrupt: None,
             completed: None,
             retry: RetryState::default(),
@@ -590,6 +609,9 @@ impl Actor {
             file_reviews: HashMap::new(),
         });
         let mut params = json!({"threadId":self.thread,"input":parts});
+        if self.shared_steering {
+            params["clientUserMessageId"] = json!(self.client_input_id(operation));
+        }
         if let Some(policy) = &self.child_policy {
             policy.configure_turn(&mut params);
         } else if !self.system_guidance.is_empty() {
@@ -625,11 +647,146 @@ impl Actor {
         .await
     }
 
+    fn client_input_prefix(&self) -> String {
+        let binding = self.output.binding();
+        format!("e-{}-{}-", binding.instance, binding.epoch)
+    }
+
+    fn client_input_id(&self, operation: OperationId) -> String {
+        format!("{}{}", self.client_input_prefix(), operation.0)
+    }
+
+    async fn submit_steer(
+        &mut self,
+        wire: &mut Wire,
+        operation: OperationId,
+        prompt: PromptInput,
+    ) -> Result<(), RuntimeError> {
+        let turn = self
+            .active
+            .as_ref()
+            .filter(|active| {
+                active.steering_available
+                    && active.rpc.is_none()
+                    && active.completed.is_none()
+                    && active.deferred_interrupt.is_none()
+            })
+            .and_then(|active| active.id.as_ref())
+            .filter(|_| self.steer.is_none() && self.interrupt.is_none() && self.pending.is_none())
+            .ok_or_else(|| rejection("turn/steer (no qualified active turn)", -32600))?;
+        let text = prompt
+            .plain_text()
+            .filter(|text| {
+                !text.trim().is_empty()
+                    && !text.trim_start().starts_with(['/', '!'])
+                    && text.len() <= MAX_FRAME / 2
+            })
+            .ok_or_else(|| unsupported("Codex steering requires bounded ordinary text"))?;
+        let id = wire
+            .request(
+                "turn/steer",
+                json!({
+                    "threadId": self.thread,
+                    "expectedTurnId": turn,
+                    "clientUserMessageId": self.client_input_id(operation),
+                    "input": [{"type": "text", "text": text, "textElements": []}],
+                }),
+            )
+            .await
+            .map_err(|error| {
+                if error.kind == Rejected {
+                    error
+                } else {
+                    uncertain(
+                        "Could not confirm whether Codex received the steer; do not replay it",
+                    )
+                }
+            })?;
+        self.steer = Some(SteerRpc {
+            id: Some(id),
+            operation,
+            text: text.into(),
+            consumed: false,
+            deadline: Instant::now() + RPC_TIMEOUT,
+        });
+        Ok(())
+    }
+
+    async fn finish_steer(&mut self) -> Result<(), RuntimeError> {
+        if self
+            .steer
+            .as_ref()
+            .is_some_and(|steer| steer.id.is_none() && steer.consumed)
+        {
+            let steer = self.steer.take().expect("confirmed steer");
+            let fact = TimelineFact::UserMessage {
+                text: steer.text.clone(),
+                source_kind: Some("user".into()),
+                content: vec![ContentBlock::Text(steer.text)],
+                source: MessageSource::default(),
+            };
+            self.output
+                .send(
+                    Some(steer.operation),
+                    RuntimeEventKind::SteerConsumed(history::record(fact)),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn observe_client_input(&mut self, item: &Value) -> Result<(), RuntimeError> {
+        let Some(client_id) = item["clientId"]
+            .as_str()
+            .filter(|_| item["type"] == "userMessage")
+        else {
+            return Ok(());
+        };
+        if let Some(steer) = self
+            .steer
+            .as_ref()
+            .filter(|steer| client_id == self.client_input_id(steer.operation))
+        {
+            let exact = item["content"].as_array().is_some_and(|content| matches!(
+                content.as_slice(), [part] if part["type"] == "text" && part["text"] == steer.text
+            ));
+            if !exact || self.steer.as_ref().is_some_and(|steer| steer.consumed) {
+                return Err(uncertain(
+                    "Codex emitted conflicting evidence for a steering operation",
+                ));
+            }
+            self.steer.as_mut().expect("owned steer").consumed = true;
+            return self.finish_steer().await;
+        }
+        if let Some(active) = self.active.as_ref().filter(|active| {
+            self.shared_steering
+                && !active.steering_available
+                && active.completed.is_none()
+                && client_id == self.client_input_id(active.operation)
+        }) {
+            let operation = active.operation;
+            self.active
+                .as_mut()
+                .expect("qualified turn")
+                .steering_available = true;
+            self.output
+                .send(Some(operation), RuntimeEventKind::SteeringAvailable)
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn interrupt(
         &mut self,
         wire: &mut Wire,
         operation: OperationId,
     ) -> Result<(), RuntimeError> {
+        if self.steer.is_some() {
+            return Err(RuntimeError::new(
+                Rejected,
+                "Wait for Codex steering consumption before interrupting",
+            ));
+        }
         if self.interrupt.is_some() {
             return Err(RuntimeError::new(
                 Rejected,
@@ -706,6 +863,35 @@ impl Actor {
     }
 
     async fn response(&mut self, id: Id, result: Result<Value, i64>) -> Result<(), RuntimeError> {
+        if let Some(steer) = self
+            .steer
+            .as_mut()
+            .filter(|steer| steer.id.as_ref() == Some(&id))
+        {
+            let turn = self.active.as_ref().and_then(|active| active.id.as_deref());
+            match result {
+                Ok(value) if turn.is_some() && value["turnId"].as_str() == turn => {
+                    steer.id = None;
+                    self.finish_steer().await?;
+                }
+                Err(code @ -32602..=-32600) if !steer.consumed => {
+                    let operation = steer.operation;
+                    self.steer = None;
+                    self.output
+                        .send(
+                            Some(operation),
+                            RuntimeEventKind::Error(rejection("turn/steer", code)),
+                        )
+                        .await?;
+                }
+                _ => {
+                    return Err(uncertain(
+                        "Codex did not confirm steering for the targeted turn; do not replay it",
+                    ))
+                }
+            }
+            return self.settle().await;
+        }
         if let Some(interrupt) = self
             .interrupt
             .as_mut()
@@ -1148,7 +1334,9 @@ impl Actor {
         let Some(status) = active.completed else {
             return Ok(());
         };
-        if self.interrupt.as_ref().is_some_and(|rpc| rpc.id.is_some()) {
+        if self.interrupt.as_ref().is_some_and(|rpc| rpc.id.is_some())
+            || self.steer.as_ref().is_some_and(|steer| steer.id.is_some())
+        {
             return Ok(());
         }
         let operation = active.operation;
@@ -1185,6 +1373,11 @@ impl Actor {
             self.retired_turns.push_back(id);
         }
         self.interrupt = None;
+        if self.steer.take().is_some() {
+            return Err(uncertain(
+                "Codex ended the turn without confirming steering consumption; do not replay it",
+            ));
+        }
         Ok(())
     }
 
@@ -1266,6 +1459,21 @@ impl Actor {
         };
         if resumed {
             self.pause_retry(None).await?;
+        }
+        if completed {
+            self.observe_client_input(&item).await?;
+            if self.shared_steering
+                && item["type"] == "userMessage"
+                && item["clientId"].as_str().is_some_and(|id| {
+                    id.starts_with(&self.client_input_prefix())
+                        && self
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| id != self.client_input_id(active.operation))
+                })
+            {
+                return Ok(());
+            }
         }
         for fact in facts.into_iter().flatten() {
             self.timeline(fact).await?;

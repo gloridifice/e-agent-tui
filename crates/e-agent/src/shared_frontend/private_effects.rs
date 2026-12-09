@@ -10,15 +10,15 @@ use e_tui::{
 };
 
 use crate::{
-    dsh,
-    file_opener::{Opened, Request, Worker},
-    pi::{config, effects, path_completion},
+    dsh, effects,
+    file_opener::{Request, Worker},
+    frontend_config as config, path_completion,
 };
 
 pub(super) struct PrivatePorts(pub(super) FrontendKind);
 
 pub(super) fn load_config() -> (Config, Vec<ThemeFile>) {
-    let mut config = config::load_shared();
+    let mut config = config::load();
     let themes = effects::load_themes(&config::themes_dir());
     config.resolved_theme = e_tui::theme::resolve(&config.theme, &themes);
     (config, themes)
@@ -109,7 +109,7 @@ impl FileOpener {
         workspace: &Path,
     ) -> Result<(), String> {
         let FileOpenerAction::Open { destination, cwd } = action else {
-            return Err("Closing managed editor panes from shared sessions is unavailable".into());
+            return Err("Close editor panes from Herdr; e does not close them".into());
         };
         if self.pending {
             return Err("File opener is busy; try again shortly".into());
@@ -118,7 +118,7 @@ impl FileOpener {
             self.worker =
                 Some(Worker::start().map_err(|error| format!("Start file opener: {error}"))?);
         }
-        let request = Request::Open {
+        let request = Request {
             destination,
             cwd: if cwd.is_empty() {
                 workspace.to_owned()
@@ -146,11 +146,7 @@ impl FileOpener {
         let completion = worker.next().await;
         self.pending = false;
         match completion {
-            Some(completion) => match completion.result {
-                Ok(Opened::Done) => Ok(()),
-                Ok(Opened::ChooseEditor(_)) => Err("Set file_opener.preferred_editor in config.toml, /reload, then reopen the link".into()),
-                Err(error) => Err(format!("File opener: {error:#}")),
-            },
+            Some(result) => result.map_err(|error| format!("File opener: {error:#}")),
             None => {
                 self.worker = None;
                 Err("File opener worker stopped".into())

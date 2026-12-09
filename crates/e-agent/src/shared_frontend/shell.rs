@@ -9,7 +9,7 @@ use e_tui::{
 };
 
 use super::Client;
-use crate::pi::shell::ShellRunner;
+use crate::shell_runner::ShellRunner;
 
 #[derive(Default)]
 pub(super) struct LocalShell {

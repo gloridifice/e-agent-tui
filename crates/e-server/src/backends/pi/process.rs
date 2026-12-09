@@ -212,7 +212,7 @@ impl PiProcess {
         guidance_dir: Option<tempfile::TempDir>,
     ) -> anyhow::Result<Self> {
         let executable = resolve_executable(&options.executable);
-        let mut command = crate::background_process::async_command(&executable);
+        let mut command = e_runtime::background_process::async_command(&executable);
         command
             .args(&options.executable_args)
             .args(args)

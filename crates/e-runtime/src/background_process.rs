@@ -1,6 +1,6 @@
 use std::{ffi::OsStr, process::Command};
 
-pub(crate) fn command(program: impl AsRef<OsStr>) -> Command {
+pub fn command(program: impl AsRef<OsStr>) -> Command {
     let command = Command::new(program);
     #[cfg(windows)]
     let command = {
@@ -12,6 +12,6 @@ pub(crate) fn command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
-pub(crate) fn async_command(program: impl AsRef<OsStr>) -> tokio::process::Command {
+pub fn async_command(program: impl AsRef<OsStr>) -> tokio::process::Command {
     command(program).into()
 }

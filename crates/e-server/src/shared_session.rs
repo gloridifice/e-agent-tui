@@ -24,6 +24,7 @@ mod actor;
 mod antigravity;
 mod codex;
 mod dsh;
+mod lifecycle;
 mod pi;
 mod presence;
 
@@ -37,7 +38,7 @@ pub struct Service(Arc<Registry>);
 struct Registry {
     store: Store,
     sessions: Mutex<Sessions>,
-    stop: watch::Sender<bool>,
+    lifecycle: Arc<lifecycle::Lifecycle>,
     presence_changed: watch::Sender<()>,
 }
 
@@ -69,6 +70,7 @@ enum Command {
     },
     Leave {
         client: u64,
+        attachment: lifecycle::Attachment,
     },
 }
 
@@ -77,7 +79,7 @@ impl Service {
         Self(Arc::new(Registry {
             store,
             sessions: Mutex::default(),
-            stop: watch::channel(false).0,
+            lifecycle: lifecycle::Lifecycle::new(),
             presence_changed: watch::channel(()).0,
         }))
     }
@@ -146,7 +148,7 @@ impl Service {
             ),
         };
         let mut sessions = self.0.sessions.lock().unwrap();
-        anyhow::ensure!(!*self.0.stop.borrow(), "Session service is stopping");
+        anyhow::ensure!(!self.0.lifecycle.stopping(), "Session service is stopping");
         sessions
             .entries
             .retain(|_, session| !session.task.is_finished());
@@ -176,8 +178,8 @@ impl Service {
             instance,
             new,
             rx,
-            self.0.stop.subscribe(),
             publisher,
+            self.0.lifecycle.actor(instance),
         ));
         sessions.entries.insert(
             id,
@@ -198,6 +200,7 @@ impl Service {
             }
             _ => return Ok(()),
         };
+        let attachment = self.0.lifecycle.reserve().ok_or_else(closed_service)?;
         let cursor = match &target {
             AttachTarget::Existing { cursor, .. } => cursor.clone(),
             AttachTarget::NewCodex { .. }
@@ -229,6 +232,7 @@ impl Service {
             Ok(initial) => initial,
             Err(message) => return connection.send(&ServerMessage::Error { message }).await,
         };
+        attachment.confirm();
         let (mut reader, mut writer) = connection.split();
         let result = tokio::select! {
             result = async {
@@ -251,17 +255,26 @@ impl Service {
             } => result,
         };
         drop(updates);
-        let _ = tx.send(Command::Leave { client }).await;
+        // Keep the reservation until the actor processes earlier client commands and Leave.
+        let _ = tx.send(Command::Leave { client, attachment }).await;
         result
     }
 
+    pub(crate) async fn stop_when_idle(&self) {
+        self.0.lifecycle.stop_when_idle().await;
+    }
+
     pub async fn shutdown(&self) {
-        self.0.stop.send_replace(true);
+        self.0.lifecycle.stop();
         let sessions = std::mem::take(&mut self.0.sessions.lock().unwrap().entries);
         for (_, session) in sessions {
             let _ = session.task.await;
         }
     }
+}
+
+fn closed_service() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "session service is stopping")
 }
 
 fn closed(_: impl std::fmt::Debug) -> io::Error {

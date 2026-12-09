@@ -4,7 +4,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use e_agent::storage::{resolve_state_root, ConversationId, GitProject, Store, PAGE_SIZE};
+use e_agent::storage::{resolve_state_root, ConversationId, Store, PAGE_SIZE};
 use e_runtime::{
     local_ipc::Endpoint,
     shared_session::{ClientMessage, PresenceSnapshot, MAX_PRESENCE_IDS},
@@ -18,14 +18,6 @@ use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 
 const _: () = assert!(PAGE_SIZE <= MAX_PRESENCE_IDS);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-pub(crate) enum Source {
-    Workspace {
-        store: Store,
-        project: Option<GitProject>,
-    },
-    Shared,
-}
 
 pub(crate) enum Update {
     List(Result<Vec<ApplicationResumeRow>, String>),
@@ -43,7 +35,7 @@ impl Picker {
         picker: &mut Option<Self>,
         state: &Mutex<RuntimeState>,
         state_dir: Option<&Path>,
-        source: impl FnOnce() -> (ConversationId, PathBuf, Source),
+        scope: impl FnOnce() -> (ConversationId, PathBuf),
     ) {
         let generation = match state
             .lock()
@@ -60,11 +52,11 @@ impl Picker {
             return;
         }
         *picker = generation.map(|generation| {
-            let (current, cwd, source) = source();
+            let (current, cwd) = scope();
             let state_dir = state_dir.map(Path::to_owned);
             let (send, updates) = mpsc::channel(1);
             let task = tokio::spawn(async move {
-                let list = load(state_dir.as_deref(), current, cwd, source).await;
+                let list = load(state_dir.as_deref(), current, cwd).await;
                 let conversations = list.as_ref().ok().map(|rows| {
                     rows.iter()
                         .map(|row| row.session.id.clone())
@@ -139,28 +131,21 @@ async fn load(
     state_dir: Option<&Path>,
     current: ConversationId,
     cwd: PathBuf,
-    source: Source,
 ) -> anyhow::Result<Vec<ApplicationResumeRow>> {
-    let (store, cwd, project) = match source {
-        Source::Workspace { store, project } => (store, cwd, project),
-        Source::Shared => {
-            let store = Store::open(state_dir.map(Path::to_owned)).await?;
-            let (cwd, checkout) = match store.conversation_info(current.clone()).await? {
-                Some(info) => (info.workspace, info.checkout),
-                None => {
-                    let checkout = if store.is_scratch_workspace(cwd.clone()).await? {
-                        None
-                    } else {
-                        crate::worktrees::discover(&cwd).await?
-                    };
-                    (cwd, checkout)
-                }
+    let store = Store::open(state_dir.map(Path::to_owned)).await?;
+    let (cwd, checkout) = match store.conversation_info(current.clone()).await? {
+        Some(info) => (info.workspace, info.checkout),
+        None => {
+            let checkout = if store.is_scratch_workspace(cwd.clone()).await? {
+                None
+            } else {
+                e_server::worktrees::discover(&cwd).await?
             };
-            (store, cwd, checkout.map(|c| c.project))
+            (cwd, checkout)
         }
     };
     Ok(store
-        .recent_for_picker(&cwd, project.as_ref())
+        .recent_for_picker(&cwd, checkout.as_ref().map(|checkout| &checkout.project))
         .await?
         .into_iter()
         .map(|row| ApplicationResumeRow {

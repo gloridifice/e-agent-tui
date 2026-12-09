@@ -1,4 +1,4 @@
-//! Pi-owned production implementations for frontend runtime effects.
+//! Local clipboard, themes, and Preview effects.
 
 use std::{fs, io::Write, path::Path};
 

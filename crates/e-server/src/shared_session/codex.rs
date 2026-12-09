@@ -76,7 +76,8 @@ impl Plan {
         let factory = executable
             .map(CodexFactory::new)
             .unwrap_or_default()
-            .with_approval_review();
+            .with_approval_review()
+            .with_shared_steering();
         let mut system_guidance = shared_codex_orchestration_sections();
         system_guidance.push("In user-facing replies, prefer inline Markdown links for local files and web URLs. Use the exact filename as the label and the file path alone as its destination, without line or column suffixes. Put line/column descriptions outside the link.".into());
         if previous_workspace {

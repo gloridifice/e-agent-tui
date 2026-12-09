@@ -21,6 +21,7 @@ use e_runtime::{
 pub struct CodexFactory {
     executable: Option<PathBuf>,
     command_approvals: bool,
+    shared_steering: bool,
 }
 
 impl CodexFactory {
@@ -67,6 +68,11 @@ impl CodexFactory {
     /// obtain explicit consent, and handle withdrawal.
     pub fn with_approval_review(mut self) -> Self {
         self.command_approvals = true;
+        self
+    }
+
+    pub(crate) fn with_shared_steering(mut self) -> Self {
+        self.shared_steering = true;
         self
     }
 
@@ -143,8 +149,15 @@ impl RuntimeFactory for CodexFactory {
         }
         let executable = self.executable.clone();
         let command_approvals = self.command_approvals;
+        let shared_steering = self.shared_steering;
         Ok(spawn_runtime(launch.binding, move |endpoint| {
-            worker::run(executable, command_approvals, launch, endpoint)
+            worker::run(
+                executable,
+                command_approvals,
+                shared_steering,
+                launch,
+                endpoint,
+            )
         }))
     }
 }

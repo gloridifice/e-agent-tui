@@ -22,6 +22,7 @@ use e_tui::{
     input::InputState,
     key_mapping::Action as KeyAction,
     model_picker::{ModelRouteIntent, ModelRouteTarget},
+    profile::PhaseTimers,
     runtime::{
         animation_active, animation_interval, execute_ui_actions, route_terminal_event,
         state::{AppTaskAction, LocalTranscriptEntry},
@@ -33,11 +34,7 @@ use e_tui::{
     AgentRequest, Config, EffectResult, FrontendKind, InteractionModel, Theme, ThemeFile, UiAction,
 };
 
-use crate::{
-    pi::config,
-    resume_picker::{Picker, Source},
-    task_view,
-};
+use crate::{frontend_config as config, resume_picker::Picker, task_view};
 
 mod child_decisions;
 mod models;
@@ -52,8 +49,8 @@ use shell::{LocalShell, PendingShell};
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(15);
 
-pub fn enabled() -> bool {
-    std::env::var_os("EAGENT_SHARED_SESSION").as_deref() != Some(std::ffi::OsStr::new("0"))
+fn timing_enabled() -> bool {
+    std::env::var("EAGENT_TIMING").as_deref() == Ok("1")
 }
 
 pub async fn fresh(
@@ -62,6 +59,7 @@ pub async fn fresh(
     state_dir: Option<PathBuf>,
     scratch: bool,
 ) -> anyhow::Result<()> {
+    let mut phases = PhaseTimers::buffered(timing_enabled());
     let target = fresh_target(
         requested,
         args,
@@ -72,7 +70,8 @@ pub async fn fresh(
         None,
     )
     .await?;
-    run(target, state_dir).await
+    phases.mark("resolve startup target");
+    run(target, state_dir, phases).await
 }
 
 async fn fresh_target(
@@ -93,8 +92,8 @@ async fn fresh_target(
         _ => Some(BackendId::Pi),
     });
     let store = e_agent::storage::Store::open(state_dir.clone()).await?;
-    let config = config::load_shared();
-    let preferred = crate::pi::startup_model::choose(&store, &config, required).await?;
+    let config = config::load();
+    let preferred = crate::startup_model::choose(&store, &config, required).await?;
     let backend = preferred
         .as_ref()
         .map(|m| m.backend)
@@ -211,6 +210,7 @@ pub async fn resume(id: ConversationId, state_dir: Option<PathBuf>) -> anyhow::R
             cursor: None,
         },
         state_dir,
+        PhaseTimers::buffered(timing_enabled()),
     )
     .await
 }
@@ -218,6 +218,7 @@ pub async fn resume(id: ConversationId, state_dir: Option<PathBuf>) -> anyhow::R
 struct Attachment {
     reader: Reader,
     writer: Writer,
+    worktree_discovery_us: Option<u64>,
     conversation: String,
     backend: BackendId,
     route: Option<ModelSelection>,
@@ -232,6 +233,7 @@ struct Attachment {
     events: Vec<AgentEvent>,
     children: Vec<ChildDecision>,
     prompts: Vec<String>,
+    steering: Option<String>,
 }
 
 struct HistoryPage {
@@ -240,11 +242,20 @@ struct HistoryPage {
 }
 
 async fn attach(endpoint: &Endpoint, target: AttachTarget) -> anyhow::Result<Attachment> {
+    attach_timed(endpoint, target, &mut PhaseTimers::default()).await
+}
+
+async fn attach_timed(
+    endpoint: &Endpoint,
+    target: AttachTarget,
+    phases: &mut PhaseTimers,
+) -> anyhow::Result<Attachment> {
     let (mut reader, mut writer) = endpoint
         .connect_or_launch()
         .await
         .context("connect to shared e-server")?
         .split();
+    phases.mark("IPC connect/launch and handshake");
     send(&mut writer, ClientMessage::Attach { target }).await?;
     tokio::time::timeout(ATTACH_TIMEOUT, async {
         let ServerMessage::Attached {
@@ -260,6 +271,7 @@ async fn attach(endpoint: &Endpoint, target: AttachTarget) -> anyhow::Result<Att
             control,
             binding,
             before,
+            worktree_discovery_us,
         } = receive_initial(&mut reader).await?
         else {
             bail!("Expected shared session attachment");
@@ -267,6 +279,7 @@ async fn attach(endpoint: &Endpoint, target: AttachTarget) -> anyhow::Result<Att
         let mut events = Vec::new();
         let mut children = None;
         let mut prompts = None;
+        let mut steering = None;
         let page = if matches!(mode, AttachMode::Resume) {
             None
         } else {
@@ -302,6 +315,11 @@ async fn attach(endpoint: &Endpoint, target: AttachTarget) -> anyhow::Result<Att
                         {
                             prompts = Some(queued);
                         }
+                        ServerMessage::SnapshotSteering { text }
+                            if binding.is_some() && steering.is_none() =>
+                        {
+                            steering = Some(text);
+                        }
                         _ => bail!("Expected shared session snapshot state"),
                     }
                 }
@@ -311,6 +329,7 @@ async fn attach(endpoint: &Endpoint, target: AttachTarget) -> anyhow::Result<Att
         Ok(Attachment {
             reader,
             writer,
+            worktree_discovery_us,
             conversation,
             backend,
             route,
@@ -325,6 +344,7 @@ async fn attach(endpoint: &Endpoint, target: AttachTarget) -> anyhow::Result<Att
             events,
             children: children.unwrap_or_default(),
             prompts: prompts.unwrap_or_default(),
+            steering,
         })
     })
     .await
@@ -354,8 +374,13 @@ async fn reconnect(
     attempt().await
 }
 
-async fn run(target: AttachTarget, state_dir: Option<PathBuf>) -> anyhow::Result<()> {
+async fn run(
+    target: AttachTarget,
+    state_dir: Option<PathBuf>,
+    mut phases: PhaseTimers,
+) -> anyhow::Result<()> {
     let endpoint = Endpoint::new(resolve_state_root(state_dir)?)?;
+    phases.mark("resolve private IPC endpoint");
     let executable = match &target {
         AttachTarget::NewPi { executable, .. } => {
             executable.clone().map(|path| (BackendId::Pi, path))
@@ -368,7 +393,15 @@ async fn run(target: AttachTarget, state_dir: Option<PathBuf>) -> anyhow::Result
             .map(|path| (BackendId::Antigravity, path)),
         _ => None,
     };
-    let attached = attach(&endpoint, target).await?;
+    let attached = attach_timed(&endpoint, target, &mut phases).await?;
+    phases.mark("IPC attach and initial snapshot");
+    if timing_enabled() {
+        let elapsed = attached.worktree_discovery_us.map_or_else(
+            || "not run".into(),
+            |us| format!("{:.2} ms", us as f64 / 1000.0),
+        );
+        eprintln!("[e timing] worktree discovery (within attach): {elapsed}");
+    }
     let (config, themes) = private_effects::load_config();
     let (mut drafts, warning) = match Drafts::from_env(endpoint.state_dir()) {
         Ok(drafts) => (drafts, None),
@@ -389,15 +422,18 @@ async fn run(target: AttachTarget, state_dir: Option<PathBuf>) -> anyhow::Result
     if let Some(warning) = warning {
         client.notice(warning);
     }
+    phases.mark("frontend configuration and state");
     let result = client
         .run_terminal(
             &endpoint,
+            &mut phases,
             reader,
             executable,
             &mut drafts,
             &mut private_inputs,
         )
         .await;
+    phases.flush();
     client.shell.runner.shutdown().await;
     if let Some(writer) = &mut client.writer {
         let _ = send(writer, ClientMessage::Detach).await;
@@ -432,6 +468,8 @@ async fn new_client(
         events,
         children,
         prompts,
+        steering,
+        ..
     } = attached;
     let page = page.context("Cannot resume an uncached stream")?;
     let frontend = frontend(backend);
@@ -470,7 +508,7 @@ async fn new_client(
         pending: None,
         question: None,
         children: ChildDecisions::default(),
-        queued: queue_projection(prompts),
+        queued: queue_projection(prompts, steering),
         writer: Some(writer),
     };
     client.apply_preamble(page, events).await?;
@@ -545,10 +583,15 @@ fn role(control: Control) -> &'static str {
     }
 }
 
-fn queue_projection(prompts: Vec<String>) -> Vec<PendingPrompt> {
-    prompts
+fn queue_projection(prompts: Vec<String>, steering: Option<String>) -> Vec<PendingPrompt> {
+    steering
         .into_iter()
-        .map(|text| PendingPrompt::new(PromptInput::text(text), PromptDelivery::AfterTurn))
+        .map(|text| PendingPrompt::new(PromptInput::text(text), PromptDelivery::Asap))
+        .chain(
+            prompts
+                .into_iter()
+                .map(|text| PendingPrompt::new(PromptInput::text(text), PromptDelivery::AfterTurn)),
+        )
         .collect()
 }
 
@@ -589,6 +632,7 @@ impl Client {
     async fn run_terminal(
         &mut self,
         endpoint: &Endpoint,
+        phases: &mut PhaseTimers,
         reader: Reader,
         executable: Option<(BackendId, PathBuf)>,
         drafts: &mut Option<Drafts>,
@@ -608,9 +652,12 @@ impl Client {
             TerminalOwner::new_with_options(|| Ok(()), sync_output)?,
             ProductionTerminalEvents::new(),
         );
+        phases.mark("terminal setup");
         terminal.negotiate_graphics(&mut events, false).await;
+        phases.mark("terminal graphics negotiation");
+        terminal.enable_transcript_images(crate::transcript_images::load);
         e_tui::syntax::warm_up();
-        e_tui::syntax::start_gpu_worker();
+        phases.mark("syntax warm-up");
         let mut presentation = Presentation::default();
         let mut scheduler = FrameScheduler::new(Instant::now());
         let mut spinner = None;
@@ -622,18 +669,15 @@ impl Client {
         let mut checkpoint_at = drafts
             .as_ref()
             .map(|_| Instant::now() + CHECKPOINT_INTERVAL);
-        let mut models = models::probe(
-            endpoint.state_dir().to_owned(),
-            self.cwd.clone(),
-            executable.clone(),
-        );
+        let mut models = tokio::task::JoinSet::new();
+        let mut first_draw = true;
         loop {
             let now = Instant::now();
             if terminal.set_herdr_fallback_cell_aspect(self.config.herdr_fallback_cell_aspect) {
                 scheduler.request(DirtyReason::Content, now);
             }
             Picker::sync(&mut picker, &self.state, Some(endpoint.state_dir()), || {
-                (self.conversation.clone(), self.cwd.clone(), Source::Shared)
+                (self.conversation.clone(), self.cwd.clone())
             });
             if self.writer.is_none() && reader.take().is_some() {
                 self.shell.runner.cancel_active();
@@ -669,6 +713,18 @@ impl Client {
             if scheduler.take_due(now).is_some() {
                 self.draw(&mut terminal, &mut presentation)?;
                 scheduler.complete(Instant::now());
+                if terminal.images_deferred() {
+                    scheduler.request(DirtyReason::Content, Instant::now());
+                }
+                if std::mem::take(&mut first_draw) {
+                    phases.mark("first draw and submit");
+                    e_tui::syntax::start_gpu_worker();
+                    models = models::probe(
+                        endpoint.state_dir().to_owned(),
+                        self.cwd.clone(),
+                        executable.clone(),
+                    );
+                }
             }
             let size = terminal.size()?;
             let size = TerminalSize {
@@ -783,6 +839,10 @@ impl Client {
                 event = events.next_event() => {
                     let Some(event) = event else { break };
                     let event = event.map_err(anyhow::Error::msg)?;
+                    #[cfg(unix)]
+                    if let Event::Resize(columns, rows) = &event {
+                        terminal.refresh_graphics_cell_pixels(*columns, *rows);
+                    }
                     if self.terminal(event, size, &presentation, endpoint.state_dir(), drafts.as_mut()).await? { break; }
                     if drafts.is_some() {
                         checkpoint_at.get_or_insert_with(|| Instant::now() + CHECKPOINT_INTERVAL);
@@ -833,6 +893,9 @@ impl Client {
                     scheduler.request(DirtyReason::Content, Instant::now());
                 }
                 _ = wait_for_deadline(scheduler.deadline()) => {},
+                _ = terminal.wait_for_graphics_change() => {
+                    scheduler.request(DirtyReason::Content, Instant::now());
+                }
                 _ = e_tui::syntax::gpu_highlights_changed() => {
                     scheduler.request(DirtyReason::Content, Instant::now());
                 }
@@ -920,6 +983,7 @@ impl Client {
             events,
             children,
             prompts,
+            steering,
             ..
         } = attached;
         anyhow::ensure!(
@@ -933,7 +997,7 @@ impl Client {
                 backend,
                 model: route,
             });
-            self.queued = queue_projection(prompts);
+            self.queued = queue_projection(prompts, steering);
             self.question = None;
             let history_view = {
                 let mut state = self.state.lock().unwrap();
@@ -1119,9 +1183,14 @@ impl Client {
                 self.cancel_local_shell();
                 return Ok(false);
             }
-            if !self.queued.is_empty() {
+            if let Some(first) = self.queued.first() {
+                let steering = first.delivery == PromptDelivery::Asap;
                 self.state.lock().unwrap().interaction = interaction;
-                self.request(Some(Action::CancelQueuedPrompt), None).await?;
+                if steering && self.control.controller {
+                    self.error("Codex cannot clear a native steer; wait for consumption");
+                } else {
+                    self.request(Some(Action::CancelQueuedPrompt), None).await?;
+                }
                 return Ok(false);
             }
         }
@@ -1186,8 +1255,8 @@ impl Client {
         }
         if let Some(selector) = worktree {
             if selector.is_empty() {
-                match crate::worktrees::discover(&self.cwd).await {
-                    Ok(Some(checkout)) => match crate::worktrees::describe(
+                match e_server::worktrees::discover(&self.cwd).await {
+                    Ok(Some(checkout)) => match e_server::worktrees::describe(
                         &checkout.project,
                         &checkout.root,
                         &self.cwd,
@@ -1230,17 +1299,17 @@ impl Client {
             self.error("This command is unavailable in shared sessions");
         }
         if let Some(prompt) = prompt {
-            let supports_queue = matches!(self.backend, BackendId::Pi | BackendId::Codex);
-            let after_turn =
-                self.binding.is_some() && (compacting || mapped == Some(KeyAction::SendAfterTurn));
-            if after_turn && !supports_queue {
-                self.error("After-turn queueing is unavailable on this shared backend");
-            } else if supports_queue && !after_turn && mapped == Some(KeyAction::SendAsap) {
-                self.error("ASAP delivery is unavailable in shared sessions; use Send after turn");
+            let delivery = if self.binding.is_none() {
+                None
+            } else if compacting || mapped == Some(KeyAction::SendAfterTurn) {
+                Some(PromptDelivery::AfterTurn)
+            } else if mapped == Some(KeyAction::SendAsap) {
+                Some(PromptDelivery::Asap)
             } else {
-                self.try_checkpoint_draft(drafts);
-                self.prompt(prompt, after_turn).await?;
-            }
+                None
+            };
+            self.try_checkpoint_draft(drafts);
+            self.prompt(prompt, delivery).await?;
         }
         let quit = self.effects(actions).await?;
         if let Some(pending) = &mut self.pending {
@@ -1315,7 +1384,8 @@ impl Client {
             ServerMessage::Attached { .. }
             | ServerMessage::SnapshotEvent { .. }
             | ServerMessage::SnapshotChildDecisions { .. }
-            | ServerMessage::SnapshotPromptQueue { .. } => {
+            | ServerMessage::SnapshotPromptQueue { .. }
+            | ServerMessage::SnapshotSteering { .. } => {
                 bail!("Unexpected shared session attachment state")
             }
             ServerMessage::Error { message } => bail!("e-server: {message}"),
@@ -1418,7 +1488,16 @@ impl Client {
                             .unwrap()
                             .push_task_return(&task, label, 0, first_line);
                     }
-                    Update::PromptQueue(prompts) => self.queued = queue_projection(prompts),
+                    Update::PromptQueue(prompts) => {
+                        self.queued
+                            .retain(|entry| entry.delivery == PromptDelivery::Asap);
+                        self.queued.extend(queue_projection(prompts, None));
+                    }
+                    Update::Steering(text) => {
+                        self.queued
+                            .retain(|entry| entry.delivery != PromptDelivery::Asap);
+                        self.queued.splice(..0, queue_projection(Vec::new(), text));
+                    }
                     Update::Notice(message) => self.notice(message),
                     Update::Failure(message) => {
                         self.state.lock().unwrap().starting_backend = false;
@@ -1513,7 +1592,11 @@ impl Client {
         Ok(())
     }
 
-    async fn prompt(&mut self, prompt: PromptInput, after_turn: bool) -> anyhow::Result<()> {
+    async fn prompt(
+        &mut self,
+        prompt: PromptInput,
+        delivery: Option<PromptDelivery>,
+    ) -> anyhow::Result<()> {
         let Some(text) = prompt
             .plain_text()
             .filter(|text| !text.trim().is_empty() && !text.trim_start().starts_with('/'))
@@ -1522,10 +1605,10 @@ impl Client {
             return Ok(());
         };
         let text = text.to_owned();
-        let action = if after_turn {
-            Action::QueueAfterTurn { text }
-        } else {
-            Action::Prompt { text }
+        let action = match delivery {
+            Some(PromptDelivery::AfterTurn) => Action::QueueAfterTurn { text },
+            Some(PromptDelivery::Asap) => Action::Steer { text },
+            None => Action::Prompt { text },
         };
         self.request(Some(action), Some(prompt)).await
     }

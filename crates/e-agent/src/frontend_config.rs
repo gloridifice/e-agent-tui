@@ -1,13 +1,6 @@
-//! Filesystem persistence for frontend configuration in Pi mode.
+use std::path::{Path, PathBuf};
 
-use std::{
-    io::Write,
-    path::{Path, PathBuf},
-};
-
-use serde::Serialize;
-
-pub use e_tui::Config;
+use e_tui::Config;
 
 /// Shared frontend configuration, using `~/.config/e` on macOS too.
 pub fn config_dir() -> PathBuf {
@@ -38,14 +31,7 @@ pub fn themes_dir() -> PathBuf {
     config_dir().join("themes")
 }
 
-pub fn load() -> Config {
-    let mut config = load_shared();
-    // Pi's in-process runner uses a runtime-only mode label.
-    config.default_mode = "pi".into();
-    config
-}
-
-pub(crate) fn load_shared() -> Config {
+pub(crate) fn load() -> Config {
     let path = config_path();
     let mut config = match std::fs::read_to_string(&path) {
         Ok(text) => Config::user_toml_or_default(&text),
@@ -66,9 +52,6 @@ pub(crate) fn load_shared() -> Config {
 }
 
 pub fn save(config: &Config, frontend: e_tui::FrontendKind) -> Result<(), String> {
-    let _guard = crate::file_opener::CONFIG_WRITE
-        .try_lock()
-        .map_err(|_| "Frontend config is being updated; try again shortly".to_owned())?;
     let path = config_path();
     if frontend == e_tui::FrontendKind::Dsh {
         save_shared(&path, config, false)
@@ -89,7 +72,7 @@ fn save_shared(path: &Path, config: &Config, preserve_mode: bool) -> Result<(), 
     };
     let mut config = config.clone();
     if preserve_mode {
-        // Pi's runtime-only mode must not overwrite the shared DSH default.
+        // Only the DSH frontend may update the DSH default mode.
         config.default_mode = persisted.default_mode;
     }
     config.file_opener = persisted.file_opener;
@@ -100,89 +83,9 @@ fn save_shared(path: &Path, config: &Config, preserve_mode: bool) -> Result<(), 
     std::fs::write(path, text).map_err(|error| error.to_string())
 }
 
-pub struct ModelAliasSnapshot {
-    directory: tempfile::TempDir,
-    path: PathBuf,
-    current: Vec<u8>,
-}
-
-impl ModelAliasSnapshot {
-    pub async fn new(config: &Config) -> anyhow::Result<Self> {
-        let directory = tokio::task::spawn_blocking(tempfile::tempdir).await??;
-        let path = directory.path().join("model-aliases.json");
-        let mut snapshot = Self {
-            directory,
-            path,
-            current: Vec::new(),
-        };
-        snapshot.update(config).await?;
-        Ok(snapshot)
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub async fn update(&mut self, config: &Config) -> anyhow::Result<()> {
-        #[derive(Serialize)]
-        struct Alias<'a> {
-            letter: char,
-            agent: &'static str,
-            provider: &'a str,
-            model: &'a str,
-            thinking: Option<&'a str>,
-        }
-
-        let entries: Vec<_> = ('a'..='z')
-            .filter_map(|letter| {
-                let (agent, mark) = config.marked_route(letter)?;
-                Some(Alias {
-                    letter,
-                    agent: agent.name(),
-                    provider: &mark.provider,
-                    model: &mark.model,
-                    thinking: config.saved_route_effort(agent, &mark.provider, &mark.model),
-                })
-            })
-            .collect();
-        let data = serde_json::to_vec(&entries)?;
-        if data != self.current {
-            let directory = self.directory.path().to_owned();
-            let path = self.path.clone();
-            self.current = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                let mut file = tempfile::NamedTempFile::new_in(directory)?;
-                file.write_all(&data)?;
-                file.persist(path)?;
-                Ok(data)
-            })
-            .await??;
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn alias_snapshot_preserves_owner_and_effort_when_reassigned() {
-        use e_runtime::BackendId::{Codex, Pi};
-        let mut config = Config::default().for_backend("pi");
-        config.toggle_route_mark('s', Pi, "shared", "m");
-        config.model_default_efforts.set("shared", "m", "high");
-        let mut snapshot = ModelAliasSnapshot::new(&config).await.unwrap();
-        let entries = |snapshot: &ModelAliasSnapshot| -> serde_json::Value {
-            serde_json::from_slice(&std::fs::read(snapshot.path()).unwrap()).unwrap()
-        };
-        assert_eq!(entries(&snapshot)[0]["agent"], "pi");
-        config.toggle_route_mark('s', Codex, "shared", "m");
-        snapshot.update(&config).await.unwrap();
-        assert_eq!(
-            entries(&snapshot),
-            serde_json::json!([{"letter":"s","agent":"codex","provider":"shared","model":"m","thinking":null}])
-        );
-    }
 
     #[test]
     fn saving_shared_settings_preserves_dsh_mode() {

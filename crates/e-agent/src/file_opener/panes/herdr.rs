@@ -478,13 +478,6 @@ impl Herdr {
             .await?
         })
     }
-
-    pub fn close(&self, pane: &Pane, deadline: Instant) -> Result<()> {
-        self.same_pane(pane, deadline)?;
-        let result = self.request(&["pane", "close", &pane.pane_id], deadline)?;
-        ensure!(result["type"] == "ok", "Herdr did not confirm pane closure");
-        Ok(())
-    }
 }
 
 pub(super) fn split_rejected(error: &anyhow::Error) -> bool {

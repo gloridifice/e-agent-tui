@@ -41,10 +41,12 @@ async fn run() -> io::Result<()> {
     );
     let mut handlers = JoinSet::new();
     let shutdown = shutdown();
-    tokio::pin!(shutdown);
+    let idle = service.stop_when_idle();
+    tokio::pin!(shutdown, idle);
     let result = loop {
         tokio::select! {
             result = &mut shutdown => break result,
+            _ = &mut idle => break Ok(()),
             _ = handlers.join_next(), if !handlers.is_empty() => (),
             incoming = listener.accept(), if handlers.len() < MAX_CLIENTS => {
                 match incoming {

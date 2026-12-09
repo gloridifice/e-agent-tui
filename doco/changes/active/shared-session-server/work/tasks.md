@@ -14,6 +14,7 @@
   - Acceptance: One actor/lease and at most one current binding per conversation; lazy attach, backend switching, pending decisions, delegation and storage recovery retain their existing safeguards.
   - Approved DSH protocol upgrade: verify two sequential prompts on a peer with native correlation, rejecting stale, duplicate and unrelated events. Incompatible or evidence-limited peers must not silently unlock another send. See [shared DSH](shared-dsh.md).
   - Blocked: Native DSH multi-turn acceptance needs an operation-qualified upstream terminal fence. The installed host confirms inbox admission only.
+  - Blocked: Ordinary Pi ASAP needs a native operation- and run-qualified consumption fence; Pi 1.6.0 correlates only custom messages, which change ordinary input behavior. See the [cutover evidence and upstream requirements](server-only-cutover.md#pi-asap-blocked-on-native-correlation).
 - [ ] 2.4 Implement subscriptions, control transfer and reconnect in server and frontend.
   - Dependencies: 2.3
   - Acceptance: Two independent clients share one run. Test mid-stream attach, simultaneous takeover, stale mutation and approval rejection, pending approval across disconnect, slow reader and last-detach reconnect; no duplicate execution or snapshot gaps. Drafts and views stay independent; interactive e never hosts an adapter.

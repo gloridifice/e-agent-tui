@@ -222,35 +222,6 @@ impl PaneEngine {
             });
         live
     }
-
-    pub(super) fn close_owned(&mut self) -> Result<()> {
-        if self.panes.is_empty() {
-            return Ok(());
-        }
-        let herdr = Herdr::detect()?;
-        let deadline = Instant::now() + REGISTRY_TIMEOUT;
-        let mut failures = 0;
-        self.panes
-            .retain(|pane| match pane.state(&herdr, deadline) {
-                State::Gone => {
-                    pane.session.remove();
-                    false
-                }
-                State::Live if herdr.close(&pane.pane, deadline).is_ok() => {
-                    pane.session.remove();
-                    false
-                }
-                _ => {
-                    failures += 1;
-                    true
-                }
-            });
-        ensure!(
-            failures == 0,
-            "Could not confirm or close {failures} editor pane(s); they were not retried"
-        );
-        Ok(())
-    }
 }
 
 impl OwnedPane {

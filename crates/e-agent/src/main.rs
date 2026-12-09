@@ -1,32 +1,33 @@
 #![deny(clippy::significant_drop_in_scrutinee)]
 
-mod backends;
-mod command_port;
 mod composer_artifacts;
-mod delegation;
 mod dsh;
+mod effects;
 mod file_opener;
-mod local_conversation;
-mod pi;
+mod frontend_config;
+mod path_completion;
 mod resume_picker;
 mod shared_frontend;
+mod shell_runner;
+mod startup_model;
 mod task_view;
 mod transcript;
-mod worktrees;
+mod transcript_images;
 
 use anyhow::{bail, Context};
 use e_agent::storage::{ArtifactId, ConversationId, Store, TaskId};
 use e_runtime::BackendId;
 
 const HELP: &str = "e [--state-dir <path>] [--agent pi|dsh|codex|antigravity] [native options]\n\n\
-    Pi (default): --cwd <dir>, --approve | --no-approve, --pi <executable>\n\
+    Pi (default): --cwd <dir>, --approve | --no-approve, --pi <absolute path>\n\
     DSH:         --url <ws-url>\n\
     Codex:       --cwd <dir>, --executable <absolute path>\n\
     Antigravity: --cwd <dir>, --executable <absolute path> (requires installed agy; live ACP unverified)\n\n\
-    Interactive sessions start or reuse the local e-server. Set EAGENT_SHARED_SESSION=0 for the legacy runner.\n\
+    Interactive sessions require a compatible local e-server; install both binaries together.\n\
+    DSH currently supports one prompt attempt per live conversation; settlement is unconfirmed.\n\
     --state-dir <absolute path>  Override the private application storage root\n\n\
     Scratch workspace: e [--state-dir <path>] new [--agent <backend>] [native options except --cwd]\n\n\
-    Recent conversations: e [--state-dir <path>] resume\n\
+    List recent conversations (offline): e [--state-dir <path>] resume\n\
     Open an e conversation: e [--state-dir <path>] resume <e-id>\n\
                             e [--state-dir <path>] --resume|-r <e-id>\n\n\
     History: e [--state-dir <path>] history list [after-id]\n\
@@ -81,11 +82,7 @@ async fn run() -> anyhow::Result<()> {
         if args.next().is_some() {
             bail!("resume accepts only an e conversation ID");
         }
-        let id = ConversationId::parse(&id)?;
-        if shared_frontend::enabled() {
-            return shared_frontend::resume(id, state_dir).await;
-        }
-        return pi::entry(None, Vec::new(), state_dir, pi::Launch::Resume(id)).await;
+        return shared_frontend::resume(ConversationId::parse(&id)?, state_dir).await;
     }
     if args.peek().is_some_and(|arg| arg == "history") {
         args.next();
@@ -121,13 +118,7 @@ async fn run() -> anyhow::Result<()> {
             bail!("--state-dir does not apply to DSH maintenance");
         }
         args.next();
-        let command = args
-            .next()
-            .context("expected `e dsh setup` or `e dsh clean`")?;
-        if !matches!(command.as_str(), "setup" | "clean") || args.next().is_some() {
-            bail!("expected `e dsh setup` or `e dsh clean`");
-        }
-        return dsh::entry(vec![command]);
+        return dsh::maintenance(args);
     }
     let scratch = args.peek().is_some_and(|arg| arg == "new");
     if scratch {
@@ -163,16 +154,5 @@ async fn run() -> anyhow::Result<()> {
         }
         _ => {}
     }
-    if shared_frontend::enabled() {
-        return shared_frontend::fresh(backend, native, state_dir, scratch).await;
-    }
-    let launch = if scratch {
-        if native.iter().any(|arg| arg == "--cwd") {
-            bail!("e new chooses its own workspace; --cwd cannot be supplied");
-        }
-        pi::Launch::Scratch
-    } else {
-        pi::Launch::Workspace
-    };
-    pi::entry(backend, native, state_dir, launch).await
+    shared_frontend::fresh(backend, native, state_dir, scratch).await
 }

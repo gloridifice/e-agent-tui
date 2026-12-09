@@ -8,8 +8,8 @@ use rusqlite::{
 use serde::Serialize;
 
 use super::{
-    label, workspace_path, BindingId, Conversation, ConversationId, Error, Result, RunId, Store,
-    TaskId, MAX_SUMMARY_BYTES, PAGE_SIZE,
+    label, workspace_path, BindingId, Conversation, ConversationId, Error, LocalRecordPage, Record,
+    RecordContent, RecordId, Result, RunId, Store, TaskId, MAX_SUMMARY_BYTES, PAGE_SIZE,
 };
 
 pub const ACTIVE_TASK_LIMIT: i64 = 3;
@@ -20,6 +20,7 @@ const COLUMNS: &str =
     "id, conversation, parent_binding, parent_epoch, parent_run, target_agent, depth,
     child_state, delivery_state, prompt_summary, result_summary, error_reason, created_unix_ms,
     updated_unix_ms, dismissed_unix_ms";
+const CHILD: &str = "(SELECT id FROM conversations WHERE delegated_task = app_tasks.id)";
 const BLOCKING: &str = "dismissed_unix_ms IS NULL AND delivery_state <> 'Consumed'";
 
 macro_rules! state {
@@ -79,6 +80,7 @@ pub struct AppTask {
     pub updated_unix_ms: i64,
     pub dismissed_unix_ms: Option<i64>,
     pub workspace: Option<String>,
+    pub child_conversation: Option<ConversationId>,
 }
 
 pub struct TaskAdmission {
@@ -89,6 +91,36 @@ pub struct TaskAdmission {
     pub target_agent: String,
     pub prompt_summary: String,
     pub workspace: PathBuf,
+}
+
+pub struct TaskTranscript {
+    parent: Conversation,
+    id: ConversationId,
+    binding: BindingId,
+    run: RunId,
+}
+
+impl TaskTranscript {
+    pub fn id(&self) -> &ConversationId {
+        &self.id
+    }
+
+    pub async fn append(&self, content: RecordContent) -> Result<()> {
+        let child = self.id.clone();
+        let record = Record {
+            id: RecordId::random()?,
+            binding: self.binding.clone(),
+            run: Some(self.run.clone()),
+            native_item: None,
+            content,
+            attachments: Vec::new(),
+        };
+        super::check_record(&record)?;
+        self.parent
+            .request(move |db, _| db.append(&child, record))
+            .await?;
+        Ok(())
+    }
 }
 
 impl Store {
@@ -110,8 +142,9 @@ impl Store {
                 return Ok(Vec::new());
             }
             let workspace = if version >= 7 { "workspace" } else { "NULL" };
+            let child = if version >= 11 { CHILD } else { "NULL" };
             let mut query = db.sql.prepare(&format!(
-                "SELECT {COLUMNS}, {workspace} FROM app_tasks WHERE conversation = ? AND id > ? ORDER BY id LIMIT ?"
+                "SELECT {COLUMNS}, {workspace}, {child} FROM app_tasks WHERE conversation = ? AND id > ? ORDER BY id LIMIT ?"
             ))?;
             let rows = query.query_map(params![id, after.as_ref().map_or("", TaskId::as_str), PAGE_SIZE as i64], task_row)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -138,7 +171,7 @@ impl Conversation {
     pub async fn tasks(&self) -> Result<Vec<AppTask>> {
         self.request(|db, id| {
             let mut query = db.sql.prepare(&format!(
-                "SELECT {COLUMNS}, workspace FROM app_tasks WHERE conversation = ?
+                "SELECT {COLUMNS}, workspace, {CHILD} FROM app_tasks WHERE conversation = ?
                  ORDER BY ({BLOCKING}) DESC, created_unix_ms DESC, id LIMIT ?"
             ))?;
             let rows = query.query_map(params![id, PAGE_SIZE as i64], task_row)?;
@@ -152,7 +185,7 @@ impl Conversation {
             Ok(db
                 .sql
                 .query_row(
-                    &format!("SELECT {COLUMNS}, workspace FROM app_tasks WHERE conversation = ? AND id = ?"),
+                    &format!("SELECT {COLUMNS}, workspace, {CHILD} FROM app_tasks WHERE conversation = ? AND id = ?"),
                     params![id, task],
                     task_row,
                 )
@@ -168,13 +201,31 @@ impl Conversation {
     ) -> Result<Option<AppTask>> {
         self.request(move |db, id| {
             Ok(db.sql.query_row(
-                &format!("SELECT {COLUMNS}, workspace FROM app_tasks WHERE conversation = ? AND parent_binding = ?
+                &format!("SELECT {COLUMNS}, workspace, {CHILD} FROM app_tasks WHERE conversation = ? AND parent_binding = ?
                     AND parent_epoch = ? AND child_state IN ('Completed', 'Failed', 'Cancelled')
                     AND delivery_state = 'Pending' AND dismissed_unix_ms IS NULL
                     ORDER BY updated_unix_ms, id LIMIT 1"),
                 params![id, binding, epoch], task_row,
             ).optional()?)
         }).await
+    }
+
+    pub async fn task_history(&self, task: TaskId) -> Result<Option<LocalRecordPage>> {
+        self.request(move |db, id| {
+            let child = db
+                .sql
+                .query_row(
+                    "SELECT c.id FROM conversations c JOIN app_tasks t ON c.delegated_task = t.id
+                 WHERE t.conversation = ? AND t.id = ?",
+                    params![id, task],
+                    |row| row.get::<_, ConversationId>(0),
+                )
+                .optional()?;
+            child
+                .map(|child| db.recent_records(&child, db.watermark(&child)?))
+                .transpose()
+        })
+        .await
     }
 
     pub async fn has_unsettled_tasks(&self) -> Result<bool> {
@@ -197,7 +248,7 @@ impl Conversation {
 
     /// Reserve a ledger slot before launching work. The caller still owns policy
     /// qualification, authorization and worker lifespan.
-    pub async fn queue_task(&self, entry: TaskAdmission) -> Result<()> {
+    pub async fn queue_task(&self, entry: TaskAdmission) -> Result<TaskTranscript> {
         label(&entry.target_agent, 256)?;
         let workspace = workspace_path(&entry.workspace)?;
         if entry.parent_epoch <= 0
@@ -206,6 +257,10 @@ impl Conversation {
         {
             return Err(Error::Invalid("invalid task epoch or prompt summary"));
         }
+        let child = ConversationId::random()?;
+        let binding = BindingId::random()?;
+        let run = RunId::random()?;
+        let (child_id, child_binding) = (child.clone(), binding.clone());
         self.request(move |db, id| {
             let tx = db.sql.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if tx.query_row("SELECT active_binding FROM conversations WHERE id = ? AND deleted = 0",
@@ -229,9 +284,23 @@ impl Conversation {
                 params![entry.id, id, entry.parent_binding, entry.parent_epoch, entry.parent_run,
                     entry.target_agent, entry.prompt_summary, workspace],
             )?;
+            tx.execute(
+                "INSERT INTO conversations (id, workspace, title, delegated_task) VALUES (?, ?, ?, ?)",
+                params![child_id, workspace, super::DEFAULT_CONVERSATION_TITLE, entry.id],
+            )?;
+            tx.execute(
+                "INSERT INTO bindings (conversation, id, agent_instance, compatibility) VALUES (?, ?, ?, 'delegated')",
+                params![child_id, child_binding, entry.target_agent],
+            )?;
             tx.commit()?;
             Ok(())
-        }).await
+        }).await?;
+        Ok(TaskTranscript {
+            parent: self.clone(),
+            id: child,
+            binding,
+            run,
+        })
     }
 
     /// Persist native outcome before handing the result to the parent.
@@ -334,5 +403,6 @@ fn task_row(row: &Row<'_>) -> rusqlite::Result<AppTask> {
         updated_unix_ms: row.get(13)?,
         dismissed_unix_ms: row.get(14)?,
         workspace: row.get(15)?,
+        child_conversation: row.get(16)?,
     })
 }

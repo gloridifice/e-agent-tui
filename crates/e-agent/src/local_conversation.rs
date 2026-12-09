@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use anyhow::Context;
 use e_agent::storage::{
     Conversation, ConversationId, GitCheckout, LocalRecord, RecordContent, Store, TaskId,
     Watermark, DEFAULT_CONVERSATION_TITLE,
@@ -312,14 +313,55 @@ impl LocalConversation {
                             ""
                         }
                     ));
+                    let line = lines.last_mut().expect("task line");
                     if let Some(workspace) = task.workspace {
-                        lines
-                            .last_mut()
-                            .expect("task line")
-                            .push_str(&format!(" · {workspace}"));
+                        line.push_str(&format!(" · {workspace}"));
+                    }
+                    if let Some(child) = task.child_conversation {
+                        line.push_str(&format!(" · child {}", child.as_str()));
                     }
                 }
+                lines.push("Use /tasks show <task-id> to read recent child history.".into());
                 Ok(lines.join("\n"))
+            }
+            AppTaskAction::Show(raw) => {
+                let lease = self.lease.as_ref().context("No saved application tasks")?;
+                let task = crate::delegation::lookup(lease, &raw).await?;
+                let Some(child) = task.child_conversation else {
+                    return Ok("This task has no saved child history.".into());
+                };
+                let page = lease
+                    .task_history(task.id)
+                    .await?
+                    .context("Child history is unavailable")?;
+                let mut lines = Vec::new();
+                let mut remaining = 12 * 1024;
+                for (_, entry) in page.entries.into_iter().rev() {
+                    let LocalRecord::Captured(record) = entry else {
+                        continue;
+                    };
+                    let mut line = serde_json::to_string(&record.content)?;
+                    if line.len() > remaining {
+                        line.truncate(line.floor_char_boundary(remaining));
+                        line.push_str(" …");
+                        lines.push(line);
+                        break;
+                    }
+                    remaining -= line.len();
+                    lines.push(line);
+                }
+                let id = child.as_str();
+                let mut result = format!(
+                    "Recent child history (read-only): {id}\nFull history: e history read {id}"
+                );
+                if lines.is_empty() {
+                    result.push_str("\nNo transcript entries have been captured yet.");
+                }
+                for line in lines.into_iter().rev() {
+                    result.push('\n');
+                    result.push_str(&line);
+                }
+                Ok(result)
             }
             AppTaskAction::Dismiss(raw) => {
                 let task = TaskId::parse(&raw)?;

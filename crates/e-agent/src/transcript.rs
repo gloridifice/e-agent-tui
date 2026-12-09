@@ -588,27 +588,6 @@ impl LiveTranscript {
                 }
                 RecordContent::User { text: text.clone() }
             }
-            TimelineFact::AssistantMessage { text, .. } if !text.is_empty() => {
-                RecordContent::Assistant {
-                    text: bounded(text, storage::MAX_TEXT_BYTES),
-                }
-            }
-            TimelineFact::ToolResult { state, .. }
-                if matches!(
-                    state,
-                    ActivityState::Success | ActivityState::Failure | ActivityState::Cancelled
-                ) =>
-            {
-                RecordContent::ToolSummary {
-                    tool: "native tool".into(),
-                    summary: match state {
-                        ActivityState::Success => "Completed",
-                        ActivityState::Failure => "Failed",
-                        _ => "Cancelled",
-                    }
-                    .into(),
-                }
-            }
             TimelineFact::TurnEnd {
                 reason,
                 error_message,
@@ -644,7 +623,10 @@ impl LiveTranscript {
                 }
                 RecordContent::RunOutcome { outcome }
             }
-            _ => return Ok(()),
+            _ => match finalized_content(fact) {
+                Some(content) => content,
+                None => return Ok(()),
+            },
         };
         if let Some(input) = &mut self.native_input {
             if input.state == DeliveryState::Uncertain {
@@ -683,6 +665,27 @@ impl LiveTranscript {
         self.conversation.append(self.record(run, content)?).await?;
         Ok(())
     }
+}
+
+pub(crate) fn finalized_content(fact: &TimelineFact) -> Option<RecordContent> {
+    Some(match fact {
+        TimelineFact::AssistantMessage { text, .. } if !text.is_empty() => {
+            RecordContent::Assistant {
+                text: bounded(text, storage::MAX_TEXT_BYTES),
+            }
+        }
+        TimelineFact::ToolResult { state, .. } => RecordContent::ToolSummary {
+            tool: "native tool".into(),
+            summary: match state {
+                ActivityState::Success => "Completed",
+                ActivityState::Failure => "Failed",
+                ActivityState::Cancelled => "Cancelled",
+                _ => return None,
+            }
+            .into(),
+        },
+        _ => return None,
+    })
 }
 
 fn bounded(text: &str, max: usize) -> String {
@@ -764,11 +767,18 @@ pub(crate) async fn pending(store: &Store, id: ConversationId) -> anyhow::Result
 
 pub(crate) async fn read(store: &Store, id: ConversationId) -> anyhow::Result<()> {
     use std::io::Write;
-    let conversation = store.acquire(id).await?;
-    let through = conversation.watermark().await?;
+    let (through, lease) = if let Some(through) = store.delegated_watermark(id.clone()).await? {
+        (through, None)
+    } else {
+        let conversation = store.acquire(id.clone()).await?;
+        (conversation.watermark().await?, Some(conversation))
+    };
     let mut after = storage::Watermark::default();
     loop {
-        let page = conversation.records(through, after).await?;
+        let page = match &lease {
+            Some(conversation) => conversation.records(through, after).await?,
+            None => store.delegated_records(id.clone(), through, after).await?,
+        };
         for (_, record) in page.records {
             writeln!(
                 std::io::stdout().lock(),

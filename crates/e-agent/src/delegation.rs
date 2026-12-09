@@ -147,7 +147,7 @@ impl Delegation {
             );
             return Ok((status(&existing), false));
         }
-        lease
+        let history = lease
             .queue_task(TaskAdmission {
                 id: task.clone(),
                 parent_binding: parent.binding.clone(),
@@ -158,6 +158,7 @@ impl Delegation {
                 workspace: workspace.clone(),
             })
             .await?;
+        let child_conversation = history.id().clone();
         let (signal, cancel) = watch::channel(false);
         let (reply, replies) = mpsc::channel(4);
         let retry = ChildRetry {
@@ -172,7 +173,8 @@ impl Delegation {
         };
         let (lease, id, brief) = (lease.clone(), task.clone(), prompt.to_owned());
         let job = self.jobs.spawn(async move {
-            let result = child::run(lease, id.clone(), binding, launch, brief, ports).await;
+            let result =
+                child::run(lease, id.clone(), binding, launch, brief, ports, history).await;
             (id, backend, result)
         });
         self.children.insert(
@@ -186,7 +188,7 @@ impl Delegation {
             },
         );
         Ok((
-            json!({"task_id":task, "agent":agent, "workspace":workspace, "status":"running", "next":RUNNING_TASK_NEXT}),
+            json!({"task_id":task, "child_conversation":child_conversation, "agent":agent, "workspace":workspace, "status":"running", "next":RUNNING_TASK_NEXT}),
             true,
         ))
     }
@@ -420,6 +422,9 @@ pub(crate) async fn lookup(lease: &Conversation, id: &str) -> anyhow::Result<App
 pub(crate) fn status(task: &AppTask) -> Value {
     let mut payload = json!({"task_id": task.id, "agent": task.target_agent, "status": task.child_state.as_str().to_ascii_lowercase(),
         "delivery_state": task.delivery_state, "workspace": task.workspace, "result": task.result_summary, "error": task.error_reason});
+    if let Some(child) = &task.child_conversation {
+        payload["child_conversation"] = json!(child);
+    }
     if matches!(
         task.child_state,
         TaskChildState::Queued | TaskChildState::Running | TaskChildState::Cancelling

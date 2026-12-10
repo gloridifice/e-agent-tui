@@ -785,7 +785,6 @@ mod tests {
                         toast: None,
                         input_page: None,
                         settings: None,
-                        login: None,
                         approval: None,
                         queue: &[],
                         pane_resize: Default::default(),

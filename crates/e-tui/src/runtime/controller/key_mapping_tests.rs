@@ -89,17 +89,21 @@ impl Harness {
     }
 
     fn agent_fact(&mut self, sequence: u64, fact: crate::agent::TimelineFact) -> Vec<UiAction> {
+        self.agent_event(AgentEvent::Timeline(crate::agent::TimelineEvent::Append(
+            crate::agent::TimelineRecord {
+                sequence: Some(sequence),
+                time_ms: None,
+                surface: None,
+                source_sequences: Vec::new(),
+                fact,
+            },
+        )))
+    }
+
+    fn agent_event(&mut self, event: AgentEvent) -> Vec<UiAction> {
         let i = &mut self.interaction;
         RuntimeController::apply_agent(
-            AgentEvent::Timeline(crate::agent::TimelineEvent::Append(
-                crate::agent::TimelineRecord {
-                    sequence: Some(sequence),
-                    time_ms: None,
-                    surface: None,
-                    source_sequences: Vec::new(),
-                    fact,
-                },
-            )),
+            event,
             &self.state,
             &mut RuntimeUiState {
                 scroll: &mut i.scroll,
@@ -129,7 +133,6 @@ impl Harness {
                         toast: None,
                         input_page: None,
                         settings: None,
-                        login: None,
                         approval: None,
                         queue: &[],
                         pane_resize: PaneResizeState::default(),
@@ -138,6 +141,360 @@ impl Harness {
             })
             .unwrap();
     }
+}
+
+#[test]
+fn shared_native_commands_wait_for_server_ownership() {
+    use crate::agent::SessionEvent;
+    let mut h = Harness::new("");
+    {
+        let mut state = h.state.lock().unwrap();
+        state.application_conversation = true;
+        state.frontend = crate::FrontendKind::Pi;
+        state.session.session_id = Some("attached".into());
+    }
+    h.interaction
+        .input
+        .restore_text("/compact keep decisions".into());
+    let effects = h.press(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(effects.iter().any(|effect| matches!(effect,
+        UiAction::Agent(AgentRequest::Command { line, .. }) if line == "/compact keep decisions")));
+    assert!(
+        h.state.lock().unwrap().is_fully_idle(),
+        "an unacknowledged or rejected command must not leave speculative work"
+    );
+    h.agent_event(AgentEvent::Session(SessionEvent::ControlPending(true)));
+    h.agent_event(AgentEvent::Interaction(
+        crate::agent::InteractionEvent::CommandResult {
+            id: "native-result".into(),
+            outcome: "success".into(),
+            text: None,
+        },
+    ));
+    assert!(
+        !h.state.lock().unwrap().is_fully_idle(),
+        "command output is not the server's settlement fence"
+    );
+    h.agent_event(AgentEvent::Session(SessionEvent::ControlPending(false)));
+    assert!(h.state.lock().unwrap().is_fully_idle());
+}
+
+#[test]
+fn shared_unavailable_commands_preserve_draft_and_idle() {
+    for line in ["/login", "/logout", "/btw why", "/fork", "/side new"] {
+        let mut h = Harness::new("");
+        {
+            let mut state = h.state.lock().unwrap();
+            state.application_conversation = true;
+            state.frontend = crate::FrontendKind::Pi;
+            state.session.session_id = Some("attached".into());
+        }
+        h.interaction.input.restore_text(line.into());
+        let effects = h.press(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, UiAction::Agent(_))),
+            "unsupported command dispatched: {line}"
+        );
+        assert_eq!(h.interaction.input.buf, line);
+        assert!(h.interaction.input_page.is_none());
+        assert!(h.state.lock().unwrap().first_record.is_none());
+        assert!(
+            h.state.lock().unwrap().is_fully_idle(),
+            "rejection left work behind: {line}"
+        );
+    }
+}
+
+#[test]
+fn shared_mcp_only_exposes_controls_for_the_attached_agent() {
+    use crate::mcp::McpRequest;
+    for (frontend, available, input, expected) in [
+        (crate::FrontendKind::Pi, true, "/mcp", Some("get")),
+        (
+            crate::FrontendKind::Pi,
+            true,
+            "/mcp login fixture",
+            Some("login"),
+        ),
+        (crate::FrontendKind::Pi, false, "/mcp", None),
+        (crate::FrontendKind::Codex, false, "/mcp", Some("get")),
+        (
+            crate::FrontendKind::Codex,
+            false,
+            "/mcp reload",
+            Some("reload"),
+        ),
+        (
+            crate::FrontendKind::Codex,
+            false,
+            "/mcp login fixture",
+            None,
+        ),
+        (crate::FrontendKind::Antigravity, false, "/mcp", None),
+    ] {
+        let mut h = Harness::new("");
+        {
+            let mut app = h.state.lock().unwrap();
+            app.application_conversation = true;
+            app.frontend = frontend;
+            app.session.session_id = Some("attached".into());
+            app.mcp_available = available;
+        }
+        h.interaction.input.restore_text(input.into());
+        let effects = h.press(KeyCode::Enter, KeyModifiers::NONE);
+        let actual = effects.iter().find_map(|effect| match effect {
+            UiAction::Agent(AgentRequest::Mcp(McpRequest::Get { .. })) => Some("get"),
+            UiAction::Agent(AgentRequest::Mcp(McpRequest::Reload { .. })) => Some("reload"),
+            UiAction::Agent(AgentRequest::Mcp(McpRequest::Action {
+                operation: crate::mcp::McpOperation::Login,
+                ..
+            })) => Some("login"),
+            UiAction::Agent(other) => {
+                panic!("MCP dispatched an unexpected native action: {other:?}")
+            }
+            _ => None,
+        });
+        assert_eq!(
+            actual, expected,
+            "unexpected handling for {frontend:?}: {input}"
+        );
+        assert_eq!(h.state.lock().unwrap().mcp.is_some(), expected.is_some());
+        if expected.is_none() {
+            assert_eq!(h.interaction.input.buf, input);
+        }
+    }
+}
+
+#[test]
+fn shared_records_preserve_exact_input_until_server_acceptance() {
+    use crate::agent::{ModelDescriptor, ModelProvider, ModelSelection};
+    for (input, body, temporary) in [
+        ("/plan inspect  this", "/plan inspect  this", false),
+        (
+            "/skill:review accompanying message",
+            "/skill:review accompanying message",
+            false,
+        ),
+        (
+            "/skill review accompanying message",
+            "/skill review accompanying message",
+            false,
+        ),
+        ("review  ", "exact  macro\r\nbody  ", false),
+        ("routed", "temporary body", true),
+        ("marked", "inner marked body", true),
+        ("//a marked body", "marked body", true),
+    ] {
+        let mut h = Harness::new("");
+        h.config.model_marks.toggle('a', "p", "m");
+        for (id, prompt, model) in [
+            ("review", "exact  macro\r\nbody  ", None),
+            ("routed", "temporary body", Some("p/m")),
+            ("marked", "//a inner marked body", None),
+        ] {
+            h.config
+                .prompt_macros
+                .set(crate::prompt_macros::PromptMacro {
+                    id: id.into(),
+                    prompt: prompt.into(),
+                    model: model.map(Into::into),
+                    effort: None,
+                });
+        }
+        {
+            let mut state = h.state.lock().unwrap();
+            state.config = h.config.clone();
+            state.application_conversation = true;
+            state.frontend = crate::FrontendKind::Pi;
+            state.session.session_id = Some("attached".into());
+            state.catalogs.model_providers = vec![ModelProvider {
+                id: "p".into(),
+                name: "Provider".into(),
+                models: vec![ModelDescriptor {
+                    id: "m".into(),
+                    name: "Model".into(),
+                    description: None,
+                    context_window: None,
+                    reasoning: None,
+                }],
+            }];
+            state.catalogs.current_model = Some(ModelSelection {
+                provider: "p".into(),
+                model: "original".into(),
+                reasoning_effort: None,
+            });
+        }
+        h.interaction.input.restore_text(input.into());
+        let effects = h.press(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, UiAction::Agent(_))));
+        assert!(h.interaction.queue.is_empty());
+        assert_eq!(h.interaction.input.buf, input);
+        let mut state = h.state.lock().unwrap();
+        let record = state
+            .first_record
+            .take()
+            .unwrap_or_else(|| panic!("no shared Record for {input}"));
+        assert_eq!(record.prompt.plain_text(), Some(body));
+        assert_eq!(
+            record.restore_route,
+            !input.starts_with('/') || input.starts_with("//")
+        );
+        assert_eq!(record.recovery_input().plain_text(), Some(input));
+        assert_eq!(
+            record
+                .prompt_state
+                .model
+                .as_ref()
+                .map(|model| model.model.as_str()),
+            temporary.then_some("m")
+        );
+        assert!(state.is_fully_idle());
+    }
+}
+
+#[test]
+fn shared_local_macros_keep_their_original_effect_owner() {
+    for (body, override_model) in [
+        ("/reload", false),
+        ("! echo macro", false),
+        ("/help", false),
+        ("/reload", true),
+    ] {
+        let mut h = Harness::new("");
+        h.config
+            .prompt_macros
+            .set(crate::prompt_macros::PromptMacro {
+                id: "runmacro".into(),
+                prompt: body.into(),
+                model: override_model.then(|| "p/m".into()),
+                effort: None,
+            });
+        {
+            let mut state = h.state.lock().unwrap();
+            state.application_conversation = true;
+            state.frontend = crate::FrontendKind::Pi;
+            state.session.session_id = Some("attached".into());
+        }
+        h.interaction.input.restore_text("runmacro".into());
+        let effects = h.press(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(h.state.lock().unwrap().first_record.is_none());
+        assert!(h.interaction.queue.is_empty());
+        if override_model {
+            assert!(effects.is_empty());
+            assert_eq!(h.interaction.input.buf, "runmacro");
+        } else if body == "/reload" {
+            assert!(effects.iter().any(|effect| matches!(effect, UiAction::Agent(AgentRequest::Command { line, .. }) if line == "/reload")));
+        } else if body.starts_with('!') {
+            assert!(effects
+                .iter()
+                .any(|effect| matches!(effect, UiAction::StartShell(_))));
+        } else {
+            assert!(h.interaction.help_visible);
+            assert!(!effects
+                .iter()
+                .any(|effect| matches!(effect, UiAction::Agent(_))));
+        }
+    }
+}
+
+#[test]
+fn working_composer_chooses_a_private_route_without_losing_its_draft() {
+    use crate::agent::{
+        CatalogEvent, ModelDescriptor, ModelProvider, ModelReasoning, ModelSelection,
+        ReasoningEffort,
+    };
+    use crate::model_picker::{ModelDiscovery, ModelRouteTarget};
+    use e_runtime::BackendId;
+
+    let mut h = Harness::new("");
+    let provider = |name: &str| ModelProvider {
+        id: name.into(),
+        name: name.into(),
+        models: vec![ModelDescriptor {
+            id: format!("{name}-model"),
+            name: name.into(),
+            description: None,
+            context_window: None,
+            reasoning: Some(ModelReasoning {
+                efforts: ["low", "high"]
+                    .into_iter()
+                    .map(|id| ReasoningEffort {
+                        id: id.into(),
+                        name: id.into(),
+                        description: None,
+                    })
+                    .collect(),
+                default_effort: Some("low".into()),
+            }),
+        }],
+    };
+    let live = || {
+        AgentEvent::Catalog(CatalogEvent::Models {
+            providers: vec![provider("codex")],
+            current: Some(ModelSelection {
+                provider: "codex".into(),
+                model: "codex-model".into(),
+                reasoning_effort: None,
+            }),
+        })
+    };
+    {
+        let mut state = h.state.lock().unwrap();
+        state.application_conversation = true;
+        state.frontend = crate::FrontendKind::Codex;
+        state.session.status = crate::app::SessionStatus::Running;
+        state.publish_model_discovery(
+            BackendId::Pi,
+            ModelDiscovery::Available {
+                providers: vec![provider("pi")],
+                note: None,
+            },
+        );
+    }
+    h.agent_event(live());
+    let draft = "two lines\nstill editing";
+    h.interaction.input.restore_text(draft.into());
+    h.press(KeyCode::Char('l'), KeyModifiers::CONTROL);
+    for key in [
+        KeyCode::Left,
+        KeyCode::Up,
+        KeyCode::Up,
+        KeyCode::Right,
+        KeyCode::Enter,
+    ] {
+        let effects = h.press(key, KeyModifiers::NONE);
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, UiAction::Agent(_))));
+    }
+    {
+        let mut state = h.state.lock().unwrap();
+        let selection = state.take_model_route_intent().unwrap();
+        assert_eq!(selection.backend, BackendId::Pi);
+        state.set_pending_model_route(Some(selection));
+    }
+    h.press(KeyCode::Char('l'), KeyModifiers::CONTROL);
+    h.agent_event(live());
+    h.press(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        h.state.lock().unwrap().take_model_route_intent().is_none(),
+        "live catalog made reselecting the pending model look like a different choice"
+    );
+    h.press(KeyCode::Char('e'), KeyModifiers::CONTROL);
+    h.press(KeyCode::Down, KeyModifiers::NONE);
+    h.press(KeyCode::Enter, KeyModifiers::NONE);
+    let mut state = h.state.lock().unwrap();
+    let selection = state.take_model_route_intent().unwrap();
+    assert_eq!(selection.backend, BackendId::Pi);
+    assert!(
+        matches!(selection.target, ModelRouteTarget::Exact(route) if route.model == "pi-model" && route.reasoning_effort.as_deref() == Some("high"))
+    );
+    assert_eq!(state.session.status, crate::app::SessionStatus::Running);
+    assert_eq!(h.interaction.input.buf, draft);
 }
 
 #[test]
@@ -729,43 +1086,44 @@ fn key_mapping_approval_requires_explicit_response_and_paste_obeys_context() {
 #[test]
 fn key_mapping_page_browse_and_text_edit_do_not_use_disabled_defaults() {
     let mut h = Harness::new("[page]\nconfirm='f2'\nmove_down='f3'\nback='f4'\n[page.edit]\ndelete_backward='nop'\ncancel='f5'");
-    h.interaction.input_page = Some(InputPageSession::login());
+    h.interaction.input_page = Some(InputPageSession::settings(Default::default()));
+    let focus = |h: &Harness| {
+        h.interaction
+            .input_page
+            .as_ref()
+            .unwrap()
+            .focus
+            .current
+            .clone()
+    };
+    let before = focus(&h);
     h.press(KeyCode::Enter, KeyModifiers::NONE);
     h.press(KeyCode::Down, KeyModifiers::NONE);
-    let InputPage::Login(login) = &h.interaction.input_page.as_ref().unwrap().page else {
-        panic!()
-    };
-    assert!(matches!(login.page, crate::login::Page::Menu));
-    assert_eq!(login.pos, 0);
+    assert_eq!(focus(&h), before);
     h.press(KeyCode::F(3), KeyModifiers::NONE);
-    h.press(KeyCode::F(2), KeyModifiers::NONE);
-    let InputPage::Login(login) = &h.interaction.input_page.as_ref().unwrap().page else {
-        panic!()
-    };
-    assert!(matches!(login.page, crate::login::Page::ProxyList));
+    assert_ne!(focus(&h), before);
     h.press(KeyCode::Esc, KeyModifiers::NONE);
-    let InputPage::Login(login) = &h.interaction.input_page.as_ref().unwrap().page else {
-        panic!()
-    };
-    assert!(matches!(login.page, crate::login::Page::ProxyList));
+    assert!(h.interaction.input_page.is_some());
     h.press(KeyCode::F(4), KeyModifiers::NONE);
-    let InputPage::Login(login) = &mut h.interaction.input_page.as_mut().unwrap().page else {
-        panic!()
-    };
-    assert!(matches!(login.page, crate::login::Page::Menu));
-    login.editing = Some("secret".into());
+    assert!(h.interaction.input_page.is_none());
+
+    h.interaction.input_page = Some(InputPageSession::settings(crate::settings::SettingsState {
+        editing: Some(crate::settings::Edit::Input { buf: "kept".into() }),
+        ..Default::default()
+    }));
     h.press(KeyCode::Backspace, KeyModifiers::NONE);
     h.press(KeyCode::Esc, KeyModifiers::NONE);
-    h.press(KeyCode::Char('k'), KeyModifiers::ALT);
-    let InputPage::Login(login) = &h.interaction.input_page.as_ref().unwrap().page else {
+    let InputPage::Settings(settings) = &h.interaction.input_page.as_ref().unwrap().page else {
         panic!()
     };
-    assert_eq!(login.editing.as_deref(), Some("secret"));
+    assert!(
+        matches!(&settings.editing, Some(crate::settings::Edit::Input { buf }) if buf == "kept")
+    );
     h.press(KeyCode::F(5), KeyModifiers::NONE);
-    let InputPage::Login(login) = &h.interaction.input_page.as_ref().unwrap().page else {
+    let InputPage::Settings(settings) = &h.interaction.input_page.as_ref().unwrap().page else {
         panic!()
     };
-    assert!(login.editing.is_none());
+    assert!(settings.editing.is_none());
 }
 
 #[test]

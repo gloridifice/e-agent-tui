@@ -28,11 +28,75 @@ fn overlays() -> RenderOverlays<'static> {
         toast: None,
         input_page: None,
         settings: None,
-        login: None,
         approval: None,
         queue: &[],
         pane_resize: Default::default(),
     }
+}
+
+#[test]
+fn routed_notice_centers_below_its_message_then_replaces_or_disappears() {
+    use crate::runtime::RuntimeState;
+
+    let mut state = RuntimeState::default();
+    let theme = state.theme();
+    let mut terminal = Terminal::new(TestBackend::new(88, 20)).unwrap();
+    let mut draw = |state: &mut RuntimeState| {
+        terminal
+            .draw(|frame| {
+                super::transcript::render_transcript(
+                    frame,
+                    frame.area(),
+                    state,
+                    &mut ScrollState::default(),
+                    &theme,
+                    false,
+                );
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    };
+    let center = |buffer: &Buffer, body: &str, notice: &str| {
+        let (_, user_y) = find_text(buffer, body).expect("user message");
+        let (x, y) = find_text(buffer, notice).expect("centered notice");
+        // The user component includes its own bottom padding before the notice margin.
+        assert_eq!(y, user_y + 3);
+        assert!((2 * x + notice.len() as u16).abs_diff(buffer.area.width) <= 2);
+        for blank in [y - 1, y + 1] {
+            assert!((0..buffer.area.width).all(|x| buffer[(x, blank)].symbol() == " "));
+        }
+        (x, y)
+    };
+    state.show_routed_submission(1, "first prompt");
+    state.set_routed_submission_notice(1, false, Some("Starting codex...".into()));
+    state.push_system_message("next message");
+    let starting = draw(&mut state);
+    center(&starting, "first prompt", "Starting codex...");
+    state.set_routed_submission_notice(1, false, None);
+    let ready = draw(&mut state);
+    assert!(find_text(&ready, "Starting codex...").is_none());
+    assert_eq!(
+        find_text(&ready, "next message").unwrap().1 + 2,
+        find_text(&starting, "next message").unwrap().1
+    );
+
+    state.show_routed_submission(2, "continue checking");
+    state.set_routed_submission_notice(2, false, Some("Switching to pi...".into()));
+    let switching_y = center(&draw(&mut state), "continue checking", "Switching to pi...").1;
+    state.show_routed_submission(2, "continue checking");
+    let committed = "codex (test-codex) -> pi (test-pi)";
+    state.set_routed_submission_notice(2, false, Some(committed.into()));
+    let switched = draw(&mut state);
+    assert_eq!(
+        center(&switched, "continue checking", committed).1,
+        switching_y
+    );
+    assert!(find_text(&switched, "Switching to pi...").is_none());
+    assert_eq!(
+        state.transcript.len(),
+        4,
+        "only the switch record adds a row to the messages"
+    );
 }
 
 #[test]
@@ -2751,7 +2815,6 @@ fn overlays_paint_queue_and_approval_accessories() {
                     toast: None,
                     input_page: None,
                     settings: None,
-                    login: None,
                     approval: Some(&card),
                     queue: &queue,
                     pane_resize: Default::default(),

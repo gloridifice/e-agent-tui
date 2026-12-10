@@ -1,8 +1,8 @@
 //! Agent-provided and built-in presentation catalogs.
 
 use e_runtime::agent::{
-    CommandDescriptor, CredentialProvider, ModelDescriptor, ModelProvider, ModelReasoning,
-    ModelSelection, ProxyRoute, ReasoningEffort, SessionSummary, Skill,
+    CommandDescriptor, ModelDescriptor, ModelProvider, ModelReasoning, ModelSelection,
+    ReasoningEffort, SessionSummary, Skill,
 };
 
 use crate::command_catalog::NewMode;
@@ -22,8 +22,6 @@ pub struct CatalogModel {
     pub new_modes: Vec<NewMode>,
     pub integrated_commands: Vec<CommandDescriptor>,
     pub skills: Vec<Skill>,
-    pub credential_providers: Vec<CredentialProvider>,
-    pub proxies: Vec<ProxyRoute>,
     pub model_providers: Vec<ModelProvider>,
     pub current_model: Option<ModelSelection>,
 }

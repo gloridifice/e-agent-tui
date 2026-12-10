@@ -141,40 +141,62 @@ fn route_request(
 ) -> AdapterOutput {
     match request {
         AgentRequest::Record { .. } => adapter.protocol_error("Nested Record submission".into()),
-        AgentRequest::Btw { session_id, question } => super::btw::request(adapter, session_id, question),
+        AgentRequest::Btw {
+            session_id,
+            question,
+        } => super::btw::request(adapter, session_id, question),
         AgentRequest::Mcp(request) => super::mcp::request(adapter, request),
         AgentRequest::Input { prompt } => {
             let Some(text) = prompt.plain_text().map(str::to_owned) else {
-                return adapter.unsupported("Pi image prompts must be pasted as temporary file paths");
+                return adapter
+                    .unsupported("Pi image prompts must be pasted as temporary file paths");
             };
             // The first prompt of an unnamed session is its title in the
             // session list; report it immediately so the status bar stops
             // showing `新会话` as soon as the conversation starts.
             session::note_first_user_title(adapter, &text);
             let id = adapter.request_id("prompt");
-            if adapter.pending_prompt_admissions.len() + adapter.pending_command_states.len() >= super::MAX_PENDING_PROMPT_ADMISSIONS {
+            if adapter.pending_prompt_admissions.len() + adapter.pending_command_states.len()
+                >= super::MAX_PENDING_PROMPT_ADMISSIONS
+            {
                 return admission_limit("input-failed");
             }
-            adapter.pending_prompt_admissions.insert(id.clone(), super::PendingPromptAdmission { session_id: adapter.session_id.clone(), counted: false });
+            adapter.pending_prompt_admissions.insert(
+                id.clone(),
+                super::PendingPromptAdmission {
+                    session_id: adapter.session_id.clone(),
+                    counted: false,
+                },
+            );
             let mut output = AdapterOutput::command(RpcCommand::Prompt {
                 id: Some(id.clone()),
                 message: text,
                 streaming_behavior: adapter.is_streaming.then_some(StreamingBehavior::Steer),
             });
-            output.events.push(AgentEvent::Interaction(InteractionEvent::PromptDispatched {
-                record_id,
-                request_id: id, session_id: super::queue::session_key(adapter),
-            }));
+            output.events.push(AgentEvent::Interaction(
+                InteractionEvent::PromptDispatched {
+                    record_id,
+                    request_id: id,
+                    session_id: super::queue::session_key(adapter),
+                },
+            ));
             output.events.extend(session::title_events(adapter));
             output
         }
         AgentRequest::Steer { prompt } => {
             let Some(text) = prompt.plain_text().map(str::to_owned) else {
-                return super::queue::event(adapter, Some(e_runtime::agent::AsapQueueOperation::Submit),
-                    Some("Pi image prompts must be pasted as temporary file paths".into()));
+                return super::queue::event(
+                    adapter,
+                    Some(e_runtime::agent::AsapQueueOperation::Submit),
+                    Some("Pi image prompts must be pasted as temporary file paths".into()),
+                );
             };
             let id = adapter.request_id("asap");
-            adapter.pending_queue.operation = Some((id.clone(), e_runtime::agent::AsapQueueOperation::Submit, super::queue::session_key(adapter)));
+            adapter.pending_queue.operation = Some((
+                id.clone(),
+                e_runtime::agent::AsapQueueOperation::Submit,
+                super::queue::session_key(adapter),
+            ));
             AdapterOutput::command(RpcCommand::Prompt {
                 id: Some(id),
                 message: text,
@@ -183,21 +205,29 @@ fn route_request(
         }
         AgentRequest::ClearAsap => {
             let id = adapter.request_id("clear-asap");
-            adapter.pending_queue.operation = Some((id.clone(), e_runtime::agent::AsapQueueOperation::Clear, super::queue::session_key(adapter)));
+            adapter.pending_queue.operation = Some((
+                id.clone(),
+                e_runtime::agent::AsapQueueOperation::Clear,
+                super::queue::session_key(adapter),
+            ));
             AdapterOutput::command(RpcCommand::ClearQueue { id: Some(id) })
         }
         AgentRequest::NewInput { mode: _, prompt } => {
             let Some(text) = prompt.plain_text().map(str::to_owned) else {
-                return adapter.unsupported("Pi image prompts must be pasted as temporary file paths");
+                return adapter
+                    .unsupported("Pi image prompts must be pasted as temporary file paths");
             };
             let id = adapter.request_id("new");
             adapter.configuration_request = Some(id.clone());
-            adapter.pending_new.insert(id.clone(), NewSubmission {
-                record_id,
-                text: normalize_skill_line(text),
-                model: adapter.current_model.clone(),
-                thinking_level: adapter.thinking_level.clone(),
-            });
+            adapter.pending_new.insert(
+                id.clone(),
+                NewSubmission {
+                    record_id,
+                    text: normalize_skill_line(text),
+                    model: adapter.current_model.clone(),
+                    thinking_level: adapter.thinking_level.clone(),
+                },
+            );
             AdapterOutput::command(RpcCommand::NewSession { id: Some(id) })
         }
         AgentRequest::Command { line, images } => {
@@ -231,7 +261,9 @@ fn route_request(
         }
         // The runner services viewport-driven native discovery on a blocking worker.
         AgentRequest::ListSessions => AdapterOutput::default(),
-        AgentRequest::DecideApproval { .. } => adapter.unsupported("Pi does not use binding-owned approvals"),
+        AgentRequest::DecideApproval { .. } => {
+            adapter.unsupported("Pi does not use binding-owned approvals")
+        }
         AgentRequest::ApprovalAnswer { id, allow } => {
             if adapter.extension_ui.remove(&id) == Some(PendingExtensionUi::Confirm) {
                 AdapterOutput::command(RpcCommand::ExtensionUiResponse {
@@ -265,24 +297,15 @@ fn route_request(
                 AdapterOutput::default()
             }
         }
-        AgentRequest::History { .. } => AdapterOutput::event(AgentEvent::Timeline(
-            TimelineEvent::History {
+        AgentRequest::History { .. } => {
+            AdapterOutput::event(AgentEvent::Timeline(TimelineEvent::History {
                 records: Vec::new(),
                 has_more: false,
-            },
-        )),
-        AgentRequest::LoginGet
-        | AgentRequest::AuthGet { .. }
-        | AgentRequest::AuthStart { .. }
-        | AgentRequest::AuthReply { .. }
-        | AgentRequest::AuthOpenUrl { .. }
-        | AgentRequest::AuthCancel
-        | AgentRequest::LoginSetApiKey { .. }
-        | AgentRequest::LoginProxyCreate { .. }
-        | AgentRequest::LoginProxyDelete { .. } => adapter.unsupported(
-            "Manage Pi credentials with native `pi /login`; pie reuses Pi's auth.json and environment credentials",
-        ),
-        AgentRequest::CapturePromptState { record_id } => super::prompt_state::request(adapter, record_id),
+            }))
+        }
+        AgentRequest::CapturePromptState { record_id } => {
+            super::prompt_state::request(adapter, record_id)
+        }
         AgentRequest::ModelGet => {
             if super::compaction::controls_open(adapter) {
                 super::model::available_model_catalog(adapter)
@@ -299,14 +322,18 @@ fn route_request(
             reasoning_effort,
         } => {
             let same_model = adapter.current_model.as_ref().is_some_and(|current| {
-                current.get("provider").and_then(serde_json::Value::as_str) == Some(provider.as_str())
+                current.get("provider").and_then(serde_json::Value::as_str)
+                    == Some(provider.as_str())
                     && current.get("id").and_then(serde_json::Value::as_str) == Some(model.as_str())
             });
             if same_model && adapter.pending_compaction.is_none() {
                 if let Some(level) = reasoning_effort {
                     let id = adapter.request_id("thinking");
                     adapter.configuration_request = Some(id.clone());
-                    return AdapterOutput::command(RpcCommand::SetThinkingLevel { id: Some(id), level });
+                    return AdapterOutput::command(RpcCommand::SetThinkingLevel {
+                        id: Some(id),
+                        level,
+                    });
                 }
             }
             let id = adapter.request_id("model");

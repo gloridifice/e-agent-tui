@@ -26,6 +26,8 @@ pub enum McpView {
 
 pub struct McpState {
     pub snapshot: McpSnapshot,
+    pub backend: Option<e_runtime::BackendId>,
+    pub other_summary: Option<(e_runtime::BackendId, String)>,
     pub view: McpView,
     pub pos: usize,
     pub filter: String,
@@ -47,6 +49,8 @@ impl McpState {
     pub fn open(prefix: u64) -> (Self, AgentRequest) {
         let mut state = Self {
             snapshot: McpSnapshot::default(),
+            backend: None,
+            other_summary: None,
             view: McpView::Servers,
             pos: 0,
             filter: String::new(),
@@ -84,6 +88,22 @@ impl McpState {
             operation,
         });
         (state, request)
+    }
+
+    pub(crate) fn for_backend(mut self, backend: e_runtime::BackendId) -> Self {
+        self.backend = Some(backend);
+        self
+    }
+
+    pub(crate) fn open_reload(prefix: u64) -> (Self, AgentRequest) {
+        let (mut state, _) = Self::open(prefix);
+        state.notice = "Reloading native MCP configuration…".into();
+        let id = state.pending.clone().expect("new modal request");
+        (state, AgentRequest::Mcp(McpRequest::Reload { id }))
+    }
+
+    pub(crate) fn supports_pi_controls(&self) -> bool {
+        self.backend != Some(e_runtime::BackendId::Codex)
     }
 
     fn next_id(&mut self) -> String {
@@ -393,6 +413,9 @@ impl McpState {
             | Action::Reconnect
                 if self.pending.is_none() =>
             {
+                if action != Action::Inspect && !self.supports_pi_controls() {
+                    return (false, vec![]);
+                }
                 let Some(server) = self.server().cloned() else {
                     return (false, vec![]);
                 };

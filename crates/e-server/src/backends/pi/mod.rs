@@ -3,8 +3,8 @@
 //! Native Pi RPC adapter and session lifecycle.
 
 pub mod adapter;
-pub mod auth;
 mod compaction_store;
+mod companion;
 mod constrained_child;
 mod discovery;
 pub mod framing;
@@ -13,6 +13,7 @@ pub mod protocol;
 pub mod session_index;
 pub mod session_runtime;
 pub mod session_worker;
+mod shared_steering;
 pub mod side;
 
 pub use discovery::discover_models;
@@ -21,6 +22,5 @@ pub use discovery::discover_models;
 pub struct Availability {
     pub attached_session: Option<String>,
     pub saved_session: bool,
-    pub native_auth: bool,
     pub side_sessions: bool,
 }

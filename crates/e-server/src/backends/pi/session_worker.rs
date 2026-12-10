@@ -6,7 +6,7 @@ use std::{
 };
 
 use e_runtime::{
-    agent::{AuthOutcomeKind, CatalogEvent, InteractionEvent, SessionEvent, TimelineEvent},
+    agent::{CatalogEvent, InteractionEvent, SessionEvent, TimelineEvent},
     side::{SessionEnvelope, SessionId, SideCreation, SidePreparationResult, SideSessionSeed},
     spawn_runtime, AgentEvent, AgentRequest, Binding, Capabilities, CommandEnvelope,
     RuntimeCommand, RuntimeError, RuntimeErrorKind, RuntimeEventKind, RuntimeEventSender,
@@ -15,11 +15,12 @@ use e_runtime::{
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    adapter::{AdapterOutput, AUTH_REFRESH_COMMAND},
-    auth::{control_from_record, AuthAction, AuthAssets, AuthControl, AuthManager},
+    adapter::AdapterOutput,
+    companion::Assets,
     process::{PiLaunchOptions, PiProcessEvent},
     protocol::RpcCommand,
     session_runtime::PiSessionRuntime,
+    shared_steering::Steering,
     side::PreparedSideFile,
     Availability,
 };
@@ -175,7 +176,7 @@ fn start_runtime(
             prepared = tokio::time::timeout(Duration::from_secs(30), prepare(launch, compaction_path)) => prepared.unwrap_or_else(|_| Err("Pi process startup timed out".into())),
         };
         let result = match prepared {
-            Ok((mut runtime, mut auth)) => {
+            Ok((mut runtime, assets)) => {
                 let mut io = WorkerIo {
                     id: SessionId(binding.instance),
                     events: &side.events,
@@ -189,15 +190,14 @@ fn start_runtime(
                     _ = stop_rx.wait_for(|stop| *stop) => Ok(()),
                     result = async {
                         if let Some(seed) = seed {
-                            tokio::time::timeout(Duration::from_secs(30), initialize_seed(&mut runtime, &mut auth, seed)).await
+                            tokio::time::timeout(Duration::from_secs(30), initialize_seed(&mut runtime, seed)).await
                                 .map_err(|_| "Side session initialization timed out".to_owned())??;
                         }
-                        run(&mut runtime, &mut auth, &mut io, WorkerInbox {
+                        run(&mut runtime, &assets, &mut io, WorkerInbox {
                             requests: endpoint.commands, preparations: side.preparations, retry_config: side.retry_config, cancellation: side.cancellation, switch_idle: side.switch_idle,
                         }).await
                     } => result,
                 };
-                auth.shutdown().await;
                 runtime.process.shutdown().await;
                 result
             }
@@ -301,25 +301,24 @@ impl e_runtime::RuntimeFactory for PiFactory {
 async fn prepare(
     mut launch: PiLaunchOptions,
     compaction_path: Option<std::path::PathBuf>,
-) -> Result<(PiSessionRuntime, AuthManager), String> {
-    let assets = tokio::task::spawn_blocking(AuthAssets::materialize)
+) -> Result<(PiSessionRuntime, Assets), String> {
+    let assets = tokio::task::spawn_blocking(Assets::materialize)
         .await
         .map_err(|error| format!("Pi companion preparation failed: {error}"))?
         .map_err(|error| format!("Pi companion preparation failed: {error}"))?;
     if !launch.delegated_child {
         launch
             .extension_paths
-            .push(assets.companion().to_path_buf());
+            .push(assets.directory().join("pie-companion.mjs"));
     }
     let runtime = PiSessionRuntime::spawn(&launch, compaction_path)
         .await
         .map_err(|error| error.to_string())?;
-    Ok((runtime, AuthManager::new(assets)))
+    Ok((runtime, assets))
 }
 
 async fn initialize_seed(
     runtime: &mut PiSessionRuntime,
-    auth: &mut AuthManager,
     seed: SideSessionSeed,
 ) -> Result<(), String> {
     let mut commands = Vec::new();
@@ -379,9 +378,6 @@ async fn initialize_seed(
                         .unwrap_or_else(|| "Side initialization was cancelled".into()));
                 }
                 break;
-            }
-            if let Some(Ok(AuthControl::Context { context })) = control_from_record(&record) {
-                auth.configure(context).await?;
             }
         }
     }
@@ -444,67 +440,6 @@ fn error_event(code: &str, message: String) -> AgentEvent {
     })
 }
 
-pub async fn route_auth_action(
-    action: AuthAction,
-    rpc: &mpsc::Sender<RpcCommand>,
-    pending: &mut VecDeque<AgentEvent>,
-) -> Result<(), String> {
-    match action {
-        AuthAction::Event(event) => pending.push_back(event),
-        AuthAction::RefreshRuntime { flow_id, provider } => {
-            let payload = serde_json::to_string(
-                &serde_json::json!({ "flowId": &flow_id, "provider": &provider }),
-            )
-            .map_err(|error| format!("cannot encode Pi authentication refresh: {error}"))?;
-            rpc.send(RpcCommand::Prompt {
-                id: Some(format!("auth-refresh-{flow_id}")),
-                message: format!("/{AUTH_REFRESH_COMMAND} {payload}"),
-                streaming_behavior: None,
-            })
-            .await
-            .map_err(|_| "Pi RPC stdin channel closed".to_owned())?;
-        }
-        AuthAction::Ignore | AuthAction::Deadline => {}
-        AuthAction::Fatal(message) => pending.push_back(error_event("pi-authentication", message)),
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn auth_refresh_control_uses_correlated_json_arguments() {
-        let (rpc, mut commands) = mpsc::channel(1);
-        let mut pending = VecDeque::new();
-        route_auth_action(
-            AuthAction::RefreshRuntime {
-                flow_id: "flow-1".into(),
-                provider: "provider with spaces".into(),
-            },
-            &rpc,
-            &mut pending,
-        )
-        .await
-        .unwrap();
-        let RpcCommand::Prompt { message, .. } = commands.recv().await.unwrap() else {
-            panic!("expected refresh prompt")
-        };
-        let payload = message
-            .strip_prefix(&format!("/{AUTH_REFRESH_COMMAND} "))
-            .unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(payload).unwrap(),
-            serde_json::json!({
-                "flowId": "flow-1",
-                "provider": "provider with spaces",
-            })
-        );
-        assert!(pending.is_empty());
-    }
-}
-
 struct WorkerInbox {
     switch_idle: watch::Sender<bool>,
     requests: mpsc::Receiver<CommandEnvelope>,
@@ -515,7 +450,7 @@ struct WorkerInbox {
 
 async fn run(
     runtime: &mut PiSessionRuntime,
-    auth: &mut AuthManager,
+    assets: &Assets,
     io: &mut WorkerIo<'_>,
     inbox: WorkerInbox,
 ) -> Result<(), String> {
@@ -539,6 +474,8 @@ async fn run(
     let (mut attached, mut history, mut commands, mut models, mut initialized) =
         (false, false, false, false, false);
     let mut creation = None;
+    let mut steering = Steering::default();
+    let mut after_agent_events = None;
     let mut materializing = None;
     let mut materializations = tokio::task::JoinSet::new();
     let initialization_deadline = Instant::now() + Duration::from_secs(30);
@@ -566,9 +503,13 @@ async fn run(
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        let availability = runtime
-            .adapter
-            .tip_availability(auth.available_for_session(runtime.adapter.native_session_id()));
+        if let Some((operation, event)) = after_agent_events.take() {
+            io.runtime_events
+                .send(operation, event)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        let availability = runtime.adapter.tip_availability();
         if last_availability.as_ref() != Some(&availability) {
             if !io.events.is_closed() {
                 io.publish(SessionWorkerEvent::Availability(availability.clone()))
@@ -599,6 +540,7 @@ async fn run(
             runtime.adapter.retry_deadline(),
             runtime.adapter.mcp_deadline(),
             runtime.side.deadline(),
+            steering.deadline(),
             (!initialized).then_some(initialization_deadline),
         ]
         .into_iter()
@@ -625,11 +567,21 @@ async fn run(
                 if !matches!(record.string("command"), Some("get_session_stats")) {
                     switch_idle.send_replace(false);
                 }
+                if runtime.adapter.shared_extension_ui {
+                    let (private, evidence) = steering.record(&record);
+                    if private {
+                        if let Some((operation, event)) = evidence {
+                            io.runtime_events.send(operation, event).await.map_err(|error| error.to_string())?;
+                        }
+                        continue;
+                    }
+                    after_agent_events = evidence;
+                }
                 if let Some(result) = runtime.side.record(&record, runtime.adapter.native_session_id(), Instant::now()) {
                     if let Some(creation) = creation.take() {
                         if let SidePreparationResult::Ready(mut seed) = result {
                             let directory = runtime.side.take_destination();
-                            let staging_root = auth.companion_directory().to_owned();
+                            let staging_root = assets.directory().to_owned();
                             materializing = Some(creation);
                             materializations.spawn(async move {
                                 let (result, artifact) = match tokio::time::timeout(Duration::from_secs(15), PreparedSideFile::materialize(&mut seed, directory, &staging_root)).await {
@@ -642,24 +594,6 @@ async fn run(
                         } else {
                             io.publish(SessionWorkerEvent::SidePrepared { creation, result, artifact: None }).await?;
                         }
-                    }
-                }
-                if let Some(control) = control_from_record(&record) {
-                    match control {
-                        Ok(AuthControl::Context { context }) => {
-                            let configured = tokio::time::timeout(Duration::from_secs(15), auth.configure(context)).await;
-                            let error = match configured {
-                                Ok(Ok(())) => None,
-                                Ok(Err(error)) => Some(error),
-                                Err(_) => Some("Pi authentication helper startup timed out".into()),
-                            };
-                            if let Some(error) = error { io.pending.push_back(error_event("pi-authentication", error)); }
-                        }
-                        Ok(control) => {
-                            for action in auth.control(control) { route_auth_action(action, &rpc, &mut io.pending).await?; }
-                            io.output(runtime.adapter.request(AgentRequest::ModelGet), &rpc).await?;
-                        }
-                        Err(error) => io.pending.push_back(error_event("pi-authentication", error)),
                     }
                 }
                 let source = runtime.adapter.native_session_id().to_owned();
@@ -680,23 +614,23 @@ async fn run(
                 };
                 let operation = request.operation;
                 let request = request_body;
+                if runtime.adapter.shared_extension_ui {
+                    if let AgentRequest::Steer { prompt } = &request {
+                        let text = prompt.plain_text().ok_or("Pi steering requires text")?;
+                        if let Some(event) = steering.send(operation, text, &rpc).await? {
+                            io.runtime_events.send(Some(operation), event).await.map_err(|error| error.to_string())?;
+                        }
+                        continue;
+                    }
+                }
                 if runtime.adapter.shared_extension_ui
-                    && matches!(&request, AgentRequest::Input { .. })
+                    && matches!(request.unwrapped(), AgentRequest::Input { .. } | AgentRequest::Command { .. })
                     && !runtime.adapter.switch_idle()
                 {
                     io.runtime_events.send(Some(operation), RuntimeEventKind::Error(RuntimeError::new(RuntimeErrorKind::Rejected, "Pi is not verifiably idle"))).await.map_err(|error| error.to_string())?;
                     continue;
                 }
-                if matches!(&request, AgentRequest::AuthGet { .. } | AgentRequest::AuthStart { .. } | AgentRequest::AuthReply { .. } | AgentRequest::AuthOpenUrl { .. } | AgentRequest::AuthCancel) {
-                    let blocked = matches!(&request, AgentRequest::AuthStart { .. })
-                        && !runtime.adapter.can_change_credentials();
-                    if blocked {
-                        io.pending.push_back(AgentEvent::Interaction(InteractionEvent::AuthStarted { flow_id: "blocked".into() }));
-                        io.pending.push_back(AgentEvent::Interaction(InteractionEvent::AuthFinished { flow_id: "blocked".into(), outcome: AuthOutcomeKind::Failed, message: "Wait for the current Pi turn to finish before changing credentials".into() }));
-                    } else {
-                        for action in auth.request(request) { route_auth_action(action, &rpc, &mut io.pending).await?; }
-                    }
-                } else { io.output(runtime.adapter.request(request), &rpc).await?; }
+                io.output(runtime.adapter.request(request), &rpc).await?;
             }
             completed = materializations.join_next(), if !materializations.is_empty() => {
                 if let Some(creation) = materializing.take() {
@@ -718,12 +652,6 @@ async fn run(
                     Err(message) => io.publish(SessionWorkerEvent::SidePrepared { creation: requested, result: SidePreparationResult::Failed(message), artifact: None }).await?,
                 }
             }
-            action = auth.recv() => {
-                if let Some(action) = action {
-                    route_auth_action(action, &rpc, &mut io.pending).await?;
-                    for action in auth.expire_deadlines() { route_auth_action(action, &rpc, &mut io.pending).await?; }
-                }
-            }
             changed = cancellation.changed(), if cancellation.has_changed().is_ok() => {
                 if changed.is_err() { continue; }
                 let cancelled = *cancellation.borrow_and_update();
@@ -736,6 +664,9 @@ async fn run(
             _ = e_runtime::wait_for_deadline(deadline) => {
                 if !initialized && Instant::now() >= initialization_deadline {
                     return Err("Pi session initialization timed out before state, history, commands and models were ready".into());
+                }
+                if let Some((operation, event)) = steering.expire(Instant::now()) {
+                    io.runtime_events.send(operation, event).await.map_err(|error| error.to_string())?;
                 }
                 io.output(runtime.adapter.tick_retry(Instant::now()), &rpc).await?;
                 io.output(runtime.adapter.tick_mcp(Instant::now()), &rpc).await?;

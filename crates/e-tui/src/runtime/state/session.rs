@@ -78,6 +78,70 @@ impl RuntimeState {
         }
     }
 
+    pub fn show_routed_submission(&mut self, submission: u64, text: &str) {
+        let id = crate::display::DisplayId::correlated("routed-user", &submission.to_string());
+        if self.transcript.get(&id).is_some() {
+            return;
+        }
+        self.fold_shell_output();
+        let mut card = self.submission_card(&crate::PromptInput::text(text));
+        card.id = id;
+        card.unit = Some(self.allocate_copy_unit(&card.copy_source));
+        self.insert_transcript_item(DisplayItem::Card(card), None, None);
+        self.refresh_link_copy();
+        self.projector.tool_family.close_group();
+        self.render.transcript_cache.invalidate();
+    }
+
+    pub fn set_routed_submission_notice(
+        &mut self,
+        submission: u64,
+        delivery_error: bool,
+        text: Option<String>,
+    ) {
+        use crate::display::{DisplayId, DisplayTone, TranscriptBlock, TranscriptFormat};
+        let key = submission.to_string();
+        let user = DisplayId::correlated("routed-user", &key);
+        let notice = DisplayId::correlated("routed-notice", &key);
+        let id = if delivery_error {
+            DisplayId::correlated("routed-delivery-error", &key)
+        } else {
+            notice.clone()
+        };
+        let Some(user_position) = self.transcript.position(&user) else {
+            return;
+        };
+        if let Some(text) = text {
+            if self.transcript.get(&id).is_some_and(
+                |node| matches!(&node.item, DisplayItem::Block(block) if block.content == text),
+            ) {
+                return;
+            }
+            let item = DisplayItem::Block(TranscriptBlock {
+                id: id.clone(),
+                unit: None,
+                content: text.clone(),
+                format: TranscriptFormat::CenteredNotice,
+                tone: DisplayTone::Dim,
+                copy_source: text,
+                streaming: false,
+            });
+            if self.transcript.replace(&id, item.clone(), None).is_none() {
+                let after = if delivery_error {
+                    self.transcript.position(&notice).unwrap_or(user_position)
+                } else {
+                    user_position
+                };
+                self.transcript.insert(after + 1, item, None);
+            }
+        } else if let Some(index) = self.transcript.position(&id) {
+            self.transcript.remove(index);
+        } else {
+            return;
+        }
+        self.render.transcript_cache.invalidate();
+    }
+
     pub fn begin_new_conversation(&mut self, mode: impl Into<String>) {
         self.session.response_wait = Default::default();
         self.session.macro_admissions.clear();

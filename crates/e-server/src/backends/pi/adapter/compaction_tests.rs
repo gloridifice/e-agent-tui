@@ -74,6 +74,7 @@ fn compaction_global_route_survives_restart_and_external_unset() {
         .is_none());
     let output = command(&mut first, "/compact");
     assert!(matches!(output.commands[0], RpcCommand::Compact { .. }));
+    reply(&mut first, &output, true, Value::Null);
     std::fs::write(&path, "invalid").unwrap();
     assert!(command(&mut first, "/compact").commands.is_empty());
     command(&mut first, "/compact set-model q/small");
@@ -205,7 +206,9 @@ fn compaction_automatic_uses_conversation_model_and_unset_restores_native_manual
     let output = command(&mut adapter, "/compact");
     assert!(matches!(output.commands[0], RpcCommand::Compact { .. }));
     assert!(adapter.compaction_model.is_none());
-    let output = command(&mut adapter, "/compactor");
+    let compact = output;
+    assert!(command(&mut adapter, "/compactor").commands.is_empty());
+    let output = reply(&mut adapter, &compact, true, Value::Null);
     assert!(
         matches!(&output.commands[0], RpcCommand::Prompt { message, .. } if message == "/compactor")
     );

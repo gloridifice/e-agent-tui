@@ -87,6 +87,16 @@ pub(super) fn render_composer_header(
         });
     let mut left_spans = indicator;
     let pending = state.pending_model_target();
+    if let Some(selection) = state
+        .pending_model_route
+        .as_ref()
+        .filter(|selection| selection.backend != state.frontend.backend())
+    {
+        left_spans.push(Span::styled(
+            format!(" → {}", selection.backend.name()),
+            dim,
+        ));
+    }
     let connection = (state.session.session_id.is_none() || state.side_session_failed).then(|| {
         crate::i18n::tr(
             state.config.language,
@@ -141,7 +151,7 @@ pub(super) fn render_composer_header(
     }
     let effort = match pending {
         Some(ModelRouteTarget::Exact(route)) => route.reasoning_effort.clone(),
-        _ if state.pending_backend.is_none() => state.catalogs.effort_status().map(|status| {
+        None if state.pending_backend.is_none() => state.catalogs.effort_status().map(|status| {
             status
                 .label
                 .unwrap_or_else(|| crate::i18n::tr(state.config.language, "status.effort_default"))

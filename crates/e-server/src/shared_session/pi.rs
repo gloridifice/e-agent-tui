@@ -96,7 +96,9 @@ impl Plan {
         if previous_workspace {
             launch.system_guidance.push("This conversation has switched worktrees. Its current working directory is authoritative. Verify historical file references against the current checkout before acting.".into());
         }
-        let (worker, idle) = PiFactory::open_with_idle(binding, launch, None, false);
+        let compaction_path = crate::model_aliases::config_dir().join("compaction-model.json");
+        let (worker, idle) =
+            PiFactory::open_with_idle(binding, launch, Some(compaction_path), false);
         Ok((
             Self {
                 cwd,

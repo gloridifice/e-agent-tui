@@ -1,7 +1,6 @@
 //! Input Page renderers.
 
 mod effort;
-mod login;
 mod model;
 mod picker;
 mod question;
@@ -10,8 +9,6 @@ mod settings;
 mod theme;
 
 use effort::render_effort_page;
-pub(super) use login::render_login;
-use login::render_login_scrolled;
 use model::render_model_page;
 use question::render_question_page;
 use resume::render_resume_page;
@@ -122,10 +119,6 @@ pub(super) fn render_input_page(
         }
         InputPage::Settings(settings) => {
             render_settings(frame, area, settings, config, theme);
-            None
-        }
-        InputPage::Login(login) => {
-            render_login_scrolled(frame, area, login, &mut session.viewport, theme, config);
             None
         }
         InputPage::Model(model) => {
@@ -552,7 +545,6 @@ mod tests {
                 "Appearance",
                 "外观",
             ),
-            (InputPageSession::login(), "Login", "登录"),
             (InputPageSession::model(), "Model", "模型"),
             (InputPageSession::effort(), "Reasoning effort", "推理强度"),
             (InputPageSession::theme(&[], "ferra"), "Theme", "主题"),
@@ -651,22 +643,6 @@ mod tests {
     #[test]
     fn populated_input_pages_keep_external_values_in_both_languages() {
         for language in crate::Language::ALL {
-            let mut login = InputPageSession::login();
-            if let InputPage::Login(page) = &mut login.page {
-                page.page = crate::login::Page::Providers;
-                page.loading = false;
-                page.providers = vec![crate::agent::CredentialProvider {
-                    id: "provider-id".into(),
-                    name: "Provider from host".into(),
-                    api_key_configured: true,
-                    api_key_writable: true,
-                    api_key_source: Some("environment".into()),
-                    api_key_hint: Some("…1234".into()),
-                }];
-            }
-            login.rebuild_focus();
-            assert_page_keeps_values(login, language, &["Provider from host", "…1234"]);
-
             let mut model = InputPageSession::model();
             model.apply_model(
                 vec![crate::agent::ModelProvider {

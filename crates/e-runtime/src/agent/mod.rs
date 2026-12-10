@@ -63,6 +63,8 @@ pub enum DelegatedStatus {
 pub enum SessionEvent {
     Attached(AttachedSession),
     Status(AgentStatus),
+    /// Server-owned native control barrier, including post-command reconciliation.
+    ControlPending(bool),
     Title(String),
     /// Backend-reported cumulative session cost in USD, not an invoice amount.
     Cost {
@@ -121,92 +123,8 @@ pub struct CommandDescriptor {
     pub input_hint: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct CredentialProvider {
-    pub id: String,
-    pub name: String,
-    pub api_key_configured: bool,
-    pub api_key_writable: bool,
-    pub api_key_source: Option<String>,
-    pub api_key_hint: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AuthMethod {
-    pub id: String,
-    pub name: String,
-    pub description: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AuthProvider {
-    pub id: String,
-    pub name: String,
-    pub methods: Vec<AuthMethod>,
-    pub configured: bool,
-    pub removable: bool,
-    /// Display label for a configured credential, localized by the frontend when
-    /// absent; adapters MUST NOT send machine tokens here.
-    pub source: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum AuthPromptKind {
-    Text,
-    Secret,
-    ManualCode,
-    Select,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AuthPromptOption {
-    pub value: String,
-    pub label: String,
-    pub description: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AuthPrompt {
-    pub flow_id: String,
-    pub prompt_id: String,
-    pub kind: AuthPromptKind,
-    pub message: String,
-    pub placeholder: Option<String>,
-    pub options: Vec<AuthPromptOption>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum AuthNoticeKind {
-    AuthorizationUrl,
-    DeviceCode,
-    Information,
-    Progress,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AuthNotice {
-    pub flow_id: String,
-    pub kind: AuthNoticeKind,
-    pub message: String,
-    pub url: Option<String>,
-    pub code: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum AuthOutcomeKind {
-    Succeeded,
-    Cancelled,
-    Failed,
-    Unknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ProxyRoute {
-    pub id: String,
-    pub name: String,
-    pub base_url: String,
-    pub protocol: String,
-    pub model: String,
+pub fn is_provider_login_command(name: &str) -> bool {
+    name.eq_ignore_ascii_case("login") || name.eq_ignore_ascii_case("logout")
 }
 
 /// Time budget for a detached, metadata-only model probe.
@@ -255,17 +173,6 @@ pub enum CatalogEvent {
     Presets(Vec<Preset>),
     Skills(Vec<Skill>),
     Commands(Vec<CommandDescriptor>),
-    Login {
-        providers: Vec<CredentialProvider>,
-        proxies: Vec<ProxyRoute>,
-        error: Option<String>,
-    },
-    Authentication {
-        providers: Vec<AuthProvider>,
-        provider_ref: Option<String>,
-        logout: bool,
-        error: Option<String>,
-    },
     Models {
         providers: Vec<ModelProvider>,
         current: Option<ModelSelection>,
@@ -354,20 +261,6 @@ pub enum InteractionEvent {
     QuestionResolved {
         request_id: String,
         outcome: String,
-    },
-    AuthStarted {
-        flow_id: String,
-    },
-    AuthPrompt(AuthPrompt),
-    AuthPromptWithdrawn {
-        flow_id: String,
-        prompt_id: String,
-    },
-    AuthNotice(AuthNotice),
-    AuthFinished {
-        flow_id: String,
-        outcome: AuthOutcomeKind,
-        message: String,
     },
     Error {
         code: String,

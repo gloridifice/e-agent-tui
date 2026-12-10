@@ -1,5 +1,4 @@
 use super::*;
-use e_runtime::shared_session::Route;
 
 pub(super) async fn controller_hold() {
     let temp = tempfile::tempdir().unwrap();
@@ -51,18 +50,10 @@ pub(super) async fn controller_hold() {
     release(&mut a, ca.generation, 2).await;
     release(&mut a, ca.generation + 1, 3).await;
     for (i, action) in [
-        Action::SelectRoute {
-            route: Route {
-                backend: BackendId::Pi,
-                model: None,
-            },
-        },
         Action::SwitchWorkspace {
             selector: "test-worktree".into(),
         },
-        Action::Prompt {
-            text: "must not activate".into(),
-        },
+        submit("must not activate", PromptDelivery::Asap),
     ]
     .into_iter()
     .enumerate()
@@ -98,12 +89,7 @@ pub(super) async fn controller_hold() {
         &mut b,
         next,
         7,
-        Action::SelectRoute {
-            route: Route {
-                backend: BackendId::Pi,
-                model: None,
-            },
-        },
+        submit("activation after release", PromptDelivery::Asap),
         None,
     )
     .await;
@@ -201,7 +187,7 @@ async fn reply(client: &mut Connection, message: ClientMessage, id: u64, error: 
                 return;
             }
             ServerMessage::Update {
-                update: Update::Control(_) | Update::Route(_),
+                update: Update::Control(_) | Update::Submissions(_),
                 ..
             } => {}
             _ => panic!("unexpected IPC traffic while waiting for shell-related request {id}"),

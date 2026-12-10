@@ -9,7 +9,6 @@ use crate::{
     input::InputState,
     input_page::InputPageSession,
     interaction::{ApprovalCard, PendingPrompt, ScrollState},
-    login::LoginState,
     settings::SettingsState,
     theme::Theme,
 };
@@ -19,7 +18,6 @@ use super::super::{accessories, layout, pages, region};
 pub(crate) struct MainPaneOverlays<'a> {
     pub input_page: Option<&'a mut InputPageSession>,
     pub settings: Option<&'a mut SettingsState>,
-    pub login: Option<&'a mut LoginState>,
     pub approval: Option<&'a ApprovalCard>,
     pub queue: &'a [PendingPrompt],
 }
@@ -61,7 +59,6 @@ fn render_main_pane_with_cursor(
     let MainPaneOverlays {
         mut input_page,
         mut settings,
-        mut login,
         approval,
         queue,
     } = overlays;
@@ -69,7 +66,7 @@ fn render_main_pane_with_cursor(
     let input_page_rows = input_page
         .as_deref()
         .map(pages::preferred_rows)
-        .or_else(|| (settings.is_some() || login.is_some()).then_some(usize::MAX));
+        .or_else(|| settings.is_some().then_some(usize::MAX));
     let input_page_open = input_page_rows.is_some();
     let allow_response_indicator = approval.is_none()
         && input_page
@@ -160,9 +157,6 @@ fn render_main_pane_with_cursor(
             region::input_page::render(frame, chunks[6], page, &state.config, theme)
         } else if let Some(settings) = settings.as_mut() {
             pages::render_settings(frame, chunks[6], settings, &state.config, theme);
-            None
-        } else if let Some(login) = login.as_mut() {
-            pages::render_login(frame, chunks[6], login, theme, &state.config);
             None
         } else {
             region::composer::render(

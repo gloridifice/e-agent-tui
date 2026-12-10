@@ -3,13 +3,17 @@ use super::*;
 const INITIAL: &str = "steering initial";
 const STEER: &str = "owned steering text";
 const UNKNOWN: &str = "unconfirmed steering text";
+const REJECTED: &str = "rejected steering text";
 const AFTER: &str = "after both operations";
 
-pub(super) async fn controller_steering() {
+pub(super) async fn controller_steering(echo_first: bool) {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().join("workspace");
     fs::create_dir(&cwd).unwrap();
     fs::write(cwd.join("steering-fixture"), []).unwrap();
+    if echo_first {
+        fs::write(cwd.join("steer-echo-first"), []).unwrap();
+    }
     let log = temp.path().join("fixture.log");
     let endpoint = Endpoint::new(temp.path().join("state")).unwrap();
     let (mut server, mut a) = start_shared_server(&endpoint, &log).await;
@@ -36,11 +40,10 @@ pub(super) async fn controller_steering() {
         generation,
         1,
         None,
-        Action::Prompt {
-            text: INITIAL.into(),
-        },
+        submit(INITIAL, PromptDelivery::Asap),
     )
     .await;
+    wait_reply(&mut a, 1, None).await;
     let binding = loop {
         if let ServerMessage::Update {
             update: Update::Binding(Some(binding)),
@@ -50,14 +53,13 @@ pub(super) async fn controller_steering() {
             break binding;
         }
     };
-    wait_reply(&mut a, 1, None).await;
     wait_chunk(&mut a, "initial turn active").await;
     act(
         &mut a,
         generation,
         2,
         Some(binding),
-        Action::QueueAfterTurn { text: AFTER.into() },
+        submit(AFTER, PromptDelivery::AfterTurn),
     )
     .await;
     wait_reply(&mut a, 2, None).await;
@@ -73,30 +75,24 @@ pub(super) async fn controller_steering() {
     act(&mut a, generation, 3, Some(wrong), steer("wrong binding")).await;
     wait_reply(&mut a, 3, Some("Stale native binding")).await;
     act(&mut a, generation, 4, Some(binding), steer(STEER)).await;
-    // Neither RPC acknowledgment nor started or foreign items confirm consumption.
-    wait_chunk(&mut a, "steer RPC acknowledged").await;
+    wait_reply(&mut a, 4, None).await;
+    // Neither native signal confirms consumption on its own.
+    wait_chunk(&mut a, "one steering signal received").await;
     act(&mut a, generation, 4, Some(binding), steer("duplicate")).await;
     wait_reply(&mut a, 4, Some("Stale or duplicate request ID")).await;
-    tokio::join!(
-        act(
-            &mut a,
-            generation,
-            5,
-            Some(binding),
-            steer("racing stale controller")
-        ),
-        async {
-            b.send(&ClientMessage::TakeControl { generation, id: 2 })
-                .await
-                .unwrap()
-        },
-    );
-    let denied = wait_reply(&mut a, 5, Some("")).await.unwrap();
-    assert!(
-        denied.contains("Wait for the outstanding") || denied.contains("Stale control generation"),
-        "{denied}"
-    );
+    b.send(&ClientMessage::TakeControl { generation, id: 2 })
+        .await
+        .unwrap();
     wait_reply(&mut b, 2, None).await;
+    act(
+        &mut a,
+        generation,
+        5,
+        Some(binding),
+        steer("stale controller"),
+    )
+    .await;
+    wait_reply(&mut a, 5, Some("Stale control generation")).await;
     act(
         &mut b,
         generation + 1,
@@ -105,16 +101,25 @@ pub(super) async fn controller_steering() {
         steer("do not overwrite"),
     )
     .await;
-    wait_reply(&mut b, 3, Some("Wait for the outstanding")).await;
+    wait_reply(&mut b, 3, None).await;
     act(
         &mut b,
         generation + 1,
         4,
         Some(binding),
-        Action::CancelQueuedPrompt,
+        Action::CancelQueuedPrompt { submission: 3 },
     )
     .await;
-    wait_reply(&mut b, 4, Some("Codex cannot clear a native steer")).await;
+    wait_reply(&mut b, 4, Some("No matching cancellable submission")).await;
+    act(
+        &mut b,
+        generation + 1,
+        5,
+        Some(binding),
+        Action::CancelQueuedPrompt { submission: 4 },
+    )
+    .await;
+    wait_reply(&mut b, 5, None).await;
     drop((a, b));
     wait_for_detach(&endpoint, &conversation).await;
 
@@ -144,7 +149,7 @@ pub(super) async fn controller_steering() {
     fs::write(cwd.join("consume-steering"), []).unwrap();
     loop {
         if let ServerMessage::Update {
-            update: Update::Agent(AgentEvent::Timeline(TimelineEvent::Append(record))),
+            update: Update::SubmissionEcho { record, .. },
             ..
         } = shared_message(&mut c).await
         {
@@ -162,19 +167,26 @@ pub(super) async fn controller_steering() {
     let (_observer, observed) =
         attach_snapshot(&endpoint, &conversation, binding, None, &[INITIAL, STEER]).await;
     assert!(!observed.controller);
-    act(&mut c, role.generation, 1, Some(binding), steer(UNKNOWN)).await;
-    let mut unknown = false;
+    let (text, outcome) = if echo_first {
+        (REJECTED, SubmissionPhase::Failed)
+    } else {
+        (UNKNOWN, SubmissionPhase::Uncertain)
+    };
+    act(&mut c, role.generation, 1, Some(binding), steer(text)).await;
+    let mut observed_outcome = false;
     loop {
         match shared_frame(&mut c).await {
-            ServerMessage::Reply {
-                id: 1,
-                error: Some(error),
+            ServerMessage::Reply { id: 1, error: None } => {}
+            ServerMessage::Update {
+                update: Update::Submissions(entries),
+                ..
             } => {
-                assert!(error.contains("consumption is unknown"), "{error}");
-                unknown = true;
-            }
-            ServerMessage::Reply { id: 1, error: None } => {
-                panic!("steer cleared draft without native consumption")
+                observed_outcome |= entries
+                    .iter()
+                    .any(|entry| entry.text == text && entry.phase == outcome);
+                if echo_first && observed_outcome {
+                    break;
+                }
             }
             ServerMessage::Update {
                 update: Update::Binding(None),
@@ -183,21 +195,29 @@ pub(super) async fn controller_steering() {
             _ => {}
         }
     }
-    assert!(unknown);
-    assert_eq!(states(), [settled, settled, uncertain]);
+    assert!(observed_outcome);
+    if echo_first {
+        assert_eq!(
+            states(),
+            [accepted, accepted, DeliveryState::Rejected as i64]
+        );
+        attach_snapshot(&endpoint, &conversation, binding, None, &[INITIAL, STEER]).await;
+    } else {
+        assert_eq!(states(), [settled, settled, uncertain]);
+    }
     assert_eq!(
         fs::read_to_string(&log)
             .unwrap()
             .lines()
             .collect::<Vec<_>>(),
-        ["spawned", INITIAL, STEER, UNKNOWN]
+        ["spawned", INITIAL, STEER, text]
     );
     server.kill().await.unwrap();
-    println!("Shared Codex: owned steering, takeover fences, detach/snapshot, and uncertain consumption passed");
+    println!("Shared Codex: owned steering, takeover fences, detach/snapshot, and {outcome:?} consumption passed");
 }
 
 fn steer(text: &str) -> Action {
-    Action::Steer { text: text.into() }
+    submit(text, PromptDelivery::Asap)
 }
 
 async fn attach_snapshot(
@@ -245,16 +265,22 @@ async fn attach_snapshot(
         users, expected_users,
         "only consumed inputs appear once in durable history"
     );
-    let (mut pending, mut after) = (None, None);
+    let mut queued = Vec::new();
     for _ in 0..state_events {
-        match shared_message(&mut client).await {
-            ServerMessage::SnapshotSteering { text } => pending = Some(text),
-            ServerMessage::SnapshotPromptQueue { prompts } => after = Some(prompts),
-            _ => {}
+        if let ServerMessage::SnapshotSubmissions { entries } = shared_message(&mut client).await {
+            queued = entries;
         }
     }
-    assert_eq!(after.unwrap(), [AFTER]);
-    assert_eq!(pending.as_deref(), steering);
+    assert!(queued
+        .iter()
+        .any(|entry| entry.text == AFTER && entry.delivery == PromptDelivery::AfterTurn));
+    assert_eq!(
+        queued
+            .iter()
+            .find(|entry| entry.phase == SubmissionPhase::Dispatched)
+            .map(|entry| entry.text.as_str()),
+        steering
+    );
     (client, control)
 }
 
@@ -342,9 +368,12 @@ pub(super) fn native_steer(id: &Value, params: &Value, thread: &str) {
         .expect("missing steer identity");
     let text = params["input"][0]["text"].as_str().unwrap();
     mark(text);
-    reply(id, json!({"turnId":"turn"}));
     match text {
         STEER => {
+            let echo_first = std::path::Path::new("steer-echo-first").exists();
+            if !echo_first {
+                reply(id, json!({"turnId":"turn"}));
+            }
             user_item(
                 "completed",
                 "foreign-thread",
@@ -362,12 +391,25 @@ pub(super) fn native_steer(id: &Value, params: &Value, thread: &str) {
                 text,
             );
             user_item("started", thread, "turn", "steered-user", client, text);
-            chunk(thread, "steer RPC acknowledged");
+            if echo_first {
+                user_item("completed", thread, "turn", "steered-user", client, text);
+            }
+            chunk(thread, "one steering signal received");
             wait_for_gate("consume-steering");
-            user_item("completed", thread, "turn", "steered-user", client, text);
+            if echo_first {
+                reply(id, json!({"turnId":"turn"}));
+            } else {
+                user_item("completed", thread, "turn", "steered-user", client, text);
+            }
             user_item("completed", thread, "turn", "steered-user", client, text);
         }
-        UNKNOWN => notify("turn/completed", scoped(thread, "completed")),
+        UNKNOWN => {
+            reply(id, json!({"turnId":"turn"}));
+            notify("turn/completed", scoped(thread, "completed"));
+        }
+        REJECTED => {
+            emit(json!({"id":id,"error":{"code":-32602,"message":"fixture rejected steering"}}))
+        }
         _ => panic!("unexpected steer or replay: {text}"),
     }
 }

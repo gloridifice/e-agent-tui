@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     agent::{ModelSelection, Question},
+    prompt_queue::PromptDelivery,
     AgentEvent, ApprovalDecision, ApprovalKey, ApprovalReview, BackendId, Binding, QuestionAnswer,
 };
 
@@ -26,11 +27,6 @@ pub enum ClientMessage {
     TakeControl {
         generation: u64,
         id: u64,
-    },
-    CancelRouteSelection {
-        generation: u64,
-        binding: Binding,
-        selection: u64,
     },
     ReleaseLocalShell {
         generation: u64,
@@ -101,23 +97,30 @@ pub struct Route {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    Mcp {
+        request: crate::mcp::McpRequest,
+    },
+    SubmitRecord {
+        text: String,
+        state: crate::prompt_queue::PromptState,
+        restore_route: bool,
+        delivery: PromptDelivery,
+    },
+    NativeControl {
+        control: NativeControl,
+    },
     AcquireLocalShell,
     SwitchWorkspace {
         selector: String,
     },
-    SelectRoute {
+    Submit {
+        text: String,
         route: Route,
+        delivery: PromptDelivery,
     },
-    Prompt {
-        text: String,
+    CancelQueuedPrompt {
+        submission: u64,
     },
-    QueueAfterTurn {
-        text: String,
-    },
-    Steer {
-        text: String,
-    },
-    CancelQueuedPrompt,
     Interrupt,
     DelegateCodex {
         brief: String,
@@ -154,6 +157,79 @@ pub enum Action {
         session_id: String,
         request_id: String,
     },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NativeControl {
+    Compact { instructions: String },
+    SetCompactionModel { provider: String, model: String },
+    ResetCompactionModel,
+    Reload,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Submission {
+    pub id: u64,
+    pub route: Route,
+    pub delivery: PromptDelivery,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<SubmittedRecord>,
+    pub phase: SubmissionPhase,
+    pub agent_transition: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<SubmissionDisplay>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmittedRecord {
+    pub state: crate::prompt_queue::PromptState,
+    pub restore_route: bool,
+    pub binding: Binding,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmissionDisplay {
+    pub progress: SubmissionProgress,
+    pub notice: Option<SwitchNotice>,
+    pub failure: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmissionProgress {
+    Starting,
+    Switching,
+    Sending,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchNotice {
+    pub sequence: u64,
+    pub text: String,
+}
+
+pub use crate::prompt_queue::SubmissionPhase;
+
+pub fn cancellable_submission(entries: &[Submission]) -> Option<u64> {
+    let eligible = |entry: &&Submission| {
+        !matches!(
+            entry.phase,
+            SubmissionPhase::Configuring | SubmissionPhase::Dispatched | SubmissionPhase::Uncertain
+        )
+    };
+    entries
+        .iter()
+        .rev()
+        .filter(eligible)
+        .find(|entry| entry.delivery == PromptDelivery::Asap)
+        .or_else(|| entries.iter().rev().find(eligible))
+        .map(|entry| entry.id)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -221,14 +297,15 @@ pub enum ServerMessage {
     SnapshotEvent {
         event: AgentEvent,
     },
+    Mcp {
+        binding: Binding,
+        event: crate::mcp::McpEvent,
+    },
     SnapshotChildDecisions {
         decisions: Vec<ChildDecision>,
     },
-    SnapshotPromptQueue {
-        prompts: Vec<String>,
-    },
-    SnapshotSteering {
-        text: String,
+    SnapshotSubmissions {
+        entries: Vec<Submission>,
     },
     History {
         before: Option<u64>,
@@ -277,14 +354,17 @@ pub enum Update {
     Binding(Option<Binding>),
     Route(Route),
     Agent(AgentEvent),
+    SubmissionEcho {
+        submission: u64,
+        record: crate::agent::TimelineRecord,
+    },
     ChildDecisions(Vec<ChildDecision>),
     ChildResult {
         task: String,
         label: String,
         first_line: String,
     },
-    PromptQueue(Vec<String>),
-    Steering(Option<String>),
+    Submissions(Vec<Submission>),
     Notice(String),
     Failure(String),
 }

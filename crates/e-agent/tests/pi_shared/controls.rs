@@ -1,0 +1,1162 @@
+use super::*;
+use e_runtime::shared_session::NativeControl;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
+fn control(control: NativeControl) -> Action {
+    Action::NativeControl { control }
+}
+
+async fn settled(client: &mut Connection) {
+    loop {
+        if matches!(
+            next(client).await,
+            ServerMessage::Update {
+                update: Update::Agent(AgentEvent::Session(SessionEvent::ControlPending(false))),
+                ..
+            }
+        ) {
+            return;
+        }
+    }
+}
+
+async fn attach_existing(endpoint: &Endpoint, conversation: &str) -> (Connection, u64, bool) {
+    let mut client = endpoint.connect().await.unwrap();
+    client
+        .send(&ClientMessage::Attach {
+            target: AttachTarget::Existing {
+                conversation: conversation.into(),
+                cursor: Some(Cursor {
+                    stream: "expired".into(),
+                    sequence: 0,
+                    before: None,
+                }),
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Attached {
+        control,
+        mode: AttachMode::Snapshot { state_events, .. },
+        ..
+    } = next(&mut client).await
+    else {
+        panic!("snapshot required")
+    };
+    assert!(matches!(
+        next(&mut client).await,
+        ServerMessage::History { .. }
+    ));
+    let mut pending = false;
+    let (mut commands, mut skills) = (false, false);
+    for _ in 0..state_events {
+        match next(&mut client).await {
+            ServerMessage::SnapshotEvent {
+                event: AgentEvent::Session(SessionEvent::ControlPending(true)),
+            } => pending = true,
+            ServerMessage::SnapshotEvent {
+                event: AgentEvent::Catalog(e_runtime::agent::CatalogEvent::Commands(items)),
+            } => {
+                commands = items.iter().any(|item| item.name == "inspect");
+                assert!(
+                    items
+                        .iter()
+                        .all(|item| item.name != "login" && item.name != "logout"),
+                    "native catalog re-advertised provider credentials commands"
+                );
+            }
+            ServerMessage::SnapshotEvent {
+                event: AgentEvent::Catalog(e_runtime::agent::CatalogEvent::Skills(items)),
+            } => skills = items.iter().any(|item| item.name == "review"),
+            ServerMessage::SnapshotEvent {
+                event:
+                    AgentEvent::Mcp(
+                        e_runtime::mcp::McpEvent::Prompt { .. }
+                        | e_runtime::mcp::McpEvent::Authorization { .. }
+                        | e_runtime::mcp::McpEvent::Snapshot { .. },
+                    ),
+            } => panic!("MCP private event leaked into replacement snapshot"),
+            _ => (),
+        }
+    }
+    assert!(
+        commands && skills,
+        "replacement snapshot lost command/skill discovery"
+    );
+    (client, control.generation, pending)
+}
+
+pub(super) async fn check() {
+    tokio::time::timeout(Duration::from_secs(30), run())
+        .await
+        .expect("native control fixture timed out");
+}
+
+async fn run() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("workspace");
+    let config = temp.path().join("config");
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join("controls-fixture"), []).unwrap();
+    let endpoint = Endpoint::new(temp.path().join("state")).unwrap();
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_e-server"))
+        .arg("--state-dir")
+        .arg(endpoint.state_dir())
+        .env("EAGENT_CONFIG_DIR", &config)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut client = loop {
+        assert!(server.try_wait().unwrap().is_none());
+        if let Ok(client) = endpoint.connect().await {
+            break client;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    client
+        .send(&ClientMessage::Attach {
+            target: AttachTarget::NewPi {
+                cwd: Some(cwd.clone()),
+                executable: Some(std::env::current_exe().unwrap()),
+                route: None,
+                project_approval: None,
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Attached {
+        control: owner,
+        conversation,
+        ..
+    } = next(&mut client).await
+    else {
+        panic!("attach")
+    };
+    client
+        .send(&ClientMessage::Act {
+            generation: owner.generation,
+            id: 1,
+            binding: None,
+            action: submit("initial", PromptDelivery::Asap),
+        })
+        .await
+        .unwrap();
+    let mut binding = None;
+    let mut running = false;
+    loop {
+        match next(&mut client).await {
+            ServerMessage::Update {
+                update: Update::Binding(value),
+                ..
+            } => binding = value,
+            ServerMessage::Update {
+                update:
+                    Update::Agent(AgentEvent::Session(SessionEvent::Status(
+                        e_runtime::agent::AgentStatus::Running,
+                    ))),
+                ..
+            } => running = true,
+            ServerMessage::Update {
+                update:
+                    Update::Agent(AgentEvent::Session(SessionEvent::Status(
+                        e_runtime::agent::AgentStatus::Idle,
+                    ))),
+                ..
+            } if running => break,
+            _ => (),
+        }
+    }
+    let binding = binding.unwrap();
+    assert_eq!(
+        act(
+            &mut client,
+            owner.generation,
+            2,
+            binding,
+            control(NativeControl::SetCompactionModel {
+                provider: "fixture".into(),
+                model: "compact-model".into(),
+            })
+        )
+        .await,
+        None
+    );
+    settled(&mut client).await;
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(config.join("compaction-model.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["model"], "compact-model");
+    assert_eq!(
+        act(
+            &mut client,
+            owner.generation,
+            3,
+            binding,
+            control(NativeControl::Compact {
+                instructions: "keep decisions".into()
+            })
+        )
+        .await,
+        None
+    );
+    let (mut observer, generation, pending) = attach_existing(&endpoint, &conversation).await;
+    assert!(
+        pending,
+        "reattachment lost the control barrier before native completion"
+    );
+    assert!(act(
+        &mut observer,
+        generation,
+        1,
+        binding,
+        control(NativeControl::Reload)
+    )
+    .await
+    .unwrap()
+    .contains("Observer"));
+    observer
+        .send(&ClientMessage::TakeControl { generation, id: 2 })
+        .await
+        .unwrap();
+    let mut generation = generation;
+    loop {
+        match next(&mut observer).await {
+            ServerMessage::Update {
+                update: Update::Control(value),
+                ..
+            } => {
+                assert!(value.controller);
+                generation = value.generation;
+            }
+            ServerMessage::Reply { id: 2, error: None } => break,
+            _ => (),
+        }
+    }
+    assert!(act(
+        &mut client,
+        owner.generation,
+        4,
+        binding,
+        control(NativeControl::Reload)
+    )
+    .await
+    .unwrap()
+    .contains("Stale control"));
+    let stale = Binding {
+        epoch: binding.epoch + 1,
+        ..binding
+    };
+    assert!(act(
+        &mut observer,
+        generation,
+        3,
+        stale,
+        control(NativeControl::Reload)
+    )
+    .await
+    .unwrap()
+    .contains("Stale native binding"));
+    assert!(act(
+        &mut observer,
+        generation,
+        4,
+        binding,
+        control(NativeControl::Reload)
+    )
+    .await
+    .is_some());
+    assert_eq!(
+        act(
+            &mut observer,
+            generation,
+            5,
+            binding,
+            submit("after compact", PromptDelivery::Asap)
+        )
+        .await,
+        None
+    );
+    drop(client);
+    drop(observer);
+    let (mut client, _, pending) = attach_existing(&endpoint, &conversation).await;
+    assert!(pending, "last detach retired accepted native work");
+    fs::write(cwd.join("release-compact"), []).unwrap();
+    let mut released = false;
+    let mut echo = false;
+    loop {
+        match next(&mut client).await {
+            ServerMessage::Update {
+                update: Update::Agent(AgentEvent::Session(SessionEvent::ControlPending(false))),
+                ..
+            } => released = true,
+            ServerMessage::Update {
+                update: Update::SubmissionEcho { record, .. },
+                ..
+            } if matches!(&record.fact, TimelineFact::UserMessage { text, .. } if text == "after compact") =>
+            {
+                assert!(
+                    released,
+                    "queued input overtook compaction/model restoration"
+                );
+                echo = true;
+            }
+            ServerMessage::Update {
+                update:
+                    Update::Agent(AgentEvent::Session(SessionEvent::Status(
+                        e_runtime::agent::AgentStatus::Idle,
+                    ))),
+                ..
+            } if echo => break,
+            _ => (),
+        }
+    }
+    // A fresh subscription obtains the current generation after both earlier owners left.
+    drop(client);
+    let (mut client, generation, pending) = attach_existing(&endpoint, &conversation).await;
+    assert!(!pending);
+    client
+        .send(&ClientMessage::TakeControl { generation, id: 1 })
+        .await
+        .unwrap();
+    let mut generation = generation;
+    loop {
+        match next(&mut client).await {
+            ServerMessage::Update {
+                update: Update::Control(value),
+                ..
+            } => generation = value.generation,
+            ServerMessage::Reply { id: 1, error: None } => break,
+            _ => (),
+        }
+    }
+    assert_eq!(
+        act(
+            &mut client,
+            generation,
+            2,
+            binding,
+            control(NativeControl::Reload)
+        )
+        .await,
+        None
+    );
+    settled(&mut client).await;
+    assert_eq!(
+        act(
+            &mut client,
+            generation,
+            3,
+            binding,
+            control(NativeControl::ResetCompactionModel)
+        )
+        .await,
+        None
+    );
+    settled(&mut client).await;
+    assert_eq!(
+        fs::read_to_string(config.join("compaction-model.json"))
+            .unwrap()
+            .trim(),
+        "null"
+    );
+    fs::write(cwd.join("fail-fence"), []).unwrap();
+    assert_eq!(
+        act(
+            &mut client,
+            generation,
+            4,
+            binding,
+            control(NativeControl::Compact {
+                instructions: "native default".into()
+            })
+        )
+        .await,
+        None
+    );
+    loop {
+        match client.recv::<ServerMessage>().await.unwrap().unwrap() {
+            ServerMessage::Update {
+                update: Update::Failure(message),
+                ..
+            } if message.contains("not be replayed") => break,
+            ServerMessage::Update {
+                update: Update::Agent(AgentEvent::Session(SessionEvent::ControlPending(false))),
+                ..
+            } => panic!("failed state fence released the control"),
+            _ => (),
+        }
+    }
+    assert!(act(
+        &mut client,
+        generation,
+        5,
+        binding,
+        control(NativeControl::Reload)
+    )
+    .await
+    .is_some());
+    assert_eq!(
+        act(&mut client, generation, 6, binding, Action::Interrupt).await,
+        None
+    );
+    settled(&mut client).await;
+    let wire = fs::read_to_string(cwd.join("native-controls")).unwrap();
+    assert_eq!(wire, "prompt initial\nmodel compact-model\ncompact keep decisions\nmodel fixture-model\nprompt after compact\nreload\ncompact native default\n");
+    check_records(
+        &mut client,
+        generation,
+        binding,
+        &cwd,
+        &endpoint,
+        &conversation,
+    )
+    .await;
+    check_mcp(
+        &mut client,
+        generation,
+        binding,
+        &endpoint,
+        &conversation,
+        &cwd,
+    )
+    .await;
+    drop(client);
+    check_record_disconnect(&endpoint, &conversation, binding, &cwd).await;
+    server.kill().await.unwrap();
+    let store = Store::open(Some(endpoint.state_dir().to_owned()))
+        .await
+        .unwrap();
+    let lease = store
+        .acquire(ConversationId::parse(&conversation).unwrap())
+        .await
+        .unwrap();
+    assert!(lease.unsettled(None).await.unwrap().is_empty());
+    let records = lease
+        .records(lease.watermark().await.unwrap(), Default::default())
+        .await
+        .unwrap()
+        .records;
+    for expected in [
+        "/inspect exact  body\nwith trailing spaces  ",
+        "/skill:review inspect together\nsecond line",
+        "temporary plain body",
+        "temporary fail restore",
+    ] {
+        assert_eq!(records.iter().filter(|(_, row)| matches!(&row.content, RecordContent::User { text } if text == expected)).count(), 1, "missing or duplicated durable Record: {expected}");
+    }
+    assert!(!records.iter().any(|(_, row)| matches!(&row.content, RecordContent::User { text } if text == "must never dispatch" || text == "/missing")));
+    assert_eq!(records.iter().filter(|(_, row)| matches!(&row.content, RecordContent::Assistant { text } if text == "skill with early state finished")).count(), 1, "command-state confirmation prematurely closed the skill run");
+}
+
+async fn check_mcp(
+    client: &mut Connection,
+    generation: u64,
+    binding: Binding,
+    endpoint: &Endpoint,
+    conversation: &str,
+    cwd: &Path,
+) {
+    use e_runtime::mcp::{McpEvent, McpOperation, McpRequest};
+    let action = |request| Action::Mcp { request };
+    assert_eq!(
+        act(
+            client,
+            generation,
+            24,
+            binding,
+            action(McpRequest::Get {
+                id: "inspect-mcp".into()
+            })
+        )
+        .await,
+        None
+    );
+    let mut saw_snapshot = false;
+    loop {
+        match next(client).await {
+            ServerMessage::Mcp {
+                binding: owner,
+                event: McpEvent::Snapshot { id, snapshot },
+            } => {
+                assert_eq!(owner, binding);
+                assert_eq!(id, "inspect-mcp");
+                assert_eq!(snapshot.servers[0].name, "fixture");
+                saw_snapshot = true;
+            }
+            ServerMessage::Mcp {
+                event: McpEvent::Finished { error: None, .. },
+                ..
+            } => break,
+            _ => (),
+        }
+    }
+    assert!(saw_snapshot);
+    settled(client).await;
+    assert_eq!(
+        act(
+            client,
+            generation,
+            25,
+            binding,
+            action(McpRequest::Action {
+                id: "auth-mcp".into(),
+                server: "fixture".into(),
+                operation: McpOperation::Login
+            })
+        )
+        .await,
+        None
+    );
+    loop {
+        match next(client).await {
+            ServerMessage::Mcp {
+                event: McpEvent::Prompt { id, prompt_id, .. },
+                ..
+            } => {
+                assert_eq!(id, "auth-mcp");
+                assert_eq!(prompt_id, "mcp-credential-input");
+                break;
+            }
+            ServerMessage::Mcp {
+                event: McpEvent::Finished { error, .. },
+                ..
+            } => panic!("private prompt missing: {error:?}"),
+            _ => (),
+        }
+    }
+    let (mut observer, other_generation, pending) = attach_existing(endpoint, conversation).await;
+    assert!(pending);
+    assert!(act(
+        &mut observer,
+        other_generation,
+        1,
+        binding,
+        action(McpRequest::Reply {
+            id: "auth-mcp".into(),
+            prompt_id: "mcp-credential-input".into(),
+            value: "observer must not answer".into()
+        })
+    )
+    .await
+    .unwrap()
+    .contains("Observer"));
+    observer
+        .send(&ClientMessage::TakeControl {
+            generation: other_generation,
+            id: 2,
+        })
+        .await
+        .unwrap();
+    loop {
+        match next(&mut observer).await {
+            ServerMessage::Mcp { .. } => panic!("MCP private event leaked to another controller"),
+            ServerMessage::Update {
+                update: Update::Agent(AgentEvent::Session(SessionEvent::ControlPending(false))),
+                ..
+            } => break,
+            _ => (),
+        }
+    }
+    assert!(cwd.join("mcp-cancelled").is_file());
+}
+
+async fn check_record_disconnect(
+    endpoint: &Endpoint,
+    conversation: &str,
+    binding: Binding,
+    cwd: &Path,
+) {
+    let (mut client, generation, _) = attach_existing(endpoint, conversation).await;
+    client
+        .send(&ClientMessage::TakeControl { generation, id: 1 })
+        .await
+        .unwrap();
+    let mut generation = generation;
+    loop {
+        match next(&mut client).await {
+            ServerMessage::Update {
+                update: Update::Control(control),
+                ..
+            } => generation = control.generation,
+            ServerMessage::Reply { id: 1, error: None } => break,
+            _ => (),
+        }
+    }
+    assert_eq!(
+        act(
+            &mut client,
+            generation,
+            2,
+            binding,
+            Action::SubmitRecord {
+                text: "temporary detach".into(),
+                restore_route: true,
+                state: e_runtime::prompt_queue::PromptState {
+                    model: Some(e_runtime::agent::ModelSelection {
+                        provider: "fixture".into(),
+                        model: "compact-model".into(),
+                        reasoning_effort: None
+                    }),
+                    effort: None
+                },
+                delivery: PromptDelivery::Asap,
+            }
+        )
+        .await,
+        None
+    );
+    loop {
+        if matches!(
+            next(&mut client).await,
+            ServerMessage::Update {
+                update: Update::Agent(AgentEvent::Session(SessionEvent::Status(
+                    e_runtime::agent::AgentStatus::Running
+                ))),
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let (mut observer, _, pending) = attach_existing(endpoint, conversation).await;
+    assert!(pending, "last detach lost the Record/restoration owner");
+    fs::write(cwd.join("release-record"), []).unwrap();
+    settled(&mut observer).await;
+    let wire = fs::read_to_string(cwd.join("native-controls")).unwrap();
+    assert_eq!(wire.matches("prompt temporary detach").count(), 1);
+    assert!(
+        wire.ends_with("prompt temporary detach\nmodel fixture-model\n"),
+        "detached Record did not restore its model: {wire}"
+    );
+}
+
+async fn check_records(
+    client: &mut Connection,
+    generation: u64,
+    binding: Binding,
+    cwd: &Path,
+    endpoint: &Endpoint,
+    conversation: &str,
+) {
+    use e_runtime::prompt_queue::PromptState;
+    let record = |text: &str, model: Option<&str>| Action::SubmitRecord {
+        text: text.into(),
+        restore_route: true,
+        state: PromptState {
+            model: model.map(|model| e_runtime::agent::ModelSelection {
+                provider: "fixture".into(),
+                model: model.into(),
+                reasoning_effort: None,
+            }),
+            effort: None,
+        },
+        delivery: PromptDelivery::AfterTurn,
+    };
+    for (id, text, model) in [
+        (
+            7,
+            "/inspect exact  body\nwith trailing spaces  ",
+            Some("compact-model"),
+        ),
+        (8, "/skill:review inspect together\nsecond line", None),
+        (9, "temporary plain body", Some("compact-model")),
+    ] {
+        assert_eq!(
+            act(client, generation, id, binding, record(text, model)).await,
+            None
+        );
+        if text.starts_with("/inspect ") {
+            settled(client).await;
+        } else {
+            let mut echoes = 0;
+            loop {
+                match next(client).await {
+                    ServerMessage::Update {
+                        update: Update::SubmissionEcho { record, .. },
+                        ..
+                    } if matches!(&record.fact, TimelineFact::UserMessage { text: actual, .. } if actual == text) => {
+                        echoes += 1
+                    }
+                    ServerMessage::Update {
+                        update:
+                            Update::Agent(AgentEvent::Timeline(
+                                e_runtime::agent::TimelineEvent::Append(record),
+                            )),
+                        ..
+                    } if matches!(&record.fact, TimelineFact::UserMessage { text: actual, .. } if actual == text) =>
+                    {
+                        panic!("unassociated duplicate user echo: {text}")
+                    }
+                    ServerMessage::Update {
+                        update:
+                            Update::Agent(AgentEvent::Session(SessionEvent::ControlPending(false))),
+                        ..
+                    } => {
+                        assert_eq!(echoes, 1, "missing Record echo: {text}");
+                        break;
+                    }
+                    _ => (),
+                }
+            }
+        }
+    }
+    let wire = fs::read_to_string(cwd.join("native-controls")).unwrap();
+    assert!(wire.ends_with("model compact-model\ncommand /inspect exact  body\nwith trailing spaces  \nmodel fixture-model\nprompt /skill:review inspect together\nsecond line\nmodel compact-model\nprompt temporary plain body\nmodel fixture-model\n"), "record ordering or exact body lost: {wire}");
+    assert_eq!(
+        act(
+            client,
+            generation,
+            10,
+            binding,
+            record("must never dispatch", Some("unavailable"))
+        )
+        .await,
+        None
+    );
+    let failed = failed_record(client, e_runtime::prompt_queue::SubmissionPhase::Failed).await;
+    assert_eq!(
+        act(
+            client,
+            generation,
+            11,
+            binding,
+            Action::CancelQueuedPrompt { submission: failed }
+        )
+        .await,
+        None
+    );
+    assert!(!fs::read_to_string(cwd.join("native-controls"))
+        .unwrap()
+        .contains("must never dispatch"));
+
+    assert_eq!(
+        act(
+            client,
+            generation,
+            12,
+            binding,
+            record("temporary fail restore", Some("compact-model"))
+        )
+        .await,
+        None
+    );
+    failed_record(client, e_runtime::prompt_queue::SubmissionPhase::Uncertain).await;
+    loop {
+        if let ServerMessage::Update {
+            update: Update::Failure(message),
+            ..
+        } = client.recv::<ServerMessage>().await.unwrap().unwrap()
+        {
+            assert!(
+                message.contains("Record state is unconfirmed"),
+                "unexpected failure: {message}"
+            );
+            break;
+        }
+    }
+    let (mut observer, observed_generation, pending) =
+        attach_existing(endpoint, conversation).await;
+    assert!(pending, "snapshot lost restoration hold");
+    assert!(act(
+        &mut observer,
+        observed_generation,
+        1,
+        binding,
+        record("observer", None)
+    )
+    .await
+    .unwrap()
+    .contains("Observer"));
+    assert_eq!(
+        act(
+            client,
+            generation,
+            13,
+            binding,
+            submit("after record", PromptDelivery::Asap)
+        )
+        .await,
+        None
+    );
+    assert!(!fs::read_to_string(cwd.join("native-controls"))
+        .unwrap()
+        .contains("prompt after record"));
+    assert_eq!(
+        act(client, generation, 14, binding, Action::Interrupt).await,
+        None
+    );
+    settled(client).await;
+    loop {
+        if matches!(next(client).await, ServerMessage::Update { update: Update::SubmissionEcho { record, .. }, .. } if matches!(&record.fact, TimelineFact::UserMessage { text, .. } if text == "after record"))
+        {
+            break;
+        }
+    }
+    let wire = fs::read_to_string(cwd.join("native-controls")).unwrap();
+    assert_eq!(
+        wire.matches("prompt temporary fail restore").count(),
+        1,
+        "body replayed: {wire}"
+    );
+    assert!(
+        wire.ends_with("model fixture-model\nprompt after record\n"),
+        "dependent prompt escaped restoration: {wire}"
+    );
+    assert_eq!(
+        act(
+            client,
+            generation,
+            15,
+            binding,
+            Action::SubmitRecord {
+                text: "effort-only body".into(),
+                restore_route: true,
+                state: PromptState {
+                    model: None,
+                    effort: Some("high".into())
+                },
+                delivery: PromptDelivery::Asap
+            }
+        )
+        .await,
+        None
+    );
+    settled(client).await;
+    assert_eq!(
+        act(
+            client,
+            generation,
+            16,
+            binding,
+            record("effort restored", None)
+        )
+        .await,
+        None
+    );
+    settled(client).await;
+    assert_eq!(
+        act(client, generation, 17, binding, record("/missing", None)).await,
+        None
+    );
+    let failed = failed_record(client, e_runtime::prompt_queue::SubmissionPhase::Failed).await;
+    assert_eq!(
+        act(
+            client,
+            generation,
+            18,
+            binding,
+            Action::CancelQueuedPrompt { submission: failed }
+        )
+        .await,
+        None
+    );
+    for (id, model) in [(19, "compact-model"), (20, "fixture-model")] {
+        assert_eq!(
+            act(
+                client,
+                generation,
+                id,
+                binding,
+                Action::SubmitRecord {
+                    text: format!("/choose-fixture-model {model}"),
+                    state: PromptState::default(),
+                    restore_route: false,
+                    delivery: PromptDelivery::Asap,
+                }
+            )
+            .await,
+            None
+        );
+        settled(client).await;
+        let wire = fs::read_to_string(cwd.join("native-controls")).unwrap();
+        assert!(
+            wire.ends_with(&format!("native-model {model}\n")),
+            "direct native command was silently undone: {wire}"
+        );
+    }
+    let Action::SubmitRecord {
+        text,
+        state,
+        delivery,
+        ..
+    } = record("/inspect invalid override", Some("compact-model"))
+    else {
+        unreachable!()
+    };
+    assert!(act(
+        client,
+        generation,
+        21,
+        binding,
+        Action::SubmitRecord {
+            text,
+            state,
+            delivery,
+            restore_route: false
+        }
+    )
+    .await
+    .unwrap()
+    .contains("Only direct native commands"));
+    for (id, text) in [(22, "/login test-provider"), (23, "/LOGOUT")] {
+        assert!(act(client, generation, id, binding, record(text, None))
+            .await
+            .unwrap()
+            .contains("native agent CLI"));
+    }
+}
+
+async fn failed_record(
+    client: &mut Connection,
+    phase: e_runtime::prompt_queue::SubmissionPhase,
+) -> u64 {
+    loop {
+        if let ServerMessage::Update {
+            update: Update::Submissions(entries),
+            ..
+        } = next(client).await
+        {
+            if let Some(head) = entries.first().filter(|head| head.phase == phase) {
+                return head.id;
+            }
+        }
+    }
+}
+
+pub(super) fn native(session: &Path) {
+    let cwd = std::env::current_dir().unwrap();
+    let model = |id: &str| json!({"id":id,"name":id,"provider":"fixture","contextWindow":65536,"reasoning":true});
+    let mut current = model("fixture-model");
+    let mut pending_mcp = None;
+    let mut thinking = "off".to_owned();
+    let busy = Arc::new(AtomicBool::new(false));
+    let skill_streaming = Arc::new(AtomicBool::new(false));
+    let mut wire = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("native-controls")
+        .unwrap();
+    for line in io::stdin().lock().lines() {
+        let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let command = request["type"].as_str().unwrap();
+        let reply = |data| {
+            emit(
+                json!({"id":request["id"],"type":"response","command":command,"success":true,"data":data}),
+            )
+        };
+        match command {
+            "get_state" => {
+                assert!(
+                    !busy.load(Ordering::SeqCst),
+                    "state fence overtook compact response"
+                );
+                if request["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("pie-prompt-state-"))
+                    && cwd.join("fail-fence").exists()
+                {
+                    fs::remove_file(cwd.join("fail-fence")).unwrap();
+                    emit(
+                        json!({"id":request["id"],"type":"response","command":command,"success":false,"error":"state unavailable"}),
+                    );
+                    continue;
+                }
+                reply(
+                    json!({"sessionId":"fixture-id","sessionFile":session,"isStreaming":skill_streaming.load(Ordering::SeqCst),"model":current,"thinkingLevel":thinking}),
+                );
+                if skill_streaming.load(Ordering::SeqCst) {
+                    fs::write(cwd.join("skill-state-read"), []).unwrap();
+                }
+            }
+            "get_commands" => reply(
+                json!({"commands":[{"name":"__pie_reload_v1","source":"extension"},{"name":"inspect","source":"extension"},{"name":"skill:review","source":"skill"},{"name":"login","source":"extension"},{"name":"logout","source":"extension"},{"name":"mcp","sourceInfo":{"path":"builtin:mcp"}},{"name":"__pie_mcp_get_v1"},{"name":"__pie_mcp_save_v1"}]}),
+            ),
+            "get_available_models" => reply(
+                json!({"models":[model("fixture-model"),model("compact-model"),model("unavailable")]}),
+            ),
+            "get_messages" => reply(json!({"messages":[]})),
+            "get_session_stats" => reply(json!({"sessionId":"fixture-id","cost":0})),
+            "abort" => reply(Value::Null),
+            "set_model" => {
+                assert!(
+                    !busy.load(Ordering::SeqCst),
+                    "model restoration overtook compact response"
+                );
+                if request["modelId"] == "unavailable"
+                    || (request["modelId"] == "fixture-model" && cwd.join("fail-restore").exists())
+                {
+                    let _ = fs::remove_file(cwd.join("fail-restore"));
+                    emit(
+                        json!({"id":request["id"],"type":"response","command":command,"success":false,"error":"model unavailable"}),
+                    );
+                    continue;
+                }
+                current = model(request["modelId"].as_str().unwrap());
+                writeln!(wire, "model {}", current["id"].as_str().unwrap()).unwrap();
+                reply(current.clone());
+            }
+            "set_thinking_level" => {
+                thinking = request["level"].as_str().unwrap().into();
+                reply(Value::Null);
+            }
+            "compact" => {
+                writeln!(
+                    wire,
+                    "compact {}",
+                    request["customInstructions"].as_str().unwrap()
+                )
+                .unwrap();
+                busy.store(true, Ordering::SeqCst);
+                let busy = busy.clone();
+                std::thread::spawn(move || {
+                    emit(json!({"type":"compaction_start","reason":"manual"}));
+                    wait_for_file("release-compact");
+                    emit(json!({"type":"compaction_end","reason":"manual"}));
+                    busy.store(false, Ordering::SeqCst);
+                    emit(
+                        json!({"id":request["id"],"type":"response","command":"compact","success":true,"data":{}}),
+                    );
+                });
+            }
+            "prompt"
+                if request["message"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("/__pie_mcp_get_v1 ")) =>
+            {
+                let args: Value = serde_json::from_str(
+                    request["message"]
+                        .as_str()
+                        .unwrap()
+                        .split_once(' ')
+                        .unwrap()
+                        .1,
+                )
+                .unwrap();
+                let status = json!({"protocol":1,"id":args["id"],"sessionId":"fixture-id","kind":"get","success":true,"snapshot":{"revision":"fixture-revision","trusted":true,"errors":[],"exposures":[],"servers":[{"name":"fixture","enabled":true,"exposure":"direct","source":"user","writable":true,"transport":"stdio","description":"","overrides":0,"toolCount":0,"tools":[]}]}});
+                emit(
+                    json!({"type":"extension_ui_request","method":"setStatus","statusKey":"pie-mcp-v1","statusText":status.to_string()}),
+                );
+                reply(json!({"disposition":"handled"}));
+            }
+            "prompt" if request["message"] == "/mcp" => reply(json!({"disposition":"handled"})),
+            "prompt" if request["message"] == "/mcp login fixture" => {
+                pending_mcp = Some(request["id"].clone());
+                emit(
+                    json!({"type":"extension_ui_request","method":"input","id":"mcp-credential-input","title":"Paste callback URL"}),
+                );
+            }
+            "extension_ui_response" => {
+                assert_eq!(request["id"], "mcp-credential-input");
+                assert_eq!(request["cancelled"], true);
+                fs::write(cwd.join("mcp-cancelled"), []).unwrap();
+                emit(
+                    json!({"id":pending_mcp.take().unwrap(),"type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}),
+                );
+            }
+            "prompt" if request["message"] == "/__pie_reload_v1" => {
+                writeln!(wire, "reload").unwrap();
+                reply(json!({"disposition":"handled"}));
+            }
+            "prompt"
+                if request["message"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("/choose-fixture-model ")) =>
+            {
+                let id = request["message"]
+                    .as_str()
+                    .unwrap()
+                    .split_whitespace()
+                    .last()
+                    .unwrap();
+                current = model(id);
+                writeln!(wire, "native-model {id}").unwrap();
+                reply(json!({"disposition":"handled"}));
+            }
+            "prompt" if request["message"] == "/missing" => {
+                emit(
+                    json!({"id":request["id"],"type":"response","command":"prompt","success":false,"error":"Unknown command: missing"}),
+                );
+            }
+            "prompt"
+                if request["message"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("/inspect ")) =>
+            {
+                assert_eq!(current["id"], "compact-model");
+                writeln!(wire, "command {}", request["message"].as_str().unwrap()).unwrap();
+                reply(json!({"disposition":"handled"}));
+            }
+            "prompt" => {
+                assert!(!busy.load(Ordering::SeqCst));
+                assert_eq!(
+                    current["id"],
+                    if request["message"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("temporary "))
+                    {
+                        "compact-model"
+                    } else {
+                        "fixture-model"
+                    },
+                    "prompt used an unexpected model"
+                );
+                if request["message"] == "effort-only body" {
+                    assert_eq!(thinking, "high");
+                }
+                if request["message"] == "effort restored" {
+                    assert_eq!(thinking, "off");
+                }
+                writeln!(wire, "prompt {}", request["message"].as_str().unwrap()).unwrap();
+                fs::write(
+                    session,
+                    format!(
+                        "{}\n",
+                        json!({"type":"session","version":3,"id":"fixture-id","cwd":cwd})
+                    ),
+                )
+                .unwrap();
+                if request["message"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("/skill:"))
+                {
+                    reply(Value::Null);
+                } else {
+                    reply(json!({"disposition":"started"}));
+                }
+                emit(json!({"type":"agent_start"}));
+                emit(
+                    json!({"type":"message_end","message":{"role":"user","content":if request["message"].as_str().is_some_and(|text| text.starts_with("/skill:")) { json!("<skill name=\"review\" location=\"/fixture/SKILL.md\">\nexpanded native skill\n</skill>\n\ninspect together\nsecond line") } else { request["message"].clone() }}}),
+                );
+                emit(json!({"type":"turn_start"}));
+                if request["message"] == "temporary fail restore" {
+                    fs::write(cwd.join("fail-restore"), []).unwrap();
+                }
+                if request["message"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("/skill:"))
+                {
+                    skill_streaming.store(true, Ordering::SeqCst);
+                    let streaming = skill_streaming.clone();
+                    std::thread::spawn(move || {
+                        wait_for_file("skill-state-read");
+                        streaming.store(false, Ordering::SeqCst);
+                        finish_pi_turn("skill with early state finished");
+                    });
+                } else if request["message"] == "temporary detach" {
+                    std::thread::spawn(|| {
+                        wait_for_file("release-record");
+                        finish_pi_turn("detached Record finished");
+                    });
+                } else {
+                    finish_pi_turn("control fixture finished");
+                }
+            }
+            _ => panic!("unexpected control request: {request}"),
+        }
+    }
+}

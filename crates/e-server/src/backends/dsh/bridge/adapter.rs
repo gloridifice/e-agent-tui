@@ -10,9 +10,9 @@ use e_runtime::{
         },
         tool::{ActivityState, ToolActivity, ToolCapability, ToolItem, ToolReference},
         AgentEvent, AgentStatus, AttachedSession, CatalogEvent, CommandDescriptor,
-        CredentialProvider, InteractionEvent, ModelDescriptor, ModelProvider, ModelReasoning,
-        ModelSelection, Preset, ProxyRoute, Question, QuestionOption, ReasoningEffort,
-        SessionEvent, SessionSummary, Skill, TimelineEvent,
+        InteractionEvent, ModelDescriptor, ModelProvider, ModelReasoning, ModelSelection, Preset,
+        Question, QuestionOption, ReasoningEffort, SessionEvent, SessionSummary, Skill,
+        TimelineEvent,
     },
     tool_data::{LineSelection, MutationHunk, ToolMetrics, ToolPreview, ToolPreviewPrimary},
 };
@@ -21,9 +21,8 @@ use serde_json::Value;
 use super::super::protocol::{
     ClientMessage, HostContentBlock, HostEvent, HostEventKind, HostLifecycleOutcome,
     HostMessageSource, HostMutationHunk, HostSurfaceOp, ModelCurrent, ModelInfo, ModelProviderInfo,
-    PromptContentPart as WirePromptPart, PromptImage as WirePromptImage, ProviderInfo, ProxyInfo,
-    QuestionAnswer, QuestionItem, ServerMessage, SessionInfo, TokenUsage as HostTokenUsage,
-    WIRE_PROTOCOL_VERSION,
+    PromptContentPart as WirePromptPart, PromptImage as WirePromptImage, QuestionAnswer,
+    QuestionItem, ServerMessage, SessionInfo, TokenUsage as HostTokenUsage, WIRE_PROTOCOL_VERSION,
 };
 
 fn protocol_mismatch_fatal(detail: &str) -> String {
@@ -33,8 +32,8 @@ fn protocol_mismatch_fatal(detail: &str) -> String {
     )
 }
 
-pub fn normalize_server_message(message: ServerMessage) -> AgentEvent {
-    match message {
+pub fn normalize_server_message(message: ServerMessage) -> Option<AgentEvent> {
+    Some(match message {
         ServerMessage::Welcome {
             protocol_version,
             max_frame_bytes,
@@ -49,12 +48,12 @@ pub fn normalize_server_message(message: ServerMessage) -> AgentEvent {
         } => {
             if let Some(bridge_version) = protocol_version {
                 if bridge_version != WIRE_PROTOCOL_VERSION {
-                    return AgentEvent::Interaction(InteractionEvent::Error {
+                    return Some(AgentEvent::Interaction(InteractionEvent::Error {
                         code: "fatal".into(),
                         message: protocol_mismatch_fatal(&format!(
                             "client protocol {WIRE_PROTOCOL_VERSION}, bridge protocol {bridge_version}"
                         )),
-                    });
+                    }));
                 }
             }
             AgentEvent::Session(SessionEvent::Attached(AttachedSession {
@@ -135,15 +134,7 @@ pub fn normalize_server_message(message: ServerMessage) -> AgentEvent {
             outcome: kind,
             text,
         }),
-        ServerMessage::Login {
-            providers,
-            proxies,
-            error,
-        } => AgentEvent::Catalog(CatalogEvent::Login {
-            providers: providers.into_iter().map(normalize_provider).collect(),
-            proxies: proxies.into_iter().map(normalize_proxy).collect(),
-            error,
-        }),
+        ServerMessage::Login { .. } => return None,
         ServerMessage::Model { providers, current } => AgentEvent::Catalog(CatalogEvent::Models {
             providers: providers
                 .into_iter()
@@ -207,10 +198,10 @@ pub fn normalize_server_message(message: ServerMessage) -> AgentEvent {
                 Some("clear") => Some(e_runtime::agent::AsapQueueOperation::Clear),
                 None => None,
                 Some(other) => {
-                    return AgentEvent::Interaction(InteractionEvent::Error {
+                    return Some(AgentEvent::Interaction(InteractionEvent::Error {
                         code: "protocol".into(),
                         message: format!("Unknown queue operation: {other}"),
-                    })
+                    }))
                 }
             };
             AgentEvent::Interaction(InteractionEvent::AsapQueue {
@@ -227,7 +218,7 @@ pub fn normalize_server_message(message: ServerMessage) -> AgentEvent {
             })
         }
         ServerMessage::Pong => AgentEvent::Interaction(InteractionEvent::Heartbeat),
-    }
+    })
 }
 
 fn prompt_to_wire(prompt: PromptInput) -> Vec<WirePromptPart> {
@@ -301,31 +292,6 @@ pub fn agent_request_to_client(request: AgentRequest) -> Result<ClientMessage, S
         AgentRequest::Mcp(_) => {
             return Err("MCP configuration management is not available from this adapter".into())
         }
-        AgentRequest::LoginGet => ClientMessage::LoginGet,
-        AgentRequest::AuthGet { .. }
-        | AgentRequest::AuthStart { .. }
-        | AgentRequest::AuthReply { .. }
-        | AgentRequest::AuthOpenUrl { .. }
-        | AgentRequest::AuthCancel => {
-            return Err(
-                "native Pi authentication is not available from the DSH frontend".to_owned(),
-            )
-        }
-        AgentRequest::LoginSetApiKey { provider, value } => {
-            ClientMessage::LoginSetApiKey { provider, value }
-        }
-        AgentRequest::LoginProxyCreate {
-            base_url,
-            api_key,
-            protocol,
-            model,
-        } => ClientMessage::LoginProxyCreate {
-            base_url,
-            api_key,
-            protocol,
-            model,
-        },
-        AgentRequest::LoginProxyDelete { id } => ClientMessage::LoginProxyDelete { id },
         AgentRequest::ModelGet => ClientMessage::ModelGet,
         AgentRequest::ModelSet {
             provider,
@@ -982,27 +948,6 @@ fn normalize_session(session: SessionInfo) -> SessionSummary {
     }
 }
 
-fn normalize_provider(provider: ProviderInfo) -> CredentialProvider {
-    CredentialProvider {
-        id: provider.id,
-        name: provider.name,
-        api_key_configured: provider.api_key_configured,
-        api_key_writable: provider.api_key_writable,
-        api_key_source: provider.api_key_source,
-        api_key_hint: provider.api_key_hint,
-    }
-}
-
-fn normalize_proxy(proxy: ProxyInfo) -> ProxyRoute {
-    ProxyRoute {
-        id: proxy.id,
-        name: proxy.name,
-        base_url: proxy.base_url,
-        protocol: proxy.protocol,
-        model: proxy.model,
-    }
-}
-
 fn normalize_model_provider(provider: ModelProviderInfo) -> ModelProvider {
     ModelProvider {
         id: provider.id,
@@ -1128,7 +1073,7 @@ mod tests {
             "operation": "clear", "error": "cannot clear"
         }))
         .unwrap();
-        assert!(matches!(normalize_server_message(message),
+        assert!(matches!(normalize_server_message(message).unwrap(),
             AgentEvent::Interaction(InteractionEvent::AsapQueue {
                 session_id, prompts, operation: Some(e_tui::agent::AsapQueueOperation::Clear),
                 error: Some(error),
@@ -1162,7 +1107,7 @@ mod tests {
             r#"{"type":"event","event":{"seq":7,"type":"tool/call","data":{"callId":"c1","name":"str_replace_editor","arguments":"{\"command\":\"view\",\"path\":\"src/main.rs\"}"}}}"#,
         )
         .expect("tool event parses");
-        let event = normalize_server_message(wire);
+        let event = normalize_server_message(wire).unwrap();
         let AgentEvent::Timeline(TimelineEvent::Append(record)) = event else {
             panic!("expected normalized timeline event");
         };
@@ -1300,7 +1245,8 @@ mod tests {
         let wire = ServerMessage::from_wire(
             r#"{"type":"event","event":{"seq":7,"type":"tool/call","data":{"callId":"c1","name":"mcp__fixture__search_logs","arguments":"{\"query\":\"private-marker\"}"}}}"#,
         ).unwrap();
-        let AgentEvent::Timeline(TimelineEvent::Append(record)) = normalize_server_message(wire)
+        let AgentEvent::Timeline(TimelineEvent::Append(record)) =
+            normalize_server_message(wire).unwrap()
         else {
             panic!("expected normalized timeline event")
         };
@@ -1351,7 +1297,7 @@ mod tests {
                 serde_json::json!({"type":"event","event":{"seq":seq,"type":kind,"data":data}});
             let wire = ServerMessage::from_wire(&wire.to_string()).unwrap();
             let AgentEvent::Timeline(TimelineEvent::Append(record)) =
-                normalize_server_message(wire)
+                normalize_server_message(wire).unwrap()
             else {
                 panic!("expected timeline event")
             };
@@ -1393,7 +1339,7 @@ mod tests {
         ] {
             let wire = ServerMessage::from_wire(wire).unwrap();
             let AgentEvent::Timeline(TimelineEvent::Append(record)) =
-                normalize_server_message(wire)
+                normalize_server_message(wire).unwrap()
             else {
                 panic!("expected timeline event")
             };
@@ -1437,7 +1383,7 @@ mod tests {
             r#"{"type":"event","event":{"seq":8,"type":"tool/result","data":{"message":{"content":[{"toolCallId":"c1","content":[{"type":"text","text":"ok"}]}]},"meta":{"diffs":[{"path":"/repo/a.rs","oldText":"hello","newText":"hi"}]}}}}"#,
         )
         .expect("tool result parses");
-        let event = normalize_server_message(wire);
+        let event = normalize_server_message(wire).unwrap();
         let AgentEvent::Timeline(TimelineEvent::Append(record)) = event else {
             panic!("expected normalized timeline event");
         };
@@ -1483,7 +1429,8 @@ mod tests {
             mode: Some("standard".into()),
             title: Some("title".into()),
             cwd: Some("C:\\work".into()),
-        });
+        })
+        .unwrap();
         assert!(matches!(
             event,
             AgentEvent::Session(SessionEvent::Attached(AttachedSession {
@@ -1510,7 +1457,8 @@ mod tests {
             mode: None,
             title: None,
             cwd: None,
-        });
+        })
+        .unwrap();
         assert!(matches!(
             event,
             AgentEvent::Interaction(InteractionEvent::Error { code, message })

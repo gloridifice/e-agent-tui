@@ -42,6 +42,7 @@ pub(crate) struct Process {
 impl Process {
     pub(crate) fn spawn(executable: &Path, cwd: &Path) -> io::Result<Self> {
         let mut cmd = Command::new(executable);
+        crate::backends::detach_pane_context(&mut cmd);
         cmd.args(["app-server", "--listen", "stdio://"])
             .current_dir(cwd)
             .env_remove("EAGENT_APP_BRIDGE_URL")

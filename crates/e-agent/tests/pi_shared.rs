@@ -19,6 +19,22 @@ use e_runtime::{
 use e_server::storage::{ConversationId, RecordContent, Store, TaskChildState, TaskDeliveryState};
 use serde_json::{json, Value};
 
+fn submit(text: &str, delivery: e_runtime::prompt_queue::PromptDelivery) -> Action {
+    Action::Submit {
+        text: text.into(),
+        route: e_runtime::shared_session::Route {
+            backend: BackendId::Pi,
+            model: None,
+        },
+        delivery,
+    }
+}
+
+use e_runtime::prompt_queue::{PromptDelivery, SubmissionPhase};
+
+#[path = "pi_shared/controls.rs"]
+mod controls;
+
 const CHILD_BRIEF: &str = "Return the shared Pi fixture's child answer";
 const CHILD_ANSWER: &str = "Deterministic Codex child answer";
 
@@ -28,6 +44,8 @@ async fn main() {
     match args.get(1).map(String::as_str) {
         Some("--mode") => native_fixture(&args),
         Some("app-server") => codex_fixture(),
+        Some("steering") => check_steering().await,
+        Some("controls") => controls::check().await,
         None => {
             tokio::time::timeout(Duration::from_secs(30), sharing())
                 .await
@@ -35,6 +53,8 @@ async fn main() {
             tokio::time::timeout(Duration::from_secs(30), queue_after_turn())
                 .await
                 .expect("shared Pi queue timeout");
+            check_steering().await;
+            controls::check().await;
             println!("Pi native worker, shared handoff, managed delegation, and queues passed");
         }
         _ => panic!("unexpected fixture arguments: {args:?}"),
@@ -51,6 +71,155 @@ async fn next(client: &mut Connection) -> ServerMessage {
         } => panic!("{message}"),
         _ => message,
     }
+}
+
+async fn check_steering() {
+    tokio::time::timeout(Duration::from_secs(12), steering())
+        .await
+        .expect("shared Pi did not steer and defer within the fixture run");
+}
+
+async fn steering() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("workspace");
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join("steering-fixture"), []).unwrap();
+    let endpoint = Endpoint::new(temp.path().join("state")).unwrap();
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_e-server"))
+        .arg("--state-dir")
+        .arg(endpoint.state_dir())
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "not-the-workers-pane")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut client = loop {
+        assert!(server.try_wait().unwrap().is_none());
+        if let Ok(client) = endpoint.connect().await {
+            break client;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    client
+        .send(&ClientMessage::Attach {
+            target: AttachTarget::NewPi {
+                cwd: Some(cwd.clone()),
+                executable: Some(std::env::current_exe().unwrap()),
+                route: None,
+                project_approval: None,
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Attached { control, .. } = next(&mut client).await else {
+        panic!("missing attachment")
+    };
+    client
+        .send(&ClientMessage::Act {
+            generation: control.generation,
+            id: 1,
+            binding: None,
+            action: submit("hold run", PromptDelivery::Asap),
+        })
+        .await
+        .unwrap();
+    let binding = loop {
+        if let ServerMessage::Update {
+            update: Update::Binding(Some(binding)),
+            ..
+        } = next(&mut client).await
+        {
+            break binding;
+        }
+    };
+    let echo = |message, wanted: &str| {
+        matches!(message, ServerMessage::Update { update: Update::SubmissionEcho { record, .. }, .. }
+        if matches!(&record.fact, TimelineFact::UserMessage { text, .. } if text == wanted))
+    };
+    while !echo(next(&mut client).await, "hold run") {}
+    assert_eq!(
+        act(
+            &mut client,
+            control.generation,
+            2,
+            binding,
+            submit("inside run", PromptDelivery::Asap)
+        )
+        .await,
+        None
+    );
+    loop {
+        let msg = next(&mut client).await;
+        assert!(
+            !matches!(msg, ServerMessage::Update { update: Update::Agent(AgentEvent::Timeline(TimelineEvent::Append(ref record))), .. }
+            if matches!(record.fact, TimelineFact::RunFinished))
+        );
+        if echo(msg, "inside run") {
+            break;
+        }
+    }
+    assert_eq!(
+        act(
+            &mut client,
+            control.generation,
+            3,
+            binding,
+            submit("next run", PromptDelivery::Asap)
+        )
+        .await,
+        None
+    );
+    let mut original_settled = false;
+    loop {
+        let msg = next(&mut client).await;
+        original_settled |= matches!(msg, ServerMessage::Update { update: Update::Agent(AgentEvent::Timeline(TimelineEvent::Append(ref record))), .. }
+            if matches!(record.fact, TimelineFact::RunFinished));
+        if echo(msg, "next run") {
+            break;
+        }
+    }
+    assert!(
+        original_settled,
+        "a declined steer must wait for the enclosing run to settle"
+    );
+    assert_eq!(
+        act(
+            &mut client,
+            control.generation,
+            4,
+            binding,
+            submit("unverified", PromptDelivery::Asap)
+        )
+        .await,
+        None
+    );
+    let mut retained = false;
+    loop {
+        match client.recv::<ServerMessage>().await.unwrap().unwrap() {
+            ServerMessage::Update {
+                update: Update::Submissions(entries),
+                ..
+            } => {
+                retained |= entries.iter().any(|entry| {
+                    entry.text == "unverified" && entry.phase == SubmissionPhase::Uncertain
+                });
+            }
+            ServerMessage::Update {
+                update: Update::Binding(None),
+                ..
+            } => break,
+            message => assert!(!echo(message, "unverified")),
+        }
+    }
+    assert!(
+        retained,
+        "a queued but unconfirmed steer must remain uncertain"
+    );
+    assert_eq!(
+        fs::read_to_string(cwd.join("native-wire")).unwrap(),
+        "start\nhold run\nsteer inside run\nsteer next run\nnext run\nsteer unverified\n"
+    );
+    server.kill().await.unwrap();
 }
 
 async fn queue_after_turn() {
@@ -94,22 +263,20 @@ async fn queue_after_turn() {
         generation: control.generation,
         id: 1,
         binding: None,
-        action: Action::Prompt {
-            text: "initial".into(),
-        },
+        action: submit("initial", PromptDelivery::Asap),
     })
     .await
     .unwrap();
     let binding = loop {
-        if let ServerMessage::Update {
-            update: Update::Binding(Some(binding)),
-            ..
-        } = next(&mut a).await
-        {
-            break binding;
+        match next(&mut a).await {
+            ServerMessage::Reply { id: 1, error } => assert_eq!(error, None),
+            ServerMessage::Update {
+                update: Update::Binding(Some(binding)),
+                ..
+            } => break binding,
+            _ => {}
         }
     };
-    assert_eq!(reply(&mut a, 1).await, None);
     loop {
         if matches!(next(&mut a).await, ServerMessage::Update { update: Update::Agent(
             AgentEvent::Timeline(TimelineEvent::Append(record))), .. }
@@ -118,7 +285,7 @@ async fn queue_after_turn() {
             break;
         }
     }
-    let queue = |text: &str| Action::QueueAfterTurn { text: text.into() };
+    let queue = |text: &str| submit(text, PromptDelivery::AfterTurn);
     let mut b = endpoint.connect().await.unwrap();
     b.send(&ClientMessage::Attach {
         target: AttachTarget::Existing {
@@ -156,8 +323,7 @@ async fn queue_after_turn() {
         (6, "cancelled"),
     ] {
         let action = match id {
-            3 => Action::Steer { text: text.into() },
-            4 => Action::Prompt { text: text.into() },
+            3 | 4 => submit(text, PromptDelivery::Asap),
             _ => queue(text),
         };
         assert_eq!(
@@ -171,7 +337,7 @@ async fn queue_after_turn() {
         7,
         binding,
         queue("overflow"),
-        "The after-turn queue is full",
+        "The submission queue is full",
     )
     .await;
     assert_rejected(
@@ -179,7 +345,7 @@ async fn queue_after_turn() {
         control.generation,
         2,
         binding,
-        Action::CancelQueuedPrompt,
+        Action::CancelQueuedPrompt { submission: 5 },
         "Observer",
     )
     .await;
@@ -189,7 +355,7 @@ async fn queue_after_turn() {
             control.generation,
             8,
             binding,
-            Action::CancelQueuedPrompt
+            Action::CancelQueuedPrompt { submission: 5 }
         )
         .await,
         None
@@ -203,17 +369,6 @@ async fn queue_after_turn() {
             break;
         }
     }
-    assert_rejected(
-        &mut a,
-        control.generation,
-        9,
-        binding,
-        Action::Steer {
-            text: "do not fake a steer".into(),
-        },
-        "pi cannot confirm native steering consumption",
-    )
-    .await;
     let mut watch = endpoint.connect().await.unwrap();
     watch
         .send(&ClientMessage::WatchPresence {
@@ -292,7 +447,7 @@ async fn queue_after_turn() {
                 .all(|text| matches!(*text, "initial" | "second")));
             let mut recovered = false;
             for _ in 0..state_events {
-                recovered |= matches!(next(&mut c).await, ServerMessage::SnapshotPromptQueue { prompts } if prompts == ["uncertain", "must not start"]);
+                recovered |= matches!(next(&mut c).await, ServerMessage::SnapshotSubmissions { entries } if entries.iter().map(|entry| entry.text.as_str()).eq(["uncertain", "must not start"]));
             }
             assert!(recovered, "failed and held queue entries were not retained");
             break;
@@ -360,13 +515,12 @@ async fn sharing() {
         generation: control.generation,
         id: 1,
         binding: None,
-        action: Action::Prompt {
-            text: "ordinary Pi fixture prompt".into(),
-        },
+        action: submit("ordinary Pi fixture prompt", PromptDelivery::Asap),
     })
     .await
     .unwrap();
     let mut echo = false;
+    let mut accepted = false;
     let mut session = None;
     loop {
         match next(&mut a).await {
@@ -375,15 +529,22 @@ async fn sharing() {
                 ..
             } => session = Some(attached.id),
             ServerMessage::Update {
-                update: Update::Agent(AgentEvent::Timeline(TimelineEvent::Append(record))),
+                update: Update::SubmissionEcho { record, .. },
                 ..
             } => {
                 echo |= matches!(&record.fact, TimelineFact::UserMessage { text, .. } if text == "ordinary Pi fixture prompt");
             }
             ServerMessage::Reply { id: 1, error } => {
+                assert_eq!(error, None);
+                accepted = true;
+            }
+            ServerMessage::Update {
+                update: Update::Submissions(entries),
+                ..
+            } if entries.is_empty() => {
                 assert!(
-                    error.is_none() && echo,
-                    "Pi IPC admission must follow the matching native echo: {error:?}"
+                    accepted && echo,
+                    "Pi delivery must remain pending until the matching native echo"
                 );
                 break;
             }
@@ -947,6 +1108,10 @@ fn native_fixture(args: &[String]) {
         .unwrap();
     let session = Path::new(&dir[1]).join("fixture.jsonl");
     let cwd = std::env::current_dir().unwrap();
+    if cwd.join("controls-fixture").is_file() {
+        controls::native(&session);
+        return;
+    }
     assert_eq!(
         args.iter().any(|arg| arg == "--no-approve"),
         cwd.join("queue-fixture").exists()
@@ -961,6 +1126,13 @@ fn native_fixture(args: &[String]) {
     let model =
         json!({"id":"fixture-model","name":"Fixture","provider":"fixture","contextWindow":65536});
     let bridge = TaskBridge::from_env(&session);
+    let steering = cwd.join("steering-fixture").is_file();
+    if steering {
+        assert!(
+            std::env::var_os("HERDR_PANE_ID").is_none(),
+            "headless Pi must not own a frontend pane"
+        );
+    }
     let mut managed = None;
     for line in io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -974,11 +1146,48 @@ fn native_fixture(args: &[String]) {
             "get_state" => reply(
                 json!({"sessionId":"fixture-id","sessionFile":session,"isStreaming":false,"model":model,"thinkingLevel":"off"}),
             ),
+            "get_commands" if steering => {
+                reply(json!({"commands":[{"name":"__pie_shared_steer_v1","source":"extension"}]}))
+            }
             "get_commands" => reply(json!({"commands":[]})),
             "get_messages" => reply(json!({"messages":[]})),
             "get_available_models" => reply(json!({"models":[model]})),
             "get_session_stats" => reply(json!({"sessionId":"fixture-id","cost":0})),
             "prompt" => {
+                if steering {
+                    let text = request["message"].as_str().unwrap();
+                    if let Some(payload) = text.strip_prefix("/__pie_shared_steer_v1 ") {
+                        let payload: Value = serde_json::from_str(payload).unwrap();
+                        let id = payload["id"].as_str().unwrap();
+                        assert_eq!(request["id"], id);
+                        let text = payload["text"].as_str().unwrap();
+                        writeln!(wire, "steer {text}").unwrap();
+                        let disposition = match text {
+                            "inside run" | "unverified" => "queued",
+                            "next run" => "deferred",
+                            _ => panic!("unexpected steering text: {text}"),
+                        };
+                        emit(
+                            json!({"type":"extension_ui_request","method":"setStatus","statusKey":"__pie_shared_steer_v1","statusText":format!("{id} {disposition}")}),
+                        );
+                        reply(json!({"disposition":"handled"}));
+                        if text == "inside run" {
+                            emit(
+                                json!({"type":"message_end","message":{"role":"custom","customType":"pie-shared-steer","details":{"id":id},"content":text}}),
+                            );
+                        } else {
+                            finish_pi_turn("fixture original run settled");
+                        }
+                        continue;
+                    }
+                    assert!(matches!(text, "hold run" | "next run"));
+                    writeln!(wire, "{text}").unwrap();
+                    reply(json!({"disposition":"started"}));
+                    emit(json!({"type":"agent_start"}));
+                    emit(json!({"type":"message_end","message":{"role":"user","content":text}}));
+                    emit(json!({"type":"turn_start"}));
+                    continue;
+                }
                 let queue_fixture = cwd.join("queue-fixture").exists();
                 if queue_fixture {
                     let text = request["message"].as_str().unwrap();

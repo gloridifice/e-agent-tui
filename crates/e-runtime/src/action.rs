@@ -138,39 +138,6 @@ pub enum AgentRequest {
         question: String,
     },
     Mcp(crate::mcp::McpRequest),
-    LoginGet,
-    AuthGet {
-        provider_ref: Option<String>,
-        logout: bool,
-    },
-    AuthStart {
-        provider: String,
-        method: Option<String>,
-        logout: bool,
-    },
-    AuthReply {
-        flow_id: String,
-        prompt_id: String,
-        value: String,
-    },
-    AuthOpenUrl {
-        flow_id: String,
-        url: String,
-    },
-    AuthCancel,
-    LoginSetApiKey {
-        provider: String,
-        value: String,
-    },
-    LoginProxyCreate {
-        base_url: String,
-        api_key: String,
-        protocol: String,
-        model: String,
-    },
-    LoginProxyDelete {
-        id: String,
-    },
     ModelGet,
     CapturePromptState {
         record_id: u64,
@@ -196,7 +163,6 @@ impl std::fmt::Debug for AgentRequest {
     /// Names the variant so requests stay diagnosable, and never formats a
     /// credential or provider answer.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        const REDACTED: &str = "<redacted>";
         match self {
             Self::Record { record_id, request } => formatter
                 .debug_struct("Record")
@@ -254,62 +220,6 @@ impl std::fmt::Debug for AgentRequest {
                 .field("limit", limit)
                 .finish(),
             Self::Mcp(request) => formatter.debug_tuple("Mcp").field(request).finish(),
-            Self::LoginGet => formatter.write_str("LoginGet"),
-            Self::AuthGet {
-                provider_ref,
-                logout,
-            } => formatter
-                .debug_struct("AuthGet")
-                .field("provider_ref", provider_ref)
-                .field("logout", logout)
-                .finish(),
-            Self::AuthStart {
-                provider,
-                method,
-                logout,
-            } => formatter
-                .debug_struct("AuthStart")
-                .field("provider", provider)
-                .field("method", method)
-                .field("logout", logout)
-                .finish(),
-            Self::AuthReply {
-                flow_id,
-                prompt_id,
-                value: _,
-            } => formatter
-                .debug_struct("AuthReply")
-                .field("flow_id", flow_id)
-                .field("prompt_id", prompt_id)
-                .field("value", &REDACTED)
-                .finish(),
-            Self::AuthOpenUrl { flow_id, url } => formatter
-                .debug_struct("AuthOpenUrl")
-                .field("flow_id", flow_id)
-                .field("url", url)
-                .finish(),
-            Self::AuthCancel => formatter.write_str("AuthCancel"),
-            Self::LoginSetApiKey { provider, value: _ } => formatter
-                .debug_struct("LoginSetApiKey")
-                .field("provider", provider)
-                .field("value", &REDACTED)
-                .finish(),
-            Self::LoginProxyCreate {
-                base_url,
-                api_key: _,
-                protocol,
-                model,
-            } => formatter
-                .debug_struct("LoginProxyCreate")
-                .field("base_url", base_url)
-                .field("api_key", &REDACTED)
-                .field("protocol", protocol)
-                .field("model", model)
-                .finish(),
-            Self::LoginProxyDelete { id } => formatter
-                .debug_struct("LoginProxyDelete")
-                .field("id", id)
-                .finish(),
             Self::ModelGet => formatter.write_str("ModelGet"),
             Self::CapturePromptState { record_id } => formatter
                 .debug_tuple("CapturePromptState")

@@ -20,8 +20,13 @@ const TRUNCATED: &str = "\n[Stream truncated for reattachment]\n";
 pub(super) struct LiveState {
     attached: Option<Wire>,
     status: Option<Wire>,
+    control: Option<Wire>,
     settlement: Option<Wire>,
     catalog: Option<Wire>,
+    commands: Option<Wire>,
+    skills: Option<Wire>,
+    mcp_available: Option<Wire>,
+    mcp_reload_required: Option<Wire>,
     turn: Option<Wire>,
     retry: Option<Wire>,
     compaction: Option<(String, Wire)>,
@@ -40,6 +45,7 @@ impl LiveState {
         };
         let slot = match event {
             AgentEvent::Session(SessionEvent::Attached(_)) => &mut self.attached,
+            AgentEvent::Session(SessionEvent::ControlPending(_)) => &mut self.control,
             AgentEvent::Session(SessionEvent::Status(status)) => {
                 if *status == AgentStatus::Idle {
                     self.clear_turn();
@@ -53,6 +59,12 @@ impl LiveState {
                 &mut self.settlement
             }
             AgentEvent::Catalog(CatalogEvent::Models { .. }) => &mut self.catalog,
+            AgentEvent::Catalog(CatalogEvent::Commands(_)) => &mut self.commands,
+            AgentEvent::Catalog(CatalogEvent::Skills(_)) => &mut self.skills,
+            AgentEvent::Mcp(e_runtime::mcp::McpEvent::Available(_)) => &mut self.mcp_available,
+            AgentEvent::Mcp(e_runtime::mcp::McpEvent::ReloadRequired(_)) => {
+                &mut self.mcp_reload_required
+            }
             AgentEvent::Interaction(InteractionEvent::Approval { .. }) => &mut self.approval,
             AgentEvent::Interaction(InteractionEvent::Question { .. }) => &mut self.question,
             AgentEvent::Timeline(TimelineEvent::Append(record)) => match &record.fact {
@@ -179,7 +191,12 @@ impl LiveState {
             [
                 &self.attached,
                 &self.catalog,
+                &self.commands,
+                &self.skills,
+                &self.mcp_available,
+                &self.mcp_reload_required,
                 &self.status,
+                &self.control,
                 &self.settlement,
                 &self.turn,
             ]

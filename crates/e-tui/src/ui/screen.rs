@@ -17,7 +17,6 @@ use crate::{
         MIN_PREVIEW_PANE_WIDTH as MIN_PREVIEW_RECT_COLUMNS, PREVIEW_RIGHT_MARGIN_COLUMNS,
         PREVIEW_SEPARATOR_COLUMNS, PREVIEW_SEPARATOR_GAP_COLUMNS,
     },
-    login::LoginState,
     settings::SettingsState,
     theme::Theme,
 };
@@ -248,7 +247,6 @@ pub struct RenderOverlays<'a> {
     pub toast: Option<&'a str>,
     pub input_page: Option<&'a mut InputPageSession>,
     pub settings: Option<&'a mut SettingsState>,
-    pub login: Option<&'a mut LoginState>,
     /// Live approval card and pending-prompt queue. These live in the
     /// InteractionModel, which the main loop holds outside AppState while
     /// rendering, so they are passed in instead of read off `state`.
@@ -296,7 +294,6 @@ pub(super) fn render_with_cursor(
         toast: _,
         input_page,
         settings,
-        login,
         approval,
         queue,
         pane_resize: _,
@@ -304,7 +301,6 @@ pub(super) fn render_with_cursor(
     let pane_overlays = pane::main::MainPaneOverlays {
         input_page,
         settings,
-        login,
         approval,
         queue,
     };

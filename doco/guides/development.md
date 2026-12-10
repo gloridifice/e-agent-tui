@@ -43,7 +43,7 @@ cargo build --release --features tracy
 cargo build --release --no-default-features # omit GPU highlighting; keep grammar-based highlighting
 ```
 
-`e --agent codex` and `e --agent antigravity` select the backend for a detached conversation. The first eligible send starts the installed Codex app-server or `agy acp` with native authentication and the [interactive full-access default](../specs/runtime-and-adapters.md#interactive-launch-permissions). Use these sessions only in an environment where the agent may run commands without confirmation. Use `--cwd <dir>` and, if discovery fails, `--executable <absolute path>`. The UI supports ordinary text input, a `/model` picker for agents, providers, and models, a separate `/effort` picker for the current model's supported levels, and scrollable review of supported native approvals. See the [agent switching contract](../specs/interaction-and-sessions.md#commands-and-model-selection) for allowed attached switches.
+`e --agent codex` and `e --agent antigravity` select the backend for a detached conversation. The first eligible send starts the installed Codex app-server or `agy acp` with native authentication and the [interactive full-access default](../specs/runtime-and-adapters.md#interactive-launch-permissions). Use these sessions only in an environment where the agent may run commands without confirmation. Use `--cwd <dir>` and, if discovery fails, `--executable <absolute path>`. The UI supports ordinary text input, a `/model` picker for the next send's agent, provider and model, a separate `/effort` picker for that model's supported levels, and scrollable review of supported native approvals. See [prompt queues](../specs/interaction-and-sessions.md#prompt-queues) for delivery and handoff behavior.
 
 Use `e history list` to find application history IDs, `e history read <id>` to read captured records, `e history index <id>` to publish a bounded local index with readable records, and `e history pending <id>` to inspect unresolved delivery metadata. `e history guidance <id>` prints optional reference instructions for manual use with an agent that already has access to the index and its parts. Supply the same `--state-dir <absolute path>` prefix used when starting the application, if any. These commands do not read a native session, change permissions, or submit model work.
 
@@ -51,7 +51,7 @@ In the TUI, use `/resume` to search recent e conversations in the current worksp
 
 ## Pi workflows
 
-Configure credentials in native Pi before using them from `e`. Reopening an e conversation is not a native fork or clone. See [interactive availability](../specs/interaction-and-sessions.md#interactive-availability) for the controls not exposed by the service.
+Sign in and out using the native agent CLI (for Pi, run `pi` and use its `/login` or `/logout`). `e` uses the native agent's credentials without managing them. Reopening an e conversation is not a native fork or clone. See [interactive availability](../specs/interaction-and-sessions.md#interactive-availability) for the controls not exposed by the service.
 
 ## Dependencies
 

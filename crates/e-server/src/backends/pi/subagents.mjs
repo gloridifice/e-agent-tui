@@ -136,10 +136,35 @@ function registerApplicationDelegation(pi) {
 
 export function registerManagedDelegation(pi) {
   if (!registerApplicationDelegation(pi)) return false;
+  if (ordinaryRunsOnly) registerSharedSteering(pi);
   if (!ordinaryRunsOnly || process.env.EAGENT_MODEL_ALIASES_FILE) {
     pi.registerTool({ ...modelAliasTool({ managed: true }), exposure: "direct" });
   }
   return true;
+}
+
+function registerSharedSteering(pi) {
+  const command = "__pie_shared_steer_v1";
+  let active = false;
+  pi.on("agent_start", () => { active = true; });
+  pi.on("agent_end", () => { active = false; });
+  pi.on("agent_settled", () => { active = false; });
+  pi.registerCommand(command, {
+    description: "Internal application steering",
+    handler: async (args, ctx) => {
+      const { id, text } = JSON.parse(args);
+      if (!/^e-steer-[0-9a-f]{32}$/.test(id) || typeof text !== "string" || !text.trim()) {
+        throw new Error("Invalid steering input");
+      }
+      if (!active || ctx.isIdle()) {
+        ctx.ui.setStatus(command, `${id} deferred`);
+        return;
+      }
+      pi.sendMessage({ customType: "pie-shared-steer", content: text, display: false, details: { id } },
+        { deliverAs: "steer", triggerTurn: true });
+      ctx.ui.setStatus(command, `${id} queued`);
+    },
+  });
 }
 
 const TOOL = "spawn_agent";

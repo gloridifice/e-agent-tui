@@ -250,6 +250,8 @@ pub enum RuntimeEventKind {
     Retrying(bool),
     /// The current run demonstrated the native correlation required for steering.
     SteeringAvailable,
+    /// The backend confirmed that this operation did not enter its steering queue.
+    SteerDeferred,
     /// The backend confirmed consumption of this operation in the enclosing run.
     SteerConsumed(crate::agent::TimelineRecord),
     Error(RuntimeError),

@@ -218,6 +218,7 @@ pub struct SessionModel {
     pub status: SessionStatus,
     pub interrupt_pending: bool,
     pub active_commands: usize,
+    pub native_control_pending: bool,
     pub active_compaction: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -253,6 +254,7 @@ impl Default for SessionModel {
             status: SessionStatus::Idle,
             interrupt_pending: false,
             active_commands: 0,
+            native_control_pending: false,
             active_compaction: None,
             provider: None,
             model: None,
@@ -293,6 +295,14 @@ impl SessionModel {
             .flat_map(|d| &d.entries)
             .chain(self.app_tasks.entries())
             .collect()
+    }
+
+    pub fn has_active_delegated_tasks(&self) -> bool {
+        use crate::agent::DelegatedStatus::{Retrying, Running};
+
+        self.delegated_tasks()
+            .iter()
+            .any(|task| matches!(task.status, Running | Retrying))
     }
 
     pub(crate) fn app_task_retry_frame(&self) -> &'static str {
@@ -445,10 +455,8 @@ fn is_normal_preview_eligible(item: &DisplayItem) -> bool {
 
 impl TuiApp {
     pub(crate) fn pending_model_target(&self) -> Option<&crate::model_picker::ModelRouteTarget> {
-        let backend = self.pending_backend?;
         self.pending_model_route
             .as_ref()
-            .filter(|intent| intent.backend == backend)
             .map(|intent| &intent.target)
     }
 

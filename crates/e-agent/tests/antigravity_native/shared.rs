@@ -38,6 +38,17 @@ async fn next(client: &mut Connection) -> ServerMessage {
     }
 }
 
+fn submission(text: &str) -> Action {
+    Action::Submit {
+        text: text.into(),
+        route: e_runtime::shared_session::Route {
+            backend: BackendId::Antigravity,
+            model: None,
+        },
+        delivery: e_runtime::prompt_queue::PromptDelivery::Asap,
+    }
+}
+
 async fn act(
     client: &mut Connection,
     generation: u64,
@@ -136,14 +147,7 @@ pub(super) async fn sharing() {
         matches!(next(&mut a).await, ServerMessage::History { entries, .. } if entries.is_empty())
     );
     assert!(!cwd.join("wire").exists());
-    act(
-        &mut a,
-        control.generation,
-        1,
-        None,
-        Action::Prompt { text: INPUT.into() },
-    )
-    .await;
+    act(&mut a, control.generation, 1, None, submission(INPUT)).await;
     let mut admitted = None;
     let mut attached = None;
     let mut binding = None;
@@ -173,8 +177,8 @@ pub(super) async fn sharing() {
             }
             ServerMessage::Reply { id: 1, error } => {
                 assert!(
-                    error.is_none() && admitted.is_some(),
-                    "IPC reply preceded native admission: {error:?}"
+                    error.is_none() && admitted.is_none(),
+                    "Queue acceptance must be separate from native admission: {error:?}"
                 );
                 replied = true;
             }
@@ -329,9 +333,7 @@ pub(super) async fn sharing() {
         control.generation,
         1,
         Some(binding),
-        Action::Prompt {
-            text: "do not send".into(),
-        },
+        submission("do not send"),
     )
     .await;
     act(
@@ -344,15 +346,27 @@ pub(super) async fn sharing() {
         },
     )
     .await;
-    for (expected, reason) in [(1, "settle"), (2, "unsupported")] {
-        loop {
-            if let ServerMessage::Reply { id, error } = next(&mut c).await {
-                assert_eq!(id, expected);
-                assert!(error.is_some_and(|error| error.contains(reason)));
+    let mut waiting = false;
+    loop {
+        match next(&mut c).await {
+            ServerMessage::Update {
+                update: Update::Submissions(entries),
+                ..
+            } => {
+                waiting |= entries.iter().any(|entry| {
+                    entry.text == "do not send"
+                        && entry.phase == e_runtime::shared_session::SubmissionPhase::Waiting
+                });
+            }
+            ServerMessage::Reply { id: 1, error } => assert_eq!(error, None),
+            ServerMessage::Reply { id: 2, error } => {
+                assert!(error.is_some_and(|error| error.contains("unsupported")));
                 break;
             }
+            _ => {}
         }
     }
+    assert!(waiting, "unsettled ACP work must block dispatch");
     assert_eq!(
         fs::read_to_string(cwd.join("wire")).unwrap(),
         "initialize\nsession/new\nsession/prompt\n"

@@ -40,8 +40,8 @@ impl PromptStateTransport {
         }
     }
 
-    pub fn normalize(&self, message: ServerMessage) -> AgentEvent {
-        let event = super::adapter::normalize_server_message(message);
+    pub fn normalize(&self, message: ServerMessage) -> Option<AgentEvent> {
+        let event = super::adapter::normalize_server_message(message)?;
         let mut correlation = self.correlation.lock().unwrap();
         match &event {
             AgentEvent::Session(SessionEvent::Attached(session)) => {
@@ -68,17 +68,19 @@ impl PromptStateTransport {
                             || fence.model.ok_or_else(|| "No authoritative model at the dispatch fence; update the DSH bridge".into()),
                             Err,
                         );
-                        return AgentEvent::Interaction(InteractionEvent::PromptStateCaptured {
-                            record_id,
-                            session_id,
-                            result,
-                        });
+                        return Some(AgentEvent::Interaction(
+                            InteractionEvent::PromptStateCaptured {
+                                record_id,
+                                session_id,
+                                result,
+                            },
+                        ));
                     }
                 }
             }
             _ => {}
         }
-        event
+        Some(event)
     }
 
     async fn send_ping(&self, record_id: Option<u64>) -> Result<(), String> {

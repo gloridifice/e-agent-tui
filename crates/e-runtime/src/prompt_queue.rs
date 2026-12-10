@@ -2,16 +2,64 @@
 
 use crate::{agent::ModelSelection, PromptInput};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PromptDelivery {
     Asap,
     AfterTurn,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PromptState {
     pub model: Option<ModelSelection>,
     pub effort: Option<String>,
+}
+
+pub fn record_route(
+    state: &PromptState,
+    providers: &[crate::agent::ModelProvider],
+    baseline: &ModelSelection,
+) -> Result<ModelSelection, String> {
+    if state.model.is_none() && state.effort.is_none() {
+        return Ok(baseline.clone());
+    }
+    let mut target = state.model.clone().unwrap_or_else(|| baseline.clone());
+    if state.model.is_some() {
+        target.reasoning_effort = None;
+    }
+    let model = providers
+        .iter()
+        .find(|provider| provider.id == target.provider)
+        .and_then(|provider| {
+            provider
+                .models
+                .iter()
+                .find(|model| model.id == target.model)
+        })
+        .ok_or_else(|| {
+            format!(
+                "Record model is unavailable: {}/{}",
+                target.provider, target.model
+            )
+        })?;
+    if let Some(effort) = &state.effort {
+        target.reasoning_effort = Some(
+            model
+                .reasoning
+                .as_ref()
+                .and_then(|reasoning| {
+                    reasoning
+                        .efforts
+                        .iter()
+                        .find(|value| value.id.eq_ignore_ascii_case(effort))
+                })
+                .ok_or_else(|| format!("Unsupported record effort: {effort}"))?
+                .id
+                .clone(),
+        );
+    }
+    Ok(target)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +72,27 @@ pub struct Record {
     pub record_id: Option<u64>,
     pub prompt_state: PromptState,
     pub command: bool,
+    /// Direct native commands retain route changes; temporary Records restore the baseline.
+    pub restore_route: bool,
+    pub shared: Option<SharedQueueRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedQueueRow {
+    pub transition: Option<crate::BackendId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmissionPhase {
+    Queued,
+    Waiting,
+    Interrupting,
+    Preparing,
+    Configuring,
+    Dispatched,
+    Failed,
+    Uncertain,
 }
 
 pub type PendingPrompt = Record;
@@ -39,6 +108,8 @@ impl Record {
             record_id: None,
             prompt_state: PromptState::default(),
             command: false,
+            restore_route: true,
+            shared: None,
         }
     }
 

@@ -11,6 +11,13 @@ use e_tui::{
 pub(super) struct ChildDecisions(Vec<ChildDecision>);
 
 impl ChildDecisions {
+    pub(super) fn pending_reason(&self) -> Option<&'static str> {
+        Some(match &self.0.first()?.review {
+            ChildReview::Approval { .. } => "Waiting for child approval",
+            ChildReview::Questions { .. } => "Waiting for a child answer",
+        })
+    }
+
     pub(super) fn replace(&mut self, decisions: Vec<ChildDecision>, state: &mut RuntimeState) {
         let ui = &mut state.interaction;
         for previous in &self.0 {

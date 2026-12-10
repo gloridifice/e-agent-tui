@@ -11,10 +11,12 @@ use e_agent::storage::{resolve_state_root, ConversationId, Store, TaskId};
 use e_runtime::{
     agent::{InteractionEvent, ModelSelection, TimelineEvent, TimelineFact, TimelineRecord},
     local_ipc::{Endpoint, Reader, Writer},
-    prompt_queue::{PendingPrompt, PromptDelivery},
+    mcp::{McpEvent, McpRequest},
+    prompt_queue::{PendingPrompt, PromptDelivery, SharedQueueRow},
     shared_session::{
-        Action, AttachMode, AttachTarget, ChildDecision, ClientMessage, Control, Cursor,
-        HistoryEntry, HistoryFact, Route, ServerMessage, Update,
+        cancellable_submission, Action, AttachMode, AttachTarget, ChildDecision, ClientMessage,
+        Control, Cursor, HistoryEntry, HistoryFact, Route, ServerMessage, Submission,
+        SubmissionPhase, SubmissionProgress, Update,
     },
     AgentEvent, BackendId, Binding, PromptInput,
 };
@@ -37,6 +39,7 @@ use e_tui::{
 use crate::{frontend_config as config, resume_picker::Picker, task_view};
 
 mod child_decisions;
+mod herdr;
 mod models;
 mod private_drafts;
 mod private_effects;
@@ -45,6 +48,31 @@ use child_decisions::ChildDecisions;
 use private_drafts::{Drafts, CHECKPOINT_INTERVAL};
 use private_effects::{FileOpener, PrivatePorts};
 use shell::{LocalShell, PendingShell};
+
+#[cfg(test)]
+#[test]
+fn queue_acknowledgment_preserves_a_newer_composer() {
+    let mut interaction = InteractionModel::new(&Config::default());
+    interaction
+        .input
+        .restore_text("new draft\nsecond line".into());
+    let mut pending = Pending {
+        id: 1,
+        prompt: Some(PromptInput::text("accepted text")),
+        draft_unchanged: true,
+        dismissed_task: None,
+        shell: None,
+    };
+    pending.acknowledge_prompt(&mut interaction);
+    assert_eq!(interaction.input.buf, "new draft\nsecond line");
+    assert_eq!(
+        interaction.input.history.last().map(String::as_str),
+        Some("accepted text")
+    );
+    pending.prompt = Some(PromptInput::text("new draft\nsecond line"));
+    pending.acknowledge_prompt(&mut interaction);
+    assert!(interaction.input.buf.is_empty());
+}
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -232,8 +260,7 @@ struct Attachment {
     page: Option<HistoryPage>,
     events: Vec<AgentEvent>,
     children: Vec<ChildDecision>,
-    prompts: Vec<String>,
-    steering: Option<String>,
+    submissions: Vec<Submission>,
 }
 
 struct HistoryPage {
@@ -278,8 +305,7 @@ async fn attach_timed(
         };
         let mut events = Vec::new();
         let mut children = None;
-        let mut prompts = None;
-        let mut steering = None;
+        let mut submissions = None;
         let page = if matches!(mode, AttachMode::Resume) {
             None
         } else {
@@ -310,15 +336,8 @@ async fn attach_timed(
                         {
                             children = Some(decisions)
                         }
-                        ServerMessage::SnapshotPromptQueue { prompts: queued }
-                            if prompts.is_none() =>
-                        {
-                            prompts = Some(queued);
-                        }
-                        ServerMessage::SnapshotSteering { text }
-                            if binding.is_some() && steering.is_none() =>
-                        {
-                            steering = Some(text);
+                        ServerMessage::SnapshotSubmissions { entries } if submissions.is_none() => {
+                            submissions = Some(entries);
                         }
                         _ => bail!("Expected shared session snapshot state"),
                     }
@@ -343,8 +362,7 @@ async fn attach_timed(
             page,
             events,
             children: children.unwrap_or_default(),
-            prompts: prompts.unwrap_or_default(),
-            steering,
+            submissions: submissions.unwrap_or_default(),
         })
     })
     .await
@@ -423,6 +441,7 @@ async fn run(
         client.notice(warning);
     }
     phases.mark("frontend configuration and state");
+    let reporter = herdr::Reporter::from_env();
     let result = client
         .run_terminal(
             &endpoint,
@@ -431,8 +450,12 @@ async fn run(
             executable,
             &mut drafts,
             &mut private_inputs,
+            reporter.as_ref(),
         )
         .await;
+    if let Some(reporter) = reporter {
+        reporter.shutdown().await;
+    }
     phases.flush();
     client.shell.runner.shutdown().await;
     if let Some(writer) = &mut client.writer {
@@ -467,8 +490,7 @@ async fn new_client(
         page,
         events,
         children,
-        prompts,
-        steering,
+        submissions,
         ..
     } = attached;
     let page = page.context("Cannot resume an uncached stream")?;
@@ -479,7 +501,11 @@ async fn new_client(
     state.application_conversation = true;
     state.frontend = frontend;
     state.pending_backend = binding.is_none().then_some(backend);
-    state.set_pending_model_route(binding.is_none().then(|| route_intent(backend, route)));
+    state.set_pending_model_route(
+        binding
+            .is_none()
+            .then(|| route_intent(backend, route.clone())),
+    );
     state.tui.config = config.clone();
     state.tui.interaction = InteractionModel::new(&config);
     // Leave one local recovery slot without changing the persisted preference.
@@ -491,6 +517,8 @@ async fn new_client(
     let mut client = Client {
         conversation: ConversationId::parse(&conversation)?,
         backend,
+        route,
+        selection: None,
         cwd,
         switching: false,
         state: Arc::new(Mutex::new(state)),
@@ -506,12 +534,15 @@ async fn new_client(
         before: None,
         next_id: 1,
         pending: None,
+        mcp_replies: HashMap::new(),
+        mcp_summaries: HashMap::new(),
         question: None,
         children: ChildDecisions::default(),
-        queued: queue_projection(prompts, steering),
+        queued: Vec::new(),
         writer: Some(writer),
     };
     client.apply_preamble(page, events).await?;
+    client.install_submissions(submissions);
     let mut input = std::mem::replace(
         &mut client.state.lock().unwrap().interaction.input,
         e_tui::input::InputState::new(&client.config),
@@ -583,30 +614,47 @@ fn role(control: Control) -> &'static str {
     }
 }
 
-fn queue_projection(prompts: Vec<String>, steering: Option<String>) -> Vec<PendingPrompt> {
-    steering
-        .into_iter()
-        .map(|text| PendingPrompt::new(PromptInput::text(text), PromptDelivery::Asap))
-        .chain(
-            prompts
-                .into_iter()
-                .map(|text| PendingPrompt::new(PromptInput::text(text), PromptDelivery::AfterTurn)),
-        )
+fn queue_projection(entries: &[Submission]) -> Vec<PendingPrompt> {
+    entries
+        .iter()
+        .filter(|entry| entry.display.is_none())
+        .map(|entry| {
+            let mut row = PendingPrompt::new(PromptInput::text(entry.text.clone()), entry.delivery);
+            row.shared = Some(SharedQueueRow {
+                transition: entry.agent_transition.then_some(entry.route.backend),
+            });
+            row
+        })
         .collect()
 }
 
 struct Pending {
     id: u64,
-    route_source: Option<(u64, Binding)>,
     prompt: Option<PromptInput>,
     draft_unchanged: bool,
     dismissed_task: Option<String>,
     shell: Option<PendingShell>,
 }
 
+impl Pending {
+    fn acknowledge_prompt(&self, interaction: &mut InteractionModel) {
+        let Some(prompt) = &self.prompt else {
+            return;
+        };
+        if self.draft_unchanged && interaction.input.composer_matches(prompt) {
+            interaction.input.clear_after_first_send();
+            interaction.scroll = Default::default();
+        } else if let Some(text) = prompt.plain_text() {
+            interaction.input.push_history(text.to_owned());
+        }
+    }
+}
+
 struct Client {
     conversation: ConversationId,
     backend: BackendId,
+    route: Option<ModelSelection>,
+    selection: Option<ModelRouteIntent>,
     cwd: PathBuf,
     switching: bool,
     state: Arc<Mutex<RuntimeState>>,
@@ -622,13 +670,16 @@ struct Client {
     before: Option<u64>,
     next_id: u64,
     pending: Option<Pending>,
+    mcp_replies: HashMap<u64, String>,
+    mcp_summaries: HashMap<BackendId, String>,
     question: Option<AgentEvent>,
     children: ChildDecisions,
-    queued: Vec<PendingPrompt>,
+    queued: Vec<Submission>,
     writer: Option<Writer>,
 }
 
 impl Client {
+    #[allow(clippy::too_many_arguments)]
     async fn run_terminal(
         &mut self,
         endpoint: &Endpoint,
@@ -637,6 +688,7 @@ impl Client {
         executable: Option<(BackendId, PathBuf)>,
         drafts: &mut Option<Drafts>,
         private_inputs: &mut HashMap<ConversationId, InputState>,
+        reporter: Option<&herdr::Reporter>,
     ) -> anyhow::Result<()> {
         let sync_output = std::env::var("EAGENT_DISABLE_SYNC_OUTPUT").as_deref() != Ok("1");
         #[cfg(windows)]
@@ -682,6 +734,18 @@ impl Client {
             if self.writer.is_none() && reader.take().is_some() {
                 self.shell.runner.cancel_active();
                 self.shell.hold = None;
+                self.mcp_replies.clear();
+                self.mcp_summaries.clear();
+                let mcp_pending = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .mcp
+                    .take()
+                    .is_some_and(|menu| menu.pending.is_some());
+                if mcp_pending {
+                    self.notice("MCP panel closed on disconnect; the operation was not retried.");
+                }
                 uncertain = self.pending.take().map(|pending| {
                     let message = format!(
                         "Request {} has no reply; outcome unknown. It was not retried.",
@@ -704,6 +768,9 @@ impl Client {
                 scheduler.request(DirtyReason::Content, now);
             }
             self.children.show(&mut self.state.lock().unwrap());
+            if let Some(reporter) = reporter {
+                reporter.report(self.herdr_status());
+            }
             RuntimeController::reconcile_presentation(
                 &self.state,
                 &presentation,
@@ -726,11 +793,6 @@ impl Client {
                     );
                 }
             }
-            let size = terminal.size()?;
-            let size = TerminalSize {
-                width: size.width,
-                height: size.height,
-            };
             let presentation_deadline = {
                 let state = self.state.lock().unwrap();
                 if animation_active(&state, now) {
@@ -839,6 +901,16 @@ impl Client {
                 event = events.next_event() => {
                     let Some(event) = event else { break };
                     let event = event.map_err(anyhow::Error::msg)?;
+                    let size = match &event {
+                        Event::Resize(width, height) => TerminalSize {
+                            width: *width,
+                            height: *height,
+                        },
+                        _ => {
+                            let size = terminal.size()?;
+                            TerminalSize { width: size.width, height: size.height }
+                        }
+                    };
                     #[cfg(unix)]
                     if let Event::Resize(columns, rows) = &event {
                         terminal.refresh_graphics_cell_pixels(*columns, *rows);
@@ -982,8 +1054,7 @@ impl Client {
             page,
             events,
             children,
-            prompts,
-            steering,
+            submissions,
             ..
         } = attached;
         anyhow::ensure!(
@@ -997,7 +1068,7 @@ impl Client {
                 backend,
                 model: route,
             });
-            self.queued = queue_projection(prompts, steering);
+            self.queued.clear();
             self.question = None;
             let history_view = {
                 let mut state = self.state.lock().unwrap();
@@ -1023,6 +1094,7 @@ impl Client {
                 history_view
             };
             self.apply_preamble(page, events).await?;
+            self.install_submissions(submissions);
             let mut state = self.state.lock().unwrap();
             state.history_page = history_view;
             self.children = ChildDecisions::default();
@@ -1066,6 +1138,7 @@ impl Client {
         presentation: &mut Presentation,
     ) -> anyhow::Result<()> {
         let mut candidate = None;
+        let queue = queue_projection(&self.queued);
         terminal.draw(|frame| {
             let mut state = self.state.lock().unwrap();
             let mut interaction = std::mem::take(&mut state.interaction);
@@ -1083,9 +1156,8 @@ impl Client {
                         .visible_text(self.config.copy_toast_secs, Instant::now()),
                     input_page: interaction.input_page.as_mut(),
                     settings: None,
-                    login: None,
                     approval: interaction.approval.as_ref(),
-                    queue: &self.queued,
+                    queue: &queue,
                     pane_resize: interaction.pane_resize,
                 },
                 &interaction.mouse_selection,
@@ -1099,7 +1171,8 @@ impl Client {
             output.cursor
         })?;
         if let Some(candidate) = candidate {
-            *presentation = candidate;
+            let mut state = self.state.lock().unwrap();
+            presentation.commit(candidate, &mut state.interaction.mouse_selection);
         }
         Ok(())
     }
@@ -1113,22 +1186,6 @@ impl Client {
         drafts: Option<&mut Drafts>,
     ) -> anyhow::Result<bool> {
         if let Event::Key(key) = &event {
-            if key.code == KeyCode::Esc && key.kind != KeyEventKind::Release {
-                if let Some((generation, binding, selection)) =
-                    self.pending.as_ref().and_then(|p| {
-                        p.route_source
-                            .map(|(generation, binding)| (generation, binding, p.id))
-                    })
-                {
-                    self.send_connected(ClientMessage::CancelRouteSelection {
-                        generation,
-                        binding,
-                        selection,
-                    })
-                    .await;
-                    return Ok(false);
-                }
-            }
             if key.kind != KeyEventKind::Release
                 && key.modifiers == KeyModifiers::NONE
                 && key.code == KeyCode::F(12)
@@ -1169,9 +1226,15 @@ impl Client {
             let state = self.state.lock().unwrap();
             let idle = state.is_fully_idle();
             (
-                self.config
-                    .key_mapping
-                    .resolve(interaction.input.key_scope(idle), key),
+                state
+                    .mcp
+                    .is_none()
+                    .then(|| {
+                        self.config
+                            .key_mapping
+                            .resolve(interaction.input.key_scope(idle), key)
+                    })
+                    .flatten(),
                 state.is_compacting(),
             )
         } else {
@@ -1183,26 +1246,24 @@ impl Client {
                 self.cancel_local_shell();
                 return Ok(false);
             }
-            if let Some(first) = self.queued.first() {
-                let steering = first.delivery == PromptDelivery::Asap;
+            if !self.queued.is_empty() {
                 self.state.lock().unwrap().interaction = interaction;
-                if steering && self.control.controller {
-                    self.error("Codex cannot clear a native steer; wait for consumption");
+                if let Some(submission) = cancellable_submission(&self.queued) {
+                    self.request(Some(Action::CancelQueuedPrompt { submission }), None)
+                        .await?;
+                } else if self
+                    .queued
+                    .first()
+                    .is_some_and(|head| head.record.is_some())
+                {
+                    self.request(Some(Action::Interrupt), None).await?;
                 } else {
-                    self.request(Some(Action::CancelQueuedPrompt), None).await?;
+                    self.error("No queued submission can be cancelled before native settlement");
                 }
                 return Ok(false);
             }
         }
         let approval = interaction.approval.clone();
-        // Reuse the controller's detached-send path to extract a prompt without a
-        // speculative user echo, local queue, or composer clear before Reply.
-        let text = interaction.input.buf.trim_start();
-        let defer_prompt = matches!(route, TerminalRoute::Ordinary(_))
-            && (!text.starts_with('/') || text.starts_with("//"));
-        if defer_prompt {
-            self.state.lock().unwrap().pending_backend = Some(self.backend);
-        }
         let state = Arc::clone(&self.state);
         let mut actions = RuntimeController::apply_terminal_route(
             route,
@@ -1231,7 +1292,7 @@ impl Client {
         }) {
             interaction.approval = approval;
         }
-        let (prompt, task, model, worktree, unsupported) = {
+        let (prompt, record, task, model, worktree, unsupported) = {
             let mut state = self.state.lock().unwrap();
             state.pending_backend = self.binding.is_none().then_some(self.backend);
             state.interaction = interaction;
@@ -1239,6 +1300,7 @@ impl Client {
             state.side_commands.clear();
             (
                 state.first_send.take(),
+                state.first_record.take(),
                 state.app_task_action.take(),
                 state.take_model_route_intent(),
                 state.worktree_command.take(),
@@ -1282,33 +1344,53 @@ impl Client {
         if let Some(task) = task {
             self.task_command(task, state_dir).await?;
         }
-        if let Some(ModelRouteIntent { backend, target }) = model {
-            let model = match target {
-                ModelRouteTarget::BackendDefault => None,
-                ModelRouteTarget::Exact(model) => Some(model),
-            };
-            self.request(
-                Some(Action::SelectRoute {
-                    route: Route { backend, model },
-                }),
-                None,
-            )
-            .await?;
+        if let Some(selection) = model {
+            if (selection.backend == BackendId::Dsh) != (self.backend == BackendId::Dsh) {
+                self.error("Shared DSH does not participate in routed handoffs");
+            } else if self.backend == BackendId::Dsh
+                && matches!(selection.target, ModelRouteTarget::Exact(_))
+            {
+                self.error("Shared DSH does not support model or effort selection");
+            } else {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .set_pending_model_route(Some(selection.clone()));
+                self.selection = Some(selection);
+            }
         }
         if unsupported {
             self.error("This command is unavailable in shared sessions");
         }
-        if let Some(prompt) = prompt {
-            let delivery = if self.binding.is_none() {
-                None
-            } else if compacting || mapped == Some(KeyAction::SendAfterTurn) {
-                Some(PromptDelivery::AfterTurn)
-            } else if mapped == Some(KeyAction::SendAsap) {
-                Some(PromptDelivery::Asap)
-            } else {
-                None
-            };
+        if record.is_some() || prompt.is_some() {
             self.try_checkpoint_draft(drafts);
+        }
+        if let Some(mut record) = record {
+            if mapped == Some(KeyAction::SendAfterTurn) || compacting {
+                record.delivery = PromptDelivery::AfterTurn;
+            }
+            let original = record.recovery_input();
+            if let Some(text) = record.prompt.plain_text() {
+                self.request(
+                    Some(Action::SubmitRecord {
+                        text: text.to_owned(),
+                        state: record.prompt_state,
+                        restore_route: record.restore_route,
+                        delivery: record.delivery,
+                    }),
+                    Some(original),
+                )
+                .await?;
+            } else {
+                self.error("Native Records require text-only input");
+            }
+        }
+        if let Some(prompt) = prompt {
+            let delivery = if compacting || mapped == Some(KeyAction::SendAfterTurn) {
+                PromptDelivery::AfterTurn
+            } else {
+                PromptDelivery::Asap
+            };
             self.prompt(prompt, delivery).await?;
         }
         let quit = self.effects(actions).await?;
@@ -1384,13 +1466,26 @@ impl Client {
             ServerMessage::Attached { .. }
             | ServerMessage::SnapshotEvent { .. }
             | ServerMessage::SnapshotChildDecisions { .. }
-            | ServerMessage::SnapshotPromptQueue { .. }
-            | ServerMessage::SnapshotSteering { .. } => {
+            | ServerMessage::SnapshotSubmissions { .. } => {
                 bail!("Unexpected shared session attachment state")
             }
             ServerMessage::Error { message } => bail!("e-server: {message}"),
             ServerMessage::History { before, entries } => self.history(before, entries)?,
+            ServerMessage::Mcp { binding, event } => {
+                if self.binding == Some(binding) && self.control.controller {
+                    self.apply_mcp(event);
+                }
+            }
             ServerMessage::Reply { id, error } => {
+                if let Some(local_id) = self.mcp_replies.remove(&id) {
+                    if let Some(error) = error {
+                        self.apply_mcp(McpEvent::Finished {
+                            id: local_id,
+                            error: Some(error),
+                        });
+                    }
+                    return Ok(false);
+                }
                 anyhow::ensure!(
                     self.pending
                         .as_ref()
@@ -1403,14 +1498,9 @@ impl Client {
                 } else if let Some(error) = error {
                     let message = self.recover_draft(pending, error);
                     self.error(message);
-                } else if let Some(prompt) = pending.prompt {
+                } else if pending.prompt.is_some() {
                     let mut state = self.state.lock().unwrap();
-                    state.starting_backend = false;
-                    if pending.draft_unchanged && state.interaction.input.composer_matches(&prompt)
-                    {
-                        state.interaction.input.clear_after_first_send();
-                        state.interaction.scroll = Default::default();
-                    }
+                    pending.acknowledge_prompt(&mut state.interaction);
                 } else if let Some(task) = pending.dismissed_task {
                     self.notice(format!("Application task {task} dismissed, not consumed."));
                 }
@@ -1431,9 +1521,14 @@ impl Client {
                                 .show(message.clone(), Instant::now());
                             self.notice(message);
                         }
+                        if self.control.generation != control.generation {
+                            self.mcp_summaries.clear();
+                            self.state.lock().unwrap().mcp = None;
+                        }
                         self.control = control;
                     }
                     Update::Workspace(cwd) => {
+                        self.mcp_summaries.clear();
                         let previous = std::mem::replace(&mut self.cwd, cwd);
                         let next = self.cwd.to_string_lossy();
                         let mut state = self.state.lock().unwrap();
@@ -1450,12 +1545,19 @@ impl Client {
                     }
                     Update::Route(route) => self.install_route(route),
                     Update::Binding(binding) => {
-                        self.binding = binding;
                         let mut state = self.state.lock().unwrap();
-                        state.pending_backend = binding.is_none().then_some(self.backend);
-                        if binding.is_some() {
-                            state.set_pending_model_route(None);
+                        if self.binding != binding {
+                            state.mcp = None;
+                            state.mcp_reload_required = false;
                         }
+                        self.binding = binding;
+                        state.pending_backend = binding.is_none().then_some(self.backend);
+                        state.session.native_control_pending = false;
+                        state.set_pending_model_route(self.selection.clone().or_else(|| {
+                            binding
+                                .is_none()
+                                .then(|| route_intent(self.backend, self.route.clone()))
+                        }));
                         state.starting_backend = false;
                         if self.binding.is_none() {
                             self.children = ChildDecisions::default();
@@ -1488,16 +1590,8 @@ impl Client {
                             .unwrap()
                             .push_task_return(&task, label, 0, first_line);
                     }
-                    Update::PromptQueue(prompts) => {
-                        self.queued
-                            .retain(|entry| entry.delivery == PromptDelivery::Asap);
-                        self.queued.extend(queue_projection(prompts, None));
-                    }
-                    Update::Steering(text) => {
-                        self.queued
-                            .retain(|entry| entry.delivery != PromptDelivery::Asap);
-                        self.queued.splice(..0, queue_projection(Vec::new(), text));
-                    }
+                    Update::Submissions(entries) => self.install_submissions(entries),
+                    Update::SubmissionEcho { .. } => {}
                     Update::Notice(message) => self.notice(message),
                     Update::Failure(message) => {
                         self.state.lock().unwrap().starting_backend = false;
@@ -1507,6 +1601,73 @@ impl Client {
             }
         }
         Ok(false)
+    }
+
+    fn install_submissions(&mut self, entries: Vec<Submission>) {
+        let mut state = self.state.lock().unwrap();
+        let language = state.config.language;
+        for old in &self.queued {
+            if old.display.as_ref().is_some_and(|display| {
+                display.failure.is_none()
+                    && (old.phase == SubmissionPhase::Waiting
+                        || matches!(
+                            display.progress,
+                            SubmissionProgress::Starting | SubmissionProgress::Switching
+                        ))
+            }) && !entries.iter().any(|entry| entry.id == old.id)
+            {
+                state.set_routed_submission_notice(
+                    old.id,
+                    false,
+                    Some(e_tui::i18n::tr(language, "transcript.submission_cancelled")),
+                );
+            }
+        }
+        for entry in &entries {
+            let Some(display) = &entry.display else {
+                continue;
+            };
+            state.show_routed_submission(entry.id, &entry.text);
+            let failure = display.failure.as_ref().map(|reason| {
+                e_tui::i18n::tr_args(
+                    language,
+                    "transcript.submission_failed",
+                    &[("reason", reason.clone())],
+                )
+            });
+            let main = if let Some(notice) = &display.notice {
+                Some(notice.text.clone())
+            } else if let Some(failure) = &failure {
+                Some(failure.clone())
+            } else {
+                let key = match display.progress {
+                    SubmissionProgress::Starting => Some("transcript.submission_starting"),
+                    SubmissionProgress::Switching => Some("transcript.submission_switching"),
+                    SubmissionProgress::Sending => None,
+                };
+                key.map(|key| {
+                    e_tui::i18n::tr_args(
+                        language,
+                        key,
+                        &[("agent", entry.route.backend.name().to_owned())],
+                    )
+                })
+            };
+            state.set_routed_submission_notice(entry.id, false, main);
+            if display.notice.is_some() && failure.is_some() {
+                state.set_routed_submission_notice(entry.id, true, failure);
+            }
+        }
+        if self.backend != BackendId::Dsh {
+            state.starting_backend = self.binding.is_none()
+                && entries.iter().any(|entry| {
+                    entry.display.as_ref().is_some_and(|display| {
+                        display.progress == SubmissionProgress::Starting
+                            && display.failure.is_none()
+                    })
+                });
+        }
+        self.queued = entries;
     }
 
     fn install_route(&mut self, route: Route) {
@@ -1519,11 +1680,12 @@ impl Client {
             state.catalogs = Default::default();
         }
         state.pending_backend = self.binding.is_none().then_some(self.backend);
-        state.set_pending_model_route(
+        self.route = route.model;
+        state.set_pending_model_route(self.selection.clone().or_else(|| {
             self.binding
                 .is_none()
-                .then(|| route_intent(route.backend, route.model)),
-        );
+                .then(|| route_intent(route.backend, self.route.clone()))
+        }));
     }
 
     fn project(&mut self, event: AgentEvent) -> Vec<UiAction> {
@@ -1595,7 +1757,7 @@ impl Client {
     async fn prompt(
         &mut self,
         prompt: PromptInput,
-        delivery: Option<PromptDelivery>,
+        delivery: PromptDelivery,
     ) -> anyhow::Result<()> {
         let Some(text) = prompt
             .plain_text()
@@ -1605,10 +1767,30 @@ impl Client {
             return Ok(());
         };
         let text = text.to_owned();
-        let action = match delivery {
-            Some(PromptDelivery::AfterTurn) => Action::QueueAfterTurn { text },
-            Some(PromptDelivery::Asap) => Action::Steer { text },
-            None => Action::Prompt { text },
+        let route = match &self.selection {
+            Some(selection) => Route {
+                backend: selection.backend,
+                model: match &selection.target {
+                    ModelRouteTarget::BackendDefault => None,
+                    ModelRouteTarget::Exact(model) => Some(model.clone()),
+                },
+            },
+            None => Route {
+                backend: self.backend,
+                model: if self.backend == BackendId::Dsh {
+                    None
+                } else {
+                    let state = self.state.lock().unwrap();
+                    self.route
+                        .clone()
+                        .or_else(|| state.catalogs.current_model.clone())
+                },
+            },
+        };
+        let action = Action::Submit {
+            text,
+            route,
+            delivery,
         };
         self.request(Some(action), Some(prompt)).await
     }
@@ -1654,11 +1836,6 @@ impl Client {
             Some(Action::DismissTask { task }) => Some(task.clone()),
             _ => None,
         };
-        let route_source = if matches!(action, Some(Action::SelectRoute { .. })) {
-            self.binding.map(|binding| (generation, binding))
-        } else {
-            None
-        };
         let message = match action {
             Some(action) => ClientMessage::Act {
                 generation,
@@ -1671,12 +1848,8 @@ impl Client {
         if prompt.is_some() && self.binding.is_none() {
             self.state.lock().unwrap().starting_backend = true;
         }
-        if route_source.is_some() {
-            self.notice("Preparing agent; Esc cancels the switch");
-        }
         self.pending = Some(Pending {
             id,
-            route_source,
             prompt,
             draft_unchanged: true,
             dismissed_task,
@@ -1795,6 +1968,50 @@ impl Client {
                 }
                 return Ok(());
             }
+            AgentRequest::ModelGet => return Ok(()),
+            AgentRequest::Command { line, images } => {
+                use e_runtime::shared_session::NativeControl;
+                if self.backend != BackendId::Pi || !images.is_empty() {
+                    self.error("Native resource controls currently require an attached Pi session and text-only arguments");
+                    return Ok(());
+                }
+                let mut words = line.split_whitespace();
+                let control = match (words.next(), words.next()) {
+                    (Some("/reload"), None) => NativeControl::Reload,
+                    (Some("/compact"), Some("set-model")) => {
+                        let Some((provider, model)) =
+                            words.next().and_then(|route| route.split_once('/'))
+                        else {
+                            self.error("Usage: /compact set-model <provider/model>");
+                            return Ok(());
+                        };
+                        if words.next().is_some() {
+                            self.error("Usage: /compact set-model <provider/model>");
+                            return Ok(());
+                        }
+                        NativeControl::SetCompactionModel {
+                            provider: provider.into(),
+                            model: model.into(),
+                        }
+                    }
+                    (Some("/compact"), Some("unset-model")) if words.next().is_none() => {
+                        NativeControl::ResetCompactionModel
+                    }
+                    (Some("/compact"), _) => NativeControl::Compact {
+                        instructions: line
+                            .trim_start()
+                            .strip_prefix("/compact")
+                            .unwrap_or_default()
+                            .trim()
+                            .into(),
+                    },
+                    _ => {
+                        self.error("This native command has no session-service route yet");
+                        return Ok(());
+                    }
+                };
+                Action::NativeControl { control }
+            }
             AgentRequest::Interrupt => Action::Interrupt,
             AgentRequest::DecideApproval { key, decision } => {
                 Action::DecideApproval { key, decision }
@@ -1831,12 +2048,103 @@ impl Client {
                     request_id,
                 }
             }
+            AgentRequest::Mcp(request) => return self.request_mcp(request).await,
             _ => {
-                self.error("This agent action is unavailable in shared sessions");
+                self.error(
+                    "This native operation has no session-service route yet; nothing was sent",
+                );
                 return Ok(());
             }
         };
         self.request(Some(action), None).await
+    }
+
+    fn apply_mcp(&mut self, event: McpEvent) {
+        let mut app = self.state.lock().unwrap();
+        match event {
+            McpEvent::ReloadRequired(required) => app.mcp_reload_required = required,
+            McpEvent::Saved { message } => {
+                if let Some(menu) = &mut app.mcp {
+                    menu.notice = message;
+                }
+            }
+            event => {
+                if let Some(menu) = &mut app.mcp {
+                    if let McpEvent::Snapshot { id, snapshot } = &event {
+                        if menu.pending.as_ref() == Some(id) && !snapshot.servers.is_empty() {
+                            let mut summary = snapshot
+                                .servers
+                                .iter()
+                                .take(3)
+                                .map(|server| {
+                                    server
+                                        .name
+                                        .chars()
+                                        .filter(|c| !c.is_control())
+                                        .take(24)
+                                        .collect::<String>()
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            if snapshot.servers.len() > 3 {
+                                summary.push_str(&format!(" +{}", snapshot.servers.len() - 3));
+                            }
+                            self.mcp_summaries.insert(self.backend, summary);
+                        } else if menu.pending.as_ref() == Some(id) {
+                            self.mcp_summaries.remove(&self.backend);
+                        }
+                    }
+                    menu.apply(event);
+                }
+            }
+        }
+    }
+
+    async fn request_mcp(&mut self, request: McpRequest) -> anyhow::Result<()> {
+        let local_id = request.id().to_owned();
+        if let Some(menu) = &mut self.state.lock().unwrap().mcp {
+            menu.other_summary = self
+                .mcp_summaries
+                .iter()
+                .find(|(backend, _)| **backend != self.backend)
+                .map(|(backend, summary)| (*backend, summary.clone()));
+        }
+        let blocked = if self.switching || self.binding.is_none() || self.writer.is_none() {
+            Some("MCP management requires a connected, attached agent")
+        } else if !self.control.controller {
+            Some("Read-only observer. Press F12 to take control before managing MCP.")
+        } else if self.mcp_replies.len() >= 4 {
+            Some("Wait for the previous MCP request to be acknowledged")
+        } else {
+            None
+        };
+        if let Some(error) = blocked {
+            self.apply_mcp(McpEvent::Finished {
+                id: local_id,
+                error: Some(error.into()),
+            });
+            return Ok(());
+        }
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).context("shared request ID exhausted")?;
+        let message = ClientMessage::Act {
+            generation: self.control.generation,
+            id,
+            binding: self.binding,
+            action: Action::Mcp { request },
+        };
+        if send(
+            self.writer.as_mut().expect("connected MCP request"),
+            message,
+        )
+        .await
+        .is_ok()
+        {
+            self.mcp_replies.insert(id, local_id);
+        } else {
+            self.writer = None;
+        }
+        Ok(())
     }
 
     fn pending_question_session(&self, request_id: &str) -> Option<String> {

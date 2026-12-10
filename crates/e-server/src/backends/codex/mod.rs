@@ -3,6 +3,7 @@
 mod catalog;
 mod history;
 mod interaction;
+mod mcp;
 mod policy;
 mod process;
 mod protocol;

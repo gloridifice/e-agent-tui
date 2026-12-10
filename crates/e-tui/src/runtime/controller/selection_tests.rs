@@ -2,7 +2,6 @@ use super::*;
 use crate::{
     display::{DisplayId, DisplayItem, DisplayTone, TranscriptBlock, TranscriptFormat},
     input::{Suggestion, SuggestionKind},
-    input_page::InputPage,
     runtime::{
         execute_ui_actions, DirtyReason, FrameScheduler, ScriptedAgentRequestPort,
         ScriptedUiActionPorts,
@@ -147,7 +146,6 @@ impl Harness {
                             toast,
                             input_page: i.input_page.as_mut(),
                             settings: None,
-                            login: None,
                             approval: i.approval.as_ref(),
                             queue: i.queue.entries(),
                             pane_resize: i.pane_resize,
@@ -416,7 +414,7 @@ fn selection_copies_composer_accessories_status_path_and_rules() {
 }
 
 #[test]
-fn selection_copies_page_masks_and_collapsed_labels_not_source() {
+fn selection_copies_page_and_collapsed_labels_not_source() {
     let mut h = Harness::new();
     {
         let mut state = h.state.lock().unwrap();
@@ -434,101 +432,11 @@ fn selection_copies_page_masks_and_collapsed_labels_not_source() {
     assert!(text.contains("photo.png"));
     assert!(!text.contains("hidden paste contents"));
     assert!(!text.contains('\u{fffc}'));
-    {
-        let mut state = h.state.lock().unwrap();
-        let mut page = InputPageSession::login();
-        if let InputPage::Login(login) = &mut page.page {
-            login.loading = false;
-            login.editing = Some("secret-key-value".into());
-            login.page = crate::login::Page::ApiKey {
-                provider: "provider-id".into(),
-                buf: "secret-key-value".into(),
-            };
-        }
-        state.interaction.input_page = Some(page);
-    }
-    h.render();
-    let copied = h.copy_screen();
-    assert!(copied.contains("/login"));
-    assert!(copied.contains("●●"));
-    assert!(!copied.contains("secret-key-value"));
-    assert!(!copied.contains("photo.png"));
-    {
-        let mut page = InputPageSession::authentication(None, false);
-        if let InputPage::Login(login) = &mut page.page {
-            login.start_auth("flow".into());
-            login.apply_auth_prompt(crate::agent::AuthPrompt {
-                flow_id: "flow".into(),
-                prompt_id: "secret".into(),
-                kind: crate::agent::AuthPromptKind::Secret,
-                message: "Enter provider secret".into(),
-                placeholder: None,
-                options: Vec::new(),
-            });
-            login.editing = Some("native-secret-value".into());
-        }
-        h.state.lock().unwrap().interaction.input_page = Some(page);
-    }
-    h.render();
-    let copied = h.copy_screen();
-    assert!(copied.contains("Enter provider secret"));
-    assert!(copied.contains("●●"));
-    assert!(!copied.contains("native-secret-value"));
-    if let Some(InputPageSession {
-        page: InputPage::Login(login),
-        ..
-    }) = h.state.lock().unwrap().interaction.input_page.as_mut()
-    {
-        login.apply_auth_prompt(crate::agent::AuthPrompt {
-            flow_id: "flow".into(),
-            prompt_id: "manual".into(),
-            kind: crate::agent::AuthPromptKind::ManualCode,
-            message: "Paste callback value".into(),
-            placeholder: None,
-            options: Vec::new(),
-        });
-        login.editing = Some("manual-sensitive-value".into());
-    }
-    h.render();
-    let copied = h.copy_screen();
-    assert!(copied.contains("Paste callback value"));
-    assert!(copied.contains("●●"));
-    assert!(!copied.contains("manual-sensitive-value"));
     h.state.lock().unwrap().interaction.input_page =
         Some(InputPageSession::settings(Default::default()));
     h.render();
     h.copy_text("/settings");
-}
-
-#[test]
-fn native_select_keeps_the_focused_option_visible_while_scrolling() {
-    let mut h = Harness::new();
-    {
-        let mut page = InputPageSession::authentication(None, false);
-        if let InputPage::Login(login) = &mut page.page {
-            login.start_auth("flow".into());
-            login.apply_auth_prompt(crate::agent::AuthPrompt {
-                flow_id: "flow".into(),
-                prompt_id: "select".into(),
-                kind: crate::agent::AuthPromptKind::Select,
-                message: "Choose an account".into(),
-                placeholder: None,
-                options: (0..40)
-                    .map(|index| crate::agent::AuthPromptOption {
-                        value: format!("option-{index}"),
-                        label: format!("Option {index}"),
-                        description: None,
-                    })
-                    .collect(),
-            });
-            login.pos = 39;
-        }
-        h.state.lock().unwrap().interaction.input_page = Some(page);
-    }
-    h.render();
-    let copied = h.copy_screen();
-    assert!(copied.contains("Choose an account"));
-    assert!(copied.contains("Option 39"), "{copied}");
+    assert!(!h.copy_screen().contains("photo.png"));
 }
 
 #[test]
@@ -733,6 +641,54 @@ fn selection_cancels_on_input_context_changes_and_separator_capture_stays_exclus
         h.release((50, 5)).as_slice(),
         [UiAction::PersistConfig(_)]
     ));
+}
+
+#[test]
+fn help_cancels_separator_drag_without_committing_width() {
+    for via_command in [false, true] {
+        let mut h = Harness::new();
+        let (percent, title) = {
+            let mut state = h.state.lock().unwrap();
+            if via_command {
+                state.interaction.input.paste("/help");
+            }
+            (
+                state.config.message_pane_percent,
+                crate::i18n::tr(state.config.language, "overlay.help.title"),
+            )
+        };
+        let separator = percent.columns(120);
+        let column = separator - 12;
+        h.render();
+        h.press((separator, 5));
+        h.pointer(PointerEvent::PrimaryDrag { column, row: 5 });
+        h.route(if via_command {
+            TerminalRoute::Ordinary(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        } else {
+            TerminalRoute::OpenHelp
+        });
+        h.render();
+        h.locate(&title);
+        assert!(h.release((column, 5)).is_empty());
+
+        // A press at the old separator must not hide Help again.
+        h.press((separator, 5));
+        h.render();
+        h.locate(&title);
+        assert!(h.release((separator, 5)).is_empty());
+        assert_eq!(h.state.lock().unwrap().config.message_pane_percent, percent);
+
+        h.route(TerminalRoute::Help {
+            action: Some(crate::key_mapping::Action::Close),
+        });
+        h.render();
+        h.press((separator, 5));
+        h.pointer(PointerEvent::PrimaryDrag { column, row: 5 });
+        assert!(matches!(
+            h.release((column, 5)).as_slice(),
+            [UiAction::PersistConfig(config)] if config.message_pane_percent != percent
+        ));
+    }
 }
 
 #[test]

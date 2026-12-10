@@ -70,7 +70,6 @@ fn main() -> anyhow::Result<()> {
                 help_scroll: None,
                 toast: None,
                 settings: None,
-                login: None,
                 approval: None,
                 queue: &[],
                 pane_resize: Default::default(),

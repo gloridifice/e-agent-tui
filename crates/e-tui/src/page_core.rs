@@ -1,7 +1,7 @@
 //! Low-level Input Page primitives.
 //!
 //! This leaf module owns focus navigation, text editing, viewport anchoring,
-//! and generic page effects. Concrete settings/login/model/theme/resume pages
+//! and generic page effects. Concrete settings/model/theme/resume pages
 //! depend on it; it never imports those pages or their controllers.
 
 use std::collections::HashMap;
@@ -219,7 +219,6 @@ pub enum PageEffect {
     SelectEffort(e_runtime::BackendId, crate::agent::ModelSelection),
     OpenConversation(String),
     Send(AgentRequest),
-    WriteClipboard(String),
     ConfigChanged,
 }
 

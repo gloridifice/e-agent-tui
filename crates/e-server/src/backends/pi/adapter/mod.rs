@@ -77,10 +77,7 @@ enum ReloadStep {
     Catalog,
 }
 
-pub const AUTH_STATUS_KEY: &str = "pie-native-auth-v1";
 const FAST_STATUS_KEY: &str = "pi-effort-fast";
-pub const AUTH_CONTEXT_COMMAND: &str = "__pie_native_auth_context_v1";
-pub const AUTH_REFRESH_COMMAND: &str = "__pie_native_auth_refresh_v1";
 pub const RELOAD_COMMAND: &str = "__pie_reload_v1";
 
 const MAX_PENDING_PROMPT_ADMISSIONS: usize = 64;
@@ -160,7 +157,7 @@ pub struct PiAdapter {
 }
 
 impl PiAdapter {
-    pub fn can_change_credentials(&self) -> bool {
+    pub(crate) fn switch_idle(&self) -> bool {
         self.last_attached_session.is_some()
             && !self.is_streaming
             && !self.retry.busy()
@@ -174,10 +171,6 @@ impl PiAdapter {
             && self.pending_reload.is_none()
             && self.pending_interrupt.is_none()
             && self.configuration_request.is_none()
-    }
-
-    pub(crate) fn switch_idle(&self) -> bool {
-        self.can_change_credentials()
             && self.deferred_requests.is_empty()
             && self.pending_btw.is_empty()
             && self.pending_skill_prompt.is_none()
@@ -185,6 +178,7 @@ impl PiAdapter {
             && self.pending_prompt_state.is_none()
             && self.pending_queue.prompts.is_empty()
             && self.pending_queue.operation.is_none()
+            && self.mcp.settled()
             && self.extension_ui.is_empty()
     }
 
@@ -196,11 +190,10 @@ impl PiAdapter {
         self.side_available && self.last_attached_session.is_some()
     }
 
-    pub fn tip_availability(&self, native_auth_available: bool) -> super::Availability {
+    pub fn tip_availability(&self) -> super::Availability {
         super::Availability {
             attached_session: self.last_attached_session.clone(),
             saved_session: self.saved_session,
-            native_auth: native_auth_available,
             side_sessions: self.side_sessions_available(),
         }
     }
@@ -565,8 +558,6 @@ impl PiAdapter {
         })
         .collect::<Vec<_>>();
         let mut skills = Vec::new();
-        let mut auth_context = false;
-        let mut auth_refresh = false;
         let mut mcp_get = false;
         let mut mcp_save = false;
         let mut native_mcp = false;
@@ -609,19 +600,14 @@ impl PiAdapter {
                     .and_then(Value::as_str)
                     == Some("builtin:mcp");
             }
-            if matches!(name, "fork" | "clone") {
+            if matches!(name, "fork" | "clone" | super::shared_steering::COMMAND) {
                 continue;
             }
             if name == RELOAD_COMMAND {
                 self.reload_available = true;
                 continue;
             }
-            if name == AUTH_CONTEXT_COMMAND {
-                auth_context = true;
-                continue;
-            }
-            if name == AUTH_REFRESH_COMMAND {
-                auth_refresh = true;
+            if e_runtime::agent::is_provider_login_command(name) {
                 continue;
             }
             let description = command
@@ -650,13 +636,9 @@ impl PiAdapter {
                 input_hint: Some("[clone|new|fork|close|swap]".into()),
             });
         }
-        let auth_companion = auth_context && auth_refresh;
-        if auth_companion {
-            commands.push(CommandDescriptor {
-                name: "logout".into(),
-                description: "Remove a stored provider credential".into(),
-                input_hint: None,
-            });
+        let available = native_mcp && mcp_get && mcp_save && self.reload_available;
+        if self.shared_extension_ui && !available {
+            commands.retain(|command| command.name != "mcp");
         }
         let mut output = AdapterOutput {
             commands: Vec::new(),
@@ -665,7 +647,6 @@ impl PiAdapter {
                 AgentEvent::Catalog(CatalogEvent::Skills(skills)),
             ],
         };
-        let available = native_mcp && mcp_get && mcp_save && self.reload_available;
         if self.mcp.available != available {
             self.mcp.available = available;
             output
@@ -673,13 +654,6 @@ impl PiAdapter {
                 .push(AgentEvent::Mcp(e_runtime::mcp::McpEvent::Available(
                     available,
                 )));
-        }
-        if auth_companion {
-            output.commands.push(RpcCommand::Prompt {
-                id: Some(self.request_id("auth-context")),
-                message: format!("/{AUTH_CONTEXT_COMMAND}"),
-                streaming_behavior: None,
-            });
         }
         output
     }
@@ -882,30 +856,6 @@ mod tests {
                 && commands[2].name == "review"
                 && skills.len() == 1
                 && skills[0].name == "code-review"
-        ));
-    }
-
-    #[test]
-    fn auth_companion_controls_are_hidden_and_enable_logout() {
-        let mut adapter = PiAdapter::new(".", "sessions");
-        let output = adapter.commands_response(Some(&serde_json::json!({
-            "commands": [
-                {"name": AUTH_CONTEXT_COMMAND, "description": "internal"},
-                {"name": AUTH_REFRESH_COMMAND, "description": "internal"}
-            ]
-        })));
-        assert!(matches!(
-            output.events.as_slice(),
-            [AgentEvent::Catalog(CatalogEvent::Commands(commands)), _]
-                if commands.len() == 3
-                    && commands[0].name == "fork"
-                    && commands[1].name == "clone"
-                    && commands[2].name == "logout"
-        ));
-        assert!(matches!(
-            output.commands.as_slice(),
-            [RpcCommand::Prompt { message, .. }]
-                if message == &format!("/{AUTH_CONTEXT_COMMAND}")
         ));
     }
 

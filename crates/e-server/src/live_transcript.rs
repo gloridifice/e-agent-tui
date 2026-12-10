@@ -52,6 +52,8 @@ struct SteeringInput {
 
 struct Input {
     op: OperationId,
+    record: bool,
+    skill_seen: bool,
     delivery: storage::OperationId,
     run: RunId,
     request_id: Option<String>,
@@ -237,8 +239,21 @@ impl LiveTranscript {
             return;
         };
         if let AgentEvent::Timeline(TimelineEvent::Append(record)) = event {
-            if let TimelineFact::UserMessage { text, content, .. } = &mut record.fact {
-                if *text == input.wire_text && *text != input.text {
+            if let TimelineFact::UserMessage {
+                text,
+                content,
+                source_kind,
+                ..
+            } = &mut record.fact
+            {
+                let prompt = e_runtime::PromptInput::text(input.wire_text.clone());
+                let skill_echo = input.record
+                    && input.skill_seen
+                    && source_kind.as_deref() == Some("user")
+                    && prompt
+                        .skill_invocation()
+                        .is_some_and(|(_, message)| text == message);
+                if (*text == input.wire_text && *text != input.text) || skill_echo {
                     text.clone_from(&input.text);
                     content.clear();
                 }
@@ -283,7 +298,10 @@ impl LiveTranscript {
         }
         let regular_pi = self.backend == BackendId::Pi
             && matches!(request, AgentRequest::Input { prompt } if prompt.plain_text().is_some_and(|text| !text.trim_start().starts_with('/')));
-        if self.tracks_native_admission() || regular_pi {
+        if self.tracks_native_admission()
+            || regular_pi
+            || (self.backend == BackendId::Pi && matches!(request, AgentRequest::Record { .. }))
+        {
             self.prepare_native_input(op, request, artifacts).await?;
         } else if matches!(self.backend, BackendId::Pi | BackendId::Dsh) {
             // This is attribution for observed finalized messages, not admission.
@@ -299,17 +317,19 @@ impl LiveTranscript {
         Ok(None)
     }
 
+    pub(crate) fn can_steer(&self) -> bool {
+        !self.failed
+            && self.admitted()
+            && self.pending_steer.is_none()
+            && self.consumed_steers.len() < 32
+    }
+
     pub(crate) async fn prepare_steer(
         &mut self,
         op: OperationId,
         prompt: &e_runtime::PromptInput,
     ) -> storage::Result<()> {
-        if self.failed
-            || self.backend != BackendId::Codex
-            || !self.admitted()
-            || self.pending_steer.is_some()
-            || self.consumed_steers.len() >= 32
-        {
+        if !self.can_steer() {
             return Err(storage::Error::Conflict(
                 "No steering slot on the admitted turn",
             ));
@@ -370,8 +390,17 @@ impl LiveTranscript {
         request: &mut AgentRequest,
         artifacts: Vec<storage::ArtifactId>,
     ) -> storage::Result<()> {
-        let AgentRequest::Input { prompt } = request else {
-            return Ok(());
+        let record = matches!(request, AgentRequest::Record { .. });
+        let body = match request {
+            AgentRequest::Record { request, .. } => request.as_mut(),
+            request => request,
+        };
+        let prompt = match body {
+            AgentRequest::Input { prompt } => prompt.clone(),
+            AgentRequest::Command { line, images } if record && images.is_empty() => {
+                e_runtime::PromptInput::text(line.clone())
+            }
+            _ => return Ok(()),
         };
         if self.native_input.is_some() {
             return Err(storage::Error::Conflict(
@@ -380,7 +409,9 @@ impl LiveTranscript {
         }
         let text = prompt
             .plain_text()
-            .filter(|text| !text.trim().is_empty() && !text.trim_start().starts_with('/'))
+            .filter(|text| {
+                !text.trim().is_empty() && (record || !text.trim_start().starts_with('/'))
+            })
             .ok_or(storage::Error::Invalid(
                 "This backend requires an ordinary text prompt",
             ))?;
@@ -418,6 +449,8 @@ impl LiveTranscript {
         };
         let input = Input {
             op,
+            record,
+            skill_seen: false,
             delivery: storage::OperationId::random()?,
             run: RunId::random()?,
             request_id: None,
@@ -449,7 +482,9 @@ impl LiveTranscript {
                 .transition_delivery(context, DeliveryState::Prepared, DeliveryState::Uncertain)
                 .await?;
         }
-        *prompt = e_runtime::PromptInput::text(wire_text);
+        if let AgentRequest::Input { prompt } = body {
+            *prompt = e_runtime::PromptInput::text(wire_text);
+        }
         Ok(())
     }
 
@@ -483,6 +518,19 @@ impl LiveTranscript {
             observe_user,
         });
         Ok(())
+    }
+
+    pub(crate) fn owns_dsh_user_echo(&self, event: &AgentEvent) -> bool {
+        let Some(DshCapture::BeforeEcho(expected)) = self
+            .dsh_observation
+            .as_ref()
+            .map(|observation| &observation.phase)
+        else {
+            return false;
+        };
+        matches!(event, AgentEvent::Timeline(TimelineEvent::Append(record))
+            if matches!(&record.fact, TimelineFact::UserMessage { text, source_kind, .. }
+                if expected == text && source_kind.as_deref() == Some("user")))
     }
 
     async fn observe_shared_dsh(&mut self, event: &AgentEvent) -> storage::Result<()> {
@@ -632,6 +680,10 @@ impl LiveTranscript {
             }) if *session_id == self.session
                 && (self.owns(op)
                     || (self.backend == BackendId::Pi
+                        && self.native_input.as_ref().is_some_and(|input| {
+                            input.record && *record_id == Some(input.op.0)
+                        }))
+                    || (self.backend == BackendId::Pi
                         && record_id.is_none()
                         && request_id.starts_with("pie-prompt-")
                         && self
@@ -652,14 +704,41 @@ impl LiveTranscript {
                 request_id,
                 session_id,
                 confirmed: true,
-            }) if self.matches(op, request_id, session_id) => {
+            }) if self.matches(op, request_id, session_id)
+                && !self.native_input.as_ref().is_some_and(|input| input.record) =>
+            {
                 self.settle().await?;
             }
             AgentEvent::Timeline(TimelineEvent::Append(record)) => {
                 if self.backend == BackendId::Pi && self.native_input.is_some() {
-                    if matches!(&record.fact, TimelineFact::UserMessage { text, source_kind, .. } if source_kind.as_deref() == Some("user") && self.native_input.as_ref().is_some_and(|input| *text == input.wire_text))
+                    if let TimelineFact::UserMessage {
+                        text,
+                        source_kind,
+                        source,
+                        ..
+                    } = &record.fact
                     {
-                        return self.accept(model).await;
+                        let input = self.native_input.as_mut().unwrap();
+                        let prompt = e_runtime::PromptInput::text(input.wire_text.clone());
+                        let mut consumed =
+                            source_kind.as_deref() == Some("user") && *text == input.wire_text;
+                        if input.record {
+                            if let Some((name, message)) = prompt.skill_invocation() {
+                                input.skill_seen |= source_kind.as_deref()
+                                    == Some("skill-invocation")
+                                    && source
+                                        .summary
+                                        .as_deref()
+                                        .is_some_and(|value| value.eq_ignore_ascii_case(name));
+                                consumed |= input.skill_seen
+                                    && (message.is_empty()
+                                        || (source_kind.as_deref() == Some("user")
+                                            && text == message));
+                            }
+                        }
+                        if consumed {
+                            return self.accept(model).await;
+                        }
                     }
                     self.fact(&record.fact).await?;
                     if matches!(record.fact, TimelineFact::RunFinished) {
@@ -685,6 +764,32 @@ impl LiveTranscript {
             _ => {}
         }
         Ok(())
+    }
+
+    pub(crate) async fn finish_record(
+        &mut self,
+        operation: OperationId,
+        success: bool,
+    ) -> storage::Result<()> {
+        if !self.owns(Some(operation)) {
+            return Ok(());
+        }
+        if success
+            || self
+                .native_input
+                .as_ref()
+                .is_some_and(|input| input.state == DeliveryState::Accepted)
+        {
+            self.accept(None).await?;
+            self.settle().await
+        } else {
+            self.rejection(Some(operation), RuntimeErrorKind::Rejected)
+                .await?
+                .map(|_| ())
+                .ok_or(storage::Error::Conflict(
+                    "Record admission remains uncertain; its body was not replayed",
+                ))
+        }
     }
 
     async fn accept(&mut self, model: Option<storage::UsedModel>) -> storage::Result<()> {
@@ -764,7 +869,9 @@ impl LiveTranscript {
     }
 
     fn matches(&self, op: Option<OperationId>, request_id: &str, session_id: &str) -> bool {
-        self.owns(op)
+        (self.owns(op)
+            || (self.backend == BackendId::Pi
+                && self.native_input.as_ref().is_some_and(|input| input.record)))
             && self.session == session_id
             && self
                 .native_input

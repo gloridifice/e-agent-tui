@@ -1,0 +1,145 @@
+use super::*;
+use e_runtime::shared_session::NativeControl;
+
+pub(super) struct PendingControl {
+    operation: OperationId,
+    confirmed: bool,
+    pub(super) deadline: Option<Instant>,
+}
+
+impl Actor {
+    pub(super) async fn native_control(&mut self, control: NativeControl) -> anyhow::Result<()> {
+        ensure!(
+            self.backend == BackendId::Pi,
+            "Native controls are not supported on this backend"
+        );
+        ensure!(self.starting.is_none(), "Wait for native startup");
+        self.switch_idle()?;
+        let line = match control {
+            NativeControl::Compact { instructions } => {
+                ensure!(
+                    instructions.len() <= 16 * 1024,
+                    "Compaction instructions are too long"
+                );
+                ensure!(
+                    !matches!(
+                        instructions.split_whitespace().next(),
+                        Some("set-model" | "unset-model")
+                    ),
+                    "Use the compaction model control to change its route"
+                );
+                format!("/compact {}", instructions.trim())
+            }
+            NativeControl::SetCompactionModel { provider, model } => {
+                ensure!(
+                    [&provider, &model].iter().all(|value| !value.is_empty()
+                        && value.len() <= 256
+                        && !value.chars().any(|c| c.is_whitespace() || c.is_control())),
+                    "Invalid compaction model"
+                );
+                format!("/compact set-model {provider}/{model}")
+            }
+            NativeControl::ResetCompactionModel => "/compact unset-model".into(),
+            NativeControl::Reload => {
+                ensure!(
+                    !self
+                        .lease
+                        .as_ref()
+                        .context("Missing native conversation")?
+                        .has_unsettled_tasks()
+                        .await?,
+                    "Wait for application tasks and results before reloading native resources"
+                );
+                "/reload".into()
+            }
+        };
+        let operation = self
+            .dispatch(AgentRequest::Command {
+                line,
+                images: Vec::new(),
+            })
+            .await?;
+        self.native_control = Some(PendingControl {
+            operation,
+            confirmed: false,
+            deadline: Some(Instant::now() + Duration::from_secs(600)),
+        });
+        self.broadcast(Update::Agent(AgentEvent::Session(
+            SessionEvent::ControlPending(true),
+        )))?;
+        self.dispatch(AgentRequest::CapturePromptState {
+            record_id: operation.0,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub(super) fn observe_control(&mut self, event: &AgentEvent) -> anyhow::Result<()> {
+        let AgentEvent::Interaction(InteractionEvent::PromptStateCaptured {
+            record_id,
+            session_id,
+            result,
+        }) = event
+        else {
+            return Ok(());
+        };
+        if !self.matches_session(session_id) {
+            return Ok(());
+        }
+        let Some(control) = self
+            .native_control
+            .as_mut()
+            .filter(|control| control.operation.0 == *record_id)
+        else {
+            return Ok(());
+        };
+        match result {
+            Ok(_) => control.confirmed = true,
+            Err(error) => self.control_unconfirmed(&format!(
+                "Native control state could not be confirmed: {error}"
+            ))?,
+        }
+        Ok(())
+    }
+
+    pub(super) fn control_unconfirmed(&mut self, message: &str) -> anyhow::Result<()> {
+        if let Some(control) = &mut self.native_control {
+            control.deadline = None;
+            self.broadcast(Update::Failure(format!("{message}. Queued work remains held; cancel to reconcile native state. The command will not be replayed.")))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn settle_control(&mut self) -> anyhow::Result<()> {
+        if self
+            .native_control
+            .as_ref()
+            .is_some_and(|control| control.confirmed)
+            && self
+                .pi_idle
+                .as_ref()
+                .is_some_and(|idle| idle.has_changed().is_ok() && *idle.borrow())
+            && self.status == AgentStatus::Idle
+            && !self.live.compacting()
+        {
+            self.native_control = None;
+            self.broadcast(Update::Agent(AgentEvent::Session(
+                SessionEvent::ControlPending(false),
+            )))?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn reconcile_control(&mut self) -> anyhow::Result<()> {
+        let operation = self.dispatch(AgentRequest::Interrupt).await?;
+        let control = self.native_control.as_mut().expect("owned control");
+        control.operation = operation;
+        control.confirmed = false;
+        control.deadline = Some(Instant::now() + STARTUP_TIMEOUT);
+        self.dispatch(AgentRequest::CapturePromptState {
+            record_id: operation.0,
+        })
+        .await?;
+        Ok(())
+    }
+}

@@ -35,7 +35,6 @@ pub mod input_page;
 pub mod interaction;
 pub mod key_mapping;
 pub mod link_copy;
-pub mod login;
 mod math_graphics;
 pub mod mcp;
 pub mod mermaid;

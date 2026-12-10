@@ -492,7 +492,6 @@ pub(super) fn apply_input_page_key(
                         AgentRequest::ModelSet { .. }
                             | AgentRequest::Attach { .. }
                             | AgentRequest::Command { .. }
-                            | AgentRequest::AuthStart { .. }
                             | AgentRequest::Mcp(_)
                     )
                 {
@@ -513,7 +512,6 @@ pub(super) fn apply_input_page_key(
             PageEffect::SelectEffort(backend, route) => {
                 state.lock().unwrap().request_effort_route(backend, route);
             }
-            PageEffect::WriteClipboard(value) => effects.push(UiAction::WriteClipboard(value)),
             PageEffect::ConfigChanged => {
                 ui.config.resolved_theme = theme::resolve(&ui.config.theme, ui.themes);
                 super::effect::sync_live_config(ui.config, state, ui.input, ui.theme);

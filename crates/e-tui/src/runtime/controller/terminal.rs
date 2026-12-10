@@ -315,12 +315,13 @@ pub(super) fn apply_terminal_route(
             let separator_hit = matches!(
                 pointer,
                 PointerEvent::PrimaryPress { column, .. } | PointerEvent::MiddlePress { column, .. }
-                    if crate::ui::screen::separator_hit(
-                        area,
-                        pane_percent,
-                        preview_fullscreen,
-                        column,
-                    )
+                    if !*ui.help_visible
+                        && crate::ui::screen::separator_hit(
+                            area,
+                            pane_percent,
+                            preview_fullscreen,
+                            column,
+                        )
             );
 
             if separator_hit {
@@ -460,11 +461,7 @@ pub(super) fn apply_terminal_route(
                 effects.push(UiAction::RequestDraw(crate::DrawPriority::Interactive));
             }
         }
-        TerminalRoute::OpenHelp => {
-            ui.mouse_selection.clear();
-            ui.help_scroll.reset();
-            *ui.help_visible = true;
-        }
+        TerminalRoute::OpenHelp => open_help(ui),
         TerminalRoute::Global(action) => {
             let macro_blocks = {
                 let app = state.lock().unwrap();
@@ -533,7 +530,11 @@ pub(super) fn apply_terminal_route(
                 }
                 Action::OpenMcp => {
                     let mut app = state.lock().unwrap();
-                    if app.mcp_available {
+                    if app.application_conversation {
+                        effects.extend(
+                            runtime_command::open_shared_mcp(&mut app, "").map(agent_action),
+                        );
+                    } else if app.mcp_available {
                         app.next_mcp_page_id += 1;
                         let (menu, request) = crate::mcp::McpState::open(app.next_mcp_page_id);
                         app.mcp = Some(menu);
@@ -625,6 +626,13 @@ pub(super) fn apply_terminal_route(
         TerminalRoute::History(_) | TerminalRoute::Ignore => {}
     }
     effects
+}
+
+fn open_help(ui: &mut TerminalUiState<'_>) {
+    ui.pane_resize.cancel();
+    ui.mouse_selection.clear();
+    ui.help_scroll.reset();
+    *ui.help_visible = true;
 }
 
 fn scroll_approval(
@@ -888,7 +896,9 @@ pub(super) fn apply_ordinary_key(
     }
     let defer_send = {
         let app = state.lock().unwrap();
-        app.pending_backend.is_some() || app.awaiting_first_admission
+        app.application_conversation
+            || app.pending_backend.is_some()
+            || app.awaiting_first_admission
     };
     let saved = (matches!(
         ui.config
@@ -914,17 +924,86 @@ pub(super) fn apply_ordinary_key(
                 let mut app = state.lock().unwrap();
                 if app.awaiting_first_admission {
                     app.push_error_message("Wait for the first input to be acknowledged");
+                } else if app.application_conversation
+                    && prompt
+                        .plain_text()
+                        .is_some_and(|text| text.starts_with("//"))
+                {
+                    let target = super::model::prefixed_prompt(&app, &prompt);
+                    match target {
+                        Ok(Some(target))
+                            if app.frontend == crate::FrontendKind::Pi
+                                && app.session.session_id.is_some() =>
+                        {
+                            let mut record = crate::interaction::PendingPrompt::new(
+                                super::model::stripped_prompt(&prompt),
+                                crate::interaction::PromptDelivery::Asap,
+                            );
+                            record.macro_input = Some(prompt);
+                            record.prompt_state.effort = target.reasoning_effort.clone();
+                            record.prompt_state.model = Some(target);
+                            app.first_record = Some(record);
+                        }
+                        Err(key) => {
+                            let message = tr(ui.config.language, key);
+                            app.push_error_message(message);
+                        }
+                        _ => app
+                            .push_error_message("Temporary routes require an attached Pi binding"),
+                    }
                 } else if !app.starting_backend && app.first_send.is_none() {
                     app.first_send = Some(prompt);
                 }
                 return Vec::new();
             }
-            InputAction::Macro { .. } => {
+            InputAction::Macro {
+                ref entry,
+                ref original,
+                after_turn,
+            } if runtime_command::temporary_route_compatible(&entry.prompt)
+                || (entry.model.is_none()
+                    && entry.effort.is_none()
+                    && entry.prompt.starts_with("//")) =>
+            {
                 *ui.input = saved;
-                state
-                    .lock()
-                    .unwrap()
-                    .push_error_message("Send an ordinary message before using prompt macros");
+                let mut app = state.lock().unwrap();
+                if app.application_conversation
+                    && app.frontend == crate::FrontendKind::Pi
+                    && app.session.session_id.is_some()
+                {
+                    let mut prompt = crate::PromptInput::text(entry.prompt.clone());
+                    let target = if entry.prompt.starts_with("//") {
+                        let target = super::model::prefixed_prompt(&app, &prompt)
+                            .map(|model| crate::interaction::PromptState {
+                                effort: model
+                                    .as_ref()
+                                    .and_then(|model| model.reasoning_effort.clone()),
+                                model,
+                            })
+                            .map_err(|key| tr(ui.config.language, key));
+                        prompt = super::model::stripped_prompt(&prompt);
+                        target
+                    } else {
+                        runtime_command::macro_state(entry, ui.config, &catalogs.model_providers)
+                    };
+                    match target {
+                        Ok(prompt_state) => {
+                            let delivery = if after_turn || app.is_compacting() {
+                                crate::interaction::PromptDelivery::AfterTurn
+                            } else {
+                                crate::interaction::PromptDelivery::Asap
+                            };
+                            let mut record =
+                                crate::interaction::PendingPrompt::new(prompt, delivery);
+                            record.macro_input = Some(original.clone());
+                            record.prompt_state = prompt_state;
+                            app.first_record = Some(record);
+                        }
+                        Err(error) => app.push_error_message(error),
+                    }
+                } else {
+                    app.push_error_message("Native prompt macros require an attached Pi binding");
+                }
                 return Vec::new();
             }
             _ => {}
@@ -1009,6 +1088,9 @@ pub(super) fn apply_ordinary_key(
                 state,
             },
         );
+        if let Some(record) = state.lock().unwrap().first_record.as_mut() {
+            record.macro_input = Some(pending.original.clone());
+        }
         if let Some(original) = macro_original {
             if !command.outbound.is_empty() && is_skill_injection {
                 let mut app = state.lock().unwrap();
@@ -1019,13 +1101,11 @@ pub(super) fn apply_ordinary_key(
                 }
             }
         }
-        if command.starts_interruptible_command {
+        if command.starts_interruptible_command && !application {
             state.lock().unwrap().begin_command_execution();
         }
         if command.open_help {
-            ui.mouse_selection.clear();
-            ui.help_scroll.reset();
-            *ui.help_visible = true;
+            open_help(ui);
         }
         if is_skill_injection && !command.outbound.is_empty() {
             *ui.scroll = ScrollState::default();

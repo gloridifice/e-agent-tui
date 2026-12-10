@@ -21,12 +21,12 @@ pub(crate) enum Column {
 
 pub struct ModelPicker {
     discovery: HashMap<BackendId, ModelDiscovery>,
+    live_backend: Option<BackendId>,
     live_providers: Vec<ModelProvider>,
     list_rows: usize,
     initial_focus_pending: bool,
     pub(crate) current_backend: BackendId,
     pub(crate) current_target: Option<ModelRouteTarget>,
-    pub(crate) detached: bool,
     pub(crate) backend: BackendId,
     pub(crate) column: Column,
     pub(crate) providers: Vec<ModelProvider>,
@@ -39,7 +39,7 @@ impl ModelPicker {
         discovery: HashMap<BackendId, ModelDiscovery>,
         current_backend: BackendId,
         current_target: Option<ModelRouteTarget>,
-        detached: bool,
+        live_backend: Option<BackendId>,
         live_providers: Vec<ModelProvider>,
     ) -> Self {
         let (provider, model) = match &current_target {
@@ -50,12 +50,12 @@ impl ModelPicker {
         };
         let mut page = Self {
             discovery,
+            live_backend,
             live_providers,
             list_rows: BACKENDS.len(),
             initial_focus_pending: provider.is_some(),
             current_backend,
             current_target,
-            detached,
             backend: current_backend,
             column: Column::Agent,
             providers: Vec::new(),
@@ -64,16 +64,12 @@ impl ModelPicker {
         };
         page.refresh();
         for backend in BACKENDS {
-            let providers = if backend == current_backend {
-                page.providers.as_slice()
-            } else {
-                page.status(backend).providers()
-            };
+            let providers = page.providers_for(backend);
             let mut rows = providers
                 .iter()
                 .filter(|provider| !provider.models.is_empty())
                 .count();
-            for provider in providers {
+            for provider in &providers {
                 rows = rows.max(provider.models.len());
             }
             page.list_rows = page.list_rows.max(rows);
@@ -94,8 +90,7 @@ impl ModelPicker {
             .discovery
             .get(&backend)
             .unwrap_or(&ModelDiscovery::Checking);
-        if !self.detached
-            && backend == self.current_backend
+        if self.live_backend == Some(backend)
             && !self.live_providers.is_empty()
             && !matches!(status, ModelDiscovery::Available { .. })
         {
@@ -107,7 +102,7 @@ impl ModelPicker {
 
     fn providers_for(&self, backend: BackendId) -> Vec<ModelProvider> {
         let mut providers = self.status(backend).providers().to_vec();
-        if backend == self.current_backend && !self.detached {
+        if self.live_backend == Some(backend) {
             for live in &self.live_providers {
                 if let Some(provider) = providers.iter_mut().find(|item| item.id == live.id) {
                     provider.name.clone_from(&live.name);
@@ -149,12 +144,17 @@ impl ModelPicker {
 
     pub(crate) fn publish_live(
         &mut self,
+        backend: BackendId,
         providers: Vec<ModelProvider>,
         current: Option<ModelSelection>,
+        follow_live_target: bool,
     ) {
+        let previous = self.live_backend.replace(backend);
         self.live_providers = providers;
-        self.current_target = current.map(ModelRouteTarget::Exact);
-        if self.backend == self.current_backend {
+        if follow_live_target && backend == self.current_backend {
+            self.current_target = current.map(ModelRouteTarget::Exact);
+        }
+        if self.backend == backend || previous == Some(self.backend) {
             self.refresh();
         }
     }

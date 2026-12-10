@@ -76,7 +76,10 @@ pub(crate) fn temporary_route_compatible(line: &str) -> bool {
     if is_colon_skill_invocation(name) || (name == "skill" && !input.trim().is_empty()) {
         return true;
     }
-    if name.eq_ignore_ascii_case("agent") || matches!(name, "fork" | "clone" | "logout" | "mcp") {
+    if name.eq_ignore_ascii_case("agent")
+        || e_runtime::agent::is_provider_login_command(name)
+        || matches!(name, "fork" | "clone" | "mcp")
+    {
         return false;
     }
     builtin_command(name).is_none_or(|command| command.action == CommandAction::Forward)
@@ -110,51 +113,7 @@ pub(crate) fn macro_state(
     Ok(state)
 }
 
-pub(crate) fn record_route(
-    state: &crate::interaction::PromptState,
-    providers: &[ModelProvider],
-    baseline: &ModelSelection,
-) -> Result<ModelSelection, String> {
-    if state.model.is_none() && state.effort.is_none() {
-        return Ok(baseline.clone());
-    }
-    let mut target = state.model.clone().unwrap_or_else(|| baseline.clone());
-    if state.model.is_some() {
-        target.reasoning_effort = None;
-    }
-    let model = providers
-        .iter()
-        .find(|provider| provider.id == target.provider)
-        .and_then(|provider| {
-            provider
-                .models
-                .iter()
-                .find(|model| model.id == target.model)
-        })
-        .ok_or_else(|| {
-            format!(
-                "Record model is unavailable: {}/{}",
-                target.provider, target.model
-            )
-        })?;
-    if let Some(effort) = &state.effort {
-        target.reasoning_effort = Some(
-            model
-                .reasoning
-                .as_ref()
-                .and_then(|reasoning| {
-                    reasoning
-                        .efforts
-                        .iter()
-                        .find(|value| value.id.eq_ignore_ascii_case(effort))
-                })
-                .ok_or_else(|| format!("Unsupported record effort: {effort}"))?
-                .id
-                .clone(),
-        );
-    }
-    Ok(target)
-}
+pub(crate) use e_runtime::prompt_queue::record_route;
 
 pub(crate) fn command_mutates_backend(line: &str, application: bool) -> bool {
     let Some((name, args)) = parse_line(line) else {
@@ -328,11 +287,74 @@ fn new_command_line(raw_input: &str, default_mode: &str) -> Option<String> {
     (mode.split_whitespace().count() == 1).then(|| format!("/new {mode}"))
 }
 
+pub(crate) fn open_shared_mcp(app: &mut RuntimeState, input: &str) -> Option<AgentRequest> {
+    use crate::mcp::{McpOperation, McpState};
+    use e_runtime::BackendId::{Codex, Pi};
+    let backend = match (app.frontend, app.session.session_id.is_some()) {
+        (crate::FrontendKind::Pi, true) if app.mcp_available => Pi,
+        (crate::FrontendKind::Pi, true) => {
+            app.push_error_message("This Pi binding does not expose its native MCP manager");
+            return None;
+        }
+        (crate::FrontendKind::Codex, true) => Codex,
+        _ => {
+            app.push_error_message("MCP management requires an attached Pi or Codex session");
+            return None;
+        }
+    };
+    let prefix = app.next_mcp_page_id.checked_add(1)?;
+    let (menu, request) = match (
+        backend,
+        input.split_whitespace().collect::<Vec<_>>().as_slice(),
+    ) {
+        (_, []) => McpState::open(prefix),
+        (Codex, ["reload"]) => McpState::open_reload(prefix),
+        (Pi, [operation @ ("login" | "logout" | "reconnect"), server]) => {
+            let operation = match *operation {
+                "login" => McpOperation::Login,
+                "logout" => McpOperation::Logout,
+                _ => McpOperation::Reconnect,
+            };
+            McpState::open_action(prefix, (*server).to_owned(), operation)
+        }
+        _ => {
+            app.push_error_message(if backend == Codex {
+                "Usage: /mcp [reload]; edit servers and credentials in native Codex"
+            } else {
+                "Usage: /mcp [login|logout|reconnect <server>]"
+            });
+            return None;
+        }
+    };
+    app.next_mcp_page_id = prefix;
+    app.mcp = Some(menu.for_backend(backend));
+    app.reading = None;
+    app.history_page = None;
+    Some(request)
+}
+
 pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> CommandOutcome {
     let mut outcome = CommandOutcome::default();
     let Some((name, raw_input)) = parse_line(&line) else {
         return outcome;
     };
+    if name == "mcp" {
+        let mut app = context.state.lock().unwrap();
+        if app.application_conversation {
+            let request = open_shared_mcp(&mut app, raw_input);
+            outcome.restore_input = request.is_none();
+            outcome.outbound.extend(request);
+            return outcome;
+        }
+    }
+    if e_runtime::agent::is_provider_login_command(name) {
+        push_error(
+            context.state,
+            tr(context.language, "command.credentials.native_cli"),
+        );
+        outcome.restore_input = true;
+        return outcome;
+    }
     {
         let mut app = context.state.lock().unwrap();
         if app.application_conversation && name == "resume" {
@@ -397,6 +419,53 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
             }
         }
     }
+    let (is_application, active_frontend) = {
+        let app = context.state.lock().unwrap();
+        (app.application_conversation, app.frontend)
+    };
+    if is_application
+        && active_frontend == crate::FrontendKind::Pi
+        && !matches!(name, "fork" | "clone" | "mcp")
+        && (is_colon_skill_invocation(name)
+            || builtin_command(name).is_none_or(|command| {
+                matches!(
+                    command.action,
+                    CommandAction::Skill | CommandAction::Forward
+                )
+            }))
+    {
+        let mut app = context.state.lock().unwrap();
+        if app.session.session_id.is_some() {
+            let mut record = crate::interaction::PendingPrompt::new(
+                crate::PromptInput::text(line),
+                crate::interaction::PromptDelivery::Asap,
+            );
+            record.restore_route = false;
+            app.first_record = Some(record);
+        } else {
+            app.push_error_message("Native commands and skills require an attached Pi binding");
+        }
+        outcome.restore_input = true;
+        return outcome;
+    }
+    if is_application
+        && (builtin_command(name).is_none_or(|command| {
+            matches!(
+                command.action,
+                CommandAction::Skill
+                    | CommandAction::Forward
+                    | CommandAction::Btw
+                    | CommandAction::Side
+            )
+        }) || (name == "compact" && active_frontend != crate::FrontendKind::Pi))
+    {
+        push_error(
+            context.state,
+            format!("/{name} is not yet supported by the session service"),
+        );
+        outcome.restore_input = true;
+        return outcome;
+    }
     if is_colon_skill_invocation(name) || (name == "skill" && !raw_input.trim().is_empty()) {
         submit_skill(line, &context, &mut outcome);
         return outcome;
@@ -443,18 +512,6 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
         outcome.outbound.push(request);
         return outcome;
     }
-    if name == "logout" && is_pi {
-        if !raw_input.trim().is_empty() {
-            push_error(context.state, "Usage: /logout");
-        } else {
-            *context.input_page = Some(InputPageSession::authentication(None, true));
-            outcome.outbound.push(AgentRequest::AuthGet {
-                provider_ref: None,
-                logout: true,
-            });
-        }
-        return outcome;
-    }
     let Some(command) = builtin_command(name) else {
         // A client-only draft is not attached to an agent of its own. Never
         // let an integrated command mutate the retained old session.
@@ -475,7 +532,6 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
             command.action,
             CommandAction::New
                 | CommandAction::Resume
-                | CommandAction::Login
                 | CommandAction::Compact
                 | CommandAction::Effort
         ) || (!application
@@ -547,26 +603,6 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
                     .collect(),
                 ..Default::default()
             }));
-        }
-        CommandAction::Login => {
-            if is_pi {
-                let provider_ref =
-                    (!raw_input.trim().is_empty()).then(|| raw_input.trim().to_owned());
-                *context.input_page = Some(InputPageSession::authentication(
-                    provider_ref.clone(),
-                    false,
-                ));
-                outcome.outbound.push(AgentRequest::AuthGet {
-                    provider_ref,
-                    logout: false,
-                });
-            } else {
-                if reject_arguments(&context, name, raw_input) {
-                    return outcome;
-                }
-                *context.input_page = Some(InputPageSession::login());
-                outcome.outbound.push(AgentRequest::LoginGet);
-            }
         }
         CommandAction::Theme => {
             if reject_arguments(&context, name, raw_input) {
@@ -1554,13 +1590,8 @@ mod tests {
     }
 
     #[test]
-    fn pi_login_and_logout_are_local_authentication_commands() {
-        for (line, expected_ref, logout) in [
-            ("/login", None, false),
-            ("/login OpenAI", Some("OpenAI"), false),
-            ("/login Google Gemini", Some("Google Gemini"), false),
-            ("/logout", None, true),
-        ] {
+    fn retired_login_and_logout_do_not_open_a_page_or_forward() {
+        for line in ["/login", "/login OpenAI", "/LOGOUT"] {
             let state = Arc::new(Mutex::new(RuntimeState::default()));
             state.lock().unwrap().frontend = crate::FrontendKind::Pi;
             let mut input_page = None;
@@ -1588,18 +1619,9 @@ mod tests {
                     state: &state,
                 },
             );
-            assert!(matches!(
-                outcome.outbound.as_slice(),
-                [AgentRequest::AuthGet { provider_ref, logout: actual_logout }]
-                    if provider_ref.as_deref() == expected_ref && *actual_logout == logout
-            ));
-            assert!(matches!(
-                input_page,
-                Some(InputPageSession {
-                    page: crate::input_page::InputPage::Login(_),
-                    ..
-                })
-            ));
+            assert!(outcome.outbound.is_empty());
+            assert!(outcome.restore_input);
+            assert!(input_page.is_none());
         }
     }
 }

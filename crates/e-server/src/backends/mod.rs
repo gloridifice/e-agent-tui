@@ -2,3 +2,16 @@ pub mod antigravity;
 pub mod codex;
 pub mod dsh;
 pub mod pi;
+
+fn detach_pane_context(command: &mut tokio::process::Command) {
+    for key in [
+        "HERDR_ENV",
+        "HERDR_PANE_ID",
+        "HERDR_TAB_ID",
+        "HERDR_WORKSPACE_ID",
+        "HERDR_SOCKET_PATH",
+        "HERDR_BIN_PATH",
+    ] {
+        command.env_remove(key);
+    }
+}

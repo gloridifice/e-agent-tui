@@ -2,15 +2,17 @@ use super::*;
 use e_runtime::agent::{TimelineFact, ToolCapability};
 
 pub(super) struct Switching {
-    pub(super) request: (u64, u64),
+    submission: u64,
     pub(super) deadline: Instant,
-    generation: u64,
     source: Binding,
     route: Route,
     worker: RuntimeHandle,
     plan: activation::Plan,
     attached: Option<AttachedSession>,
     catalog: Option<CatalogEvent>,
+    commands: Option<CatalogEvent>,
+    skills: Option<CatalogEvent>,
+    mcp_available: bool,
     continuation: Option<NativeContinuation>,
     snapshot: bool,
 }
@@ -44,12 +46,13 @@ impl Actor {
             self.backend != BackendId::Dsh,
             "Attached DSH does not participate in route switching"
         );
+        ensure!(self.queue.is_empty(), "Wait for pending submissions");
         self.settled_binding().map_err(anyhow::Error::msg)
     }
 
     pub(super) fn settled_binding(&self) -> Result<(), &'static str> {
-        if !self.verified_idle() || !self.queue.is_empty() {
-            return Err("Wait for native input, decisions and the prompt queue to settle");
+        if !self.verified_idle() || self.local_shell.is_some() {
+            return Err("Wait for native input, decisions and the local shell to settle");
         }
         if self.native_children_unverified {
             return Err("Cannot verify that native collaboration is settled");
@@ -66,25 +69,16 @@ impl Actor {
     pub(super) async fn begin_switch(
         &mut self,
         route: Route,
-        client: u64,
-        id: u64,
+        submission: u64,
     ) -> anyhow::Result<()> {
         let source = self.binding().context("No committed source binding")?;
-        if route.backend == self.backend
-            && route.model.as_ref().is_some_and(|expected| {
-                self.model.as_ref().is_some_and(|actual| {
-                    actual.provider == expected.provider
-                        && actual.model == expected.model
-                        && expected
-                            .reasoning_effort
-                            .as_ref()
-                            .is_none_or(|effort| actual.reasoning_effort.as_ref() == Some(effort))
-                })
-            })
-        {
-            return Ok(());
-        }
-        self.switch_idle()?;
+        ensure!(
+            route.backend != self.backend
+                && self.backend != BackendId::Dsh
+                && route.backend != BackendId::Dsh,
+            "Only supported cross-agent handoffs prepare a candidate"
+        );
+        self.settled_binding().map_err(anyhow::Error::msg)?;
         ensure!(
             worktrees::available(&self.cwd, self.checkout.as_ref()).await?,
             "Saved workspace is unavailable or changed"
@@ -109,15 +103,17 @@ impl Actor {
         )
         .await?;
         self.switching = Some(Switching {
-            request: (client, id),
+            submission,
             deadline: Instant::now() + STARTUP_TIMEOUT,
-            generation: self.generation,
             source,
             route,
             worker,
             plan,
             attached: None,
             catalog: None,
+            commands: None,
+            skills: None,
+            mcp_available: false,
             continuation: None,
             snapshot: false,
         });
@@ -125,27 +121,22 @@ impl Actor {
     }
 
     pub(super) fn owns_switch(&self, candidate: &Switching) -> bool {
-        let client = candidate.request.0;
-        self.generation == candidate.generation
-            && self.controller == Some(client)
-            && self
-                .peers
-                .get(&client)
-                .is_some_and(|peer| !peer.out.is_closed())
-            && self.binding() == Some(candidate.source)
+        self.binding() == Some(candidate.source)
+            && self.queue.first().is_some_and(|head| {
+                head.id == candidate.submission && head.phase == SubmissionPhase::Preparing
+            })
     }
 
-    pub(super) fn cancel_switch(&mut self, reason: &str) {
-        if let Some(candidate) = self.switching.take() {
-            let (client, id) = candidate.request;
-            self.reply(client, id, Some(reason.to_owned()));
+    pub(super) fn fail_candidate(&mut self, reason: &str) {
+        if self.switching.take().is_some() {
+            self.fail_submission(reason, false);
         }
     }
 
     pub(super) async fn candidate_event(&mut self, event: Option<RuntimeEvent>) {
         let result = self.advance_candidate(event).await;
         if let Err(error) = result {
-            self.cancel_switch(&error.to_string());
+            self.fail_candidate(&error.to_string());
         }
     }
 
@@ -188,9 +179,26 @@ impl Actor {
                 );
                 return Ok(());
             }
+            RuntimeEventKind::Agent(AgentEvent::Catalog(catalog @ CatalogEvent::Commands(_)))
+                if candidate.route.backend == BackendId::Pi =>
+            {
+                candidate.commands = Some(catalog);
+                return Ok(());
+            }
+            RuntimeEventKind::Agent(AgentEvent::Catalog(catalog @ CatalogEvent::Skills(_)))
+                if candidate.route.backend == BackendId::Pi =>
+            {
+                candidate.skills = Some(catalog);
+                return Ok(());
+            }
+            RuntimeEventKind::Agent(AgentEvent::Mcp(e_runtime::mcp::McpEvent::Available(
+                available,
+            ))) if candidate.route.backend == BackendId::Pi => {
+                candidate.mcp_available = available;
+                return Ok(());
+            }
             RuntimeEventKind::Agent(
-                AgentEvent::Catalog(CatalogEvent::Commands(_) | CatalogEvent::Skills(_))
-                | AgentEvent::Session(
+                AgentEvent::Session(
                     SessionEvent::Cost { .. }
                     | SessionEvent::Delegation { .. }
                     | SessionEvent::FastMode(_),
@@ -223,16 +231,15 @@ impl Actor {
         let candidate = self.switching.as_ref().expect("candidate is active");
         ensure!(
             self.owns_switch(candidate),
-            "Source binding or controller changed while preparing the route"
+            "Source binding or submission changed while preparing the route"
         );
-        self.switch_idle()?;
+        self.settled_binding().map_err(anyhow::Error::msg)?;
         ensure!(
             candidate.snapshot || !candidate.plan.requires_snapshot(),
             "Candidate readiness omitted its startup snapshot"
         );
-        let (client, id) = candidate.request;
         let candidate = self.switching.take().expect("candidate is active");
-        let result = async {
+        let result: anyhow::Result<()> = async {
             let attached = candidate
                 .attached
                 .context("Candidate readiness omitted attachment")?;
@@ -242,7 +249,10 @@ impl Actor {
                 _ => None,
             };
             let pi_idle = candidate.plan.pi_idle();
-            let persisted = serde_json::to_string(&candidate.route)?;
+            let persisted = serde_json::to_string(&Route {
+                backend: candidate.route.backend,
+                model: model.clone(),
+            })?;
             let (log, notice, bridge, aliases) = candidate
                 .plan
                 .commit(
@@ -259,6 +269,10 @@ impl Actor {
             self.backend = candidate.route.backend;
             self.route.clone_from(&candidate.route.model);
             self.model = model;
+            self.models = match &catalog {
+                Some(CatalogEvent::Models { providers, .. }) => providers.clone(),
+                _ => Vec::new(),
+            };
             self.log = Some(log);
             self.pi_idle = pi_idle;
             self.pi_decision_ids.clear();
@@ -266,21 +280,28 @@ impl Actor {
             self.can_review = matches!(capabilities.approvals, Support::Available { .. });
             self.tasks.replace_parent(binding, bridge, aliases);
             self.live = LiveState::default();
-            self.broadcast(Update::Route(candidate.route))?;
+            self.broadcast(Update::Route(Route {
+                backend: self.backend,
+                model: self.model.clone(),
+            }))?;
             self.broadcast(Update::Binding(Some(binding)))?;
             self.broadcast(Update::Agent(AgentEvent::Session(SessionEvent::Attached(
                 attached,
             ))))?;
-            if let Some(notice) = notice {
-                self.broadcast(Update::Notice(notice))?;
-            }
-            if let Some(catalog) = catalog {
+            self.set_pi_mcp_available(candidate.mcp_available)?;
+            self.submission_ready(notice).await?;
+            for catalog in [catalog, candidate.commands, candidate.skills]
+                .into_iter()
+                .flatten()
+            {
                 self.broadcast(Update::Agent(AgentEvent::Catalog(catalog)))?;
             }
-            Ok::<_, anyhow::Error>(())
+            Ok(())
         }
         .await;
-        self.reply(client, id, result.err().map(|error| error.to_string()));
+        if let Err(error) = result {
+            self.fail_submission(&error.to_string(), false);
+        }
         Ok(())
     }
 }

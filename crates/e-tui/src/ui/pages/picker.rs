@@ -215,14 +215,7 @@ pub(super) fn render_picker(
         }
     };
     let current = if page.current_backend == page.backend {
-        format!(
-            " {}",
-            tr(if page.detached {
-                "input_page.picker.pending"
-            } else {
-                "input_page.picker.active"
-            })
-        )
+        format!(" {}", tr("input_page.picker.next_send"))
     } else {
         String::new()
     };

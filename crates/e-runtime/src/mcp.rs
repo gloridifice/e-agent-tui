@@ -30,6 +30,10 @@ pub struct McpServer {
     pub overrides: usize,
     pub tool_count: usize,
     pub tools: Vec<McpTool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_status: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -54,9 +58,13 @@ pub enum McpOperation {
     Reconnect,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum McpRequest {
     Get {
+        id: String,
+    },
+    Reload {
         id: String,
     },
     Save {
@@ -84,10 +92,44 @@ pub enum McpRequest {
     },
 }
 
+impl McpRequest {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Get { id }
+            | Self::Reload { id }
+            | Self::Save { id, .. }
+            | Self::Action { id, .. }
+            | Self::OpenUrl { id, .. }
+            | Self::Reply { id, .. }
+            | Self::Cancel { id } => id,
+        }
+    }
+
+    pub fn set_id(&mut self, value: String) {
+        match self {
+            Self::Get { id }
+            | Self::Reload { id }
+            | Self::Save { id, .. }
+            | Self::Action { id, .. }
+            | Self::OpenUrl { id, .. }
+            | Self::Reply { id, .. }
+            | Self::Cancel { id } => *id = value,
+        }
+    }
+
+    pub fn is_continuation(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenUrl { .. } | Self::Reply { .. } | Self::Cancel { .. }
+        )
+    }
+}
+
 impl std::fmt::Debug for McpRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Get { id } => f.debug_tuple("Get").field(id).finish(),
+            Self::Reload { id } => f.debug_tuple("Reload").field(id).finish(),
             Self::Save {
                 id, server, patch, ..
             } => f
@@ -154,4 +196,18 @@ pub enum McpEvent {
         error: Option<String>,
     },
     ReloadRequired(bool),
+}
+
+impl McpEvent {
+    pub fn request_id_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::Snapshot { id, .. }
+            | Self::Notice { id, .. }
+            | Self::Status { id, .. }
+            | Self::Authorization { id, .. }
+            | Self::Prompt { id, .. }
+            | Self::Finished { id, .. } => Some(id),
+            Self::Available(_) | Self::Saved { .. } | Self::ReloadRequired(_) => None,
+        }
+    }
 }

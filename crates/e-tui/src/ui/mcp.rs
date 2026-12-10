@@ -29,10 +29,21 @@ fn details(menu: &McpState) -> String {
     let Some(server) = menu.server() else {
         return "No server selected.".into();
     };
-    let mut text = format!("{}\n\nSaved: {}\nExposure: {}\nTransport: {}\nSource: {}{}\nTool overrides: {}\nRegistered tools: {}\n\n{}",
-        server.name, if server.enabled { "enabled" } else { "disabled" }, server.exposure,
-        server.transport, server.source, if server.writable { "" } else { " (read-only)" },
-        server.overrides, server.tool_count, server.description);
+    let mut text = if let Some(status) = &server.runtime_status {
+        format!(
+            "{}\n\nConnection: {}\nAuthentication: {}\nTransport: {}\nReported tools: {}",
+            server.name,
+            status,
+            server.auth_status.as_deref().unwrap_or("unknown"),
+            server.transport,
+            server.tool_count
+        )
+    } else {
+        format!("{}\n\nSaved: {}\nExposure: {}\nTransport: {}\nSource: {}{}\nTool overrides: {}\nRegistered tools: {}\n\n{}",
+            server.name, if server.enabled { "enabled" } else { "disabled" }, server.exposure,
+            server.transport, server.source, if server.writable { "" } else { " (read-only)" },
+            server.overrides, server.tool_count, server.description)
+    };
     if matches!(menu.view, McpView::Tools(_) | McpView::Detail(_)) {
         let index = if matches!(menu.view, McpView::Tools(_)) {
             Some(menu.pos)
@@ -51,12 +62,14 @@ fn details(menu: &McpState) -> String {
             );
         }
     }
-    text.push_str("\n\nNative status (last explicit refresh):\n");
-    text.push_str(if menu.native_status.is_empty() {
-        "Not observed yet."
-    } else {
-        &menu.native_status
-    });
+    if menu.supports_pi_controls() {
+        text.push_str("\n\nNative status (last explicit refresh):\n");
+        text.push_str(if menu.native_status.is_empty() {
+            "Not observed yet."
+        } else {
+            &menu.native_status
+        });
+    }
     text
 }
 
@@ -121,7 +134,16 @@ pub(super) fn render(
         return;
     }
     let content = Rect::new(inner.x + 1, inner.y, inner.width - 2, inner.height);
+    let show_summary = menu.other_summary.is_some()
+        && matches!(menu.view, McpView::Servers)
+        && content.height >= 9;
+    let header_rows = if show_summary { 2 } else { 1 };
     let header = Rect::new(content.x, content.y, content.width, 1);
+    let scope = match menu.backend {
+        Some(e_runtime::BackendId::Pi) => crate::i18n::tr(config.language, "mcp.scope.pi"),
+        Some(e_runtime::BackendId::Codex) => crate::i18n::tr(config.language, "mcp.scope.codex"),
+        _ => "Configuration · on-demand native inspection".into(),
+    };
     frame.render_widget(
         Paragraph::new(format!(
             "{}{}",
@@ -133,18 +155,32 @@ pub(super) fn render(
             if reload_required {
                 "Saved settings pending /reload"
             } else {
-                "Configuration · on-demand native inspection"
+                &scope
             }
         ))
         .style(theme.overlay.muted.style()),
         header,
     );
-    let footer_height = content.height.saturating_sub(2).min(5);
+    if let Some((backend, summary)) = menu.other_summary.as_ref().filter(|_| show_summary) {
+        let line = crate::i18n::tr_args(
+            config.language,
+            "mcp.scope.previous",
+            &[
+                ("agent", backend.name().into()),
+                ("servers", summary.clone()),
+            ],
+        );
+        frame.render_widget(
+            Paragraph::new(line).style(theme.overlay.muted.style()),
+            Rect::new(content.x, content.y + 1, content.width, 1),
+        );
+    }
+    let footer_height = content.height.saturating_sub(header_rows + 1).min(5);
     let body = Rect::new(
         content.x,
-        content.y + 1,
+        content.y + header_rows,
         content.width,
-        content.height.saturating_sub(footer_height + 1),
+        content.height.saturating_sub(footer_height + header_rows),
     );
     menu.viewport_rows = usize::from(body.height).max(1);
     let sidebar = body.width >= 104 && matches!(menu.view, McpView::Servers | McpView::Tools(_));
@@ -166,6 +202,12 @@ pub(super) fn render(
                 servers
                     .iter()
                     .map(|server| {
+                        if let Some(status) = &server.runtime_status {
+                            return format!(
+                                "{}  {} · {} tools",
+                                server.name, status, server.tool_count
+                            );
+                        }
                         format!(
                             "{}  {} · {} · {} tools",
                             server.name,
@@ -335,6 +377,17 @@ pub(super) fn render(
     };
     let hint = if menu.editor.is_some() {
         crate::help::key_hints(config, Scope::PageEdit, &[Action::Confirm, Action::Cancel])
+    } else if !menu.supports_pi_controls() {
+        crate::help::key_hints(
+            config,
+            Scope::Mcp,
+            &[
+                Action::Inspect,
+                Action::Refresh,
+                Action::Close,
+                Action::Back,
+            ],
+        )
     } else {
         crate::help::key_hints(
             config,
@@ -353,7 +406,9 @@ pub(super) fn render(
         )
     };
     let notice = if menu.notice.is_empty() {
-        if menu.snapshot.trusted {
+        if !menu.supports_pi_controls() {
+            "Use /mcp reload to reload configuration; edit servers and sign in through native Codex."
+        } else if menu.snapshot.trusted {
             "Project configuration is trusted."
         } else {
             "Project configuration is not read: workspace is untrusted."

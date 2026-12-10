@@ -164,15 +164,22 @@ async fn send_prompt(client: &mut Connection, generation: u64) {
             generation,
             id: 1,
             binding: None,
-            action: Action::Prompt {
-                text: PROMPT.into(),
-            },
+            action: submit(PROMPT, PromptDelivery::Asap),
         })
         .await
         .unwrap();
     while !matches!(
         shared_message(client).await,
         ServerMessage::Reply { id: 1, error: None }
+    ) {}
+    while !matches!(
+        shared_message(client).await,
+        ServerMessage::Update {
+            update: Update::Agent(AgentEvent::Interaction(
+                InteractionEvent::PromptAdmission { .. }
+            )),
+            ..
+        }
     ) {}
 }
 

@@ -25,7 +25,7 @@
   - Dependencies: 1.2, 2.5
   - Acceptance: Verify [tool activity](specs/tool-activity.md) scenario 3, process-level sharing and restart from an existing store; check platform IPC, packaging and affected backend paths. Run scoped tests, workspace formatting and Clippy and applicable bridge/generated checks. Update current architecture, specs and affected guides; document native limitations and any unverified platform behavior.
 
-Remaining controller steering, startup and removal of the in-process fallback are sequenced in the [server-only repair plan](server-only-cutover.md).
+Remaining controller steering, startup and removal of the in-process fallback are sequenced in the [server-only repair plan](server-only-cutover.md). The [native-control repair](native-controls.md) restores shared Pi compaction and reload plus frontend rejection cleanup; it does not complete the remaining capability migration. The [prompt-record repair](prompt-records.md) restores binding-local Pi skills, extension commands, macros and temporary routes under server ownership. Provider sign-in and sign-out are not migration targets: the retired `e` commands and dedicated authentication flow were removed in favor of native CLIs. This does not change the standalone DSH bridge wire contract. Shared Pi and Codex MCP management is described in the [MCP repair](mcp.md).
 
 ## Verification
 Tasks 1.1 and 1.2: see [tool activity evidence matrix](tool-activity-matrix.md) for source fields, native limits and fixture coverage. Re-ran the Codex/ACP native fixtures, DSH adapter tests (18 passed), collapsed-row/Preview test, bridge trim tests (7 passed) and both bridge synchronization checks successfully. Cross-client/reopen and deployed-bridge verification remain in 3.1.

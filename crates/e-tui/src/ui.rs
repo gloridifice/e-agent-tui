@@ -23,7 +23,6 @@ use crate::{
     input::InputState,
     input_page::{FocusId, InputPage, InputPageSession, ModelPage, ResumePage, ThemePage},
     interaction::PendingPrompt,
-    login::LoginState,
     mouse_selection::MouseSelection,
     projection::TranscriptNode,
     settings::SettingsState,

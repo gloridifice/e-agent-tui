@@ -41,9 +41,7 @@ pub(super) async fn after_turn() {
             generation: control.generation,
             id: 1,
             binding: None,
-            action: Action::Prompt {
-                text: INITIAL.into(),
-            },
+            action: submit(INITIAL, PromptDelivery::Asap),
         })
         .await
         .unwrap();
@@ -59,7 +57,7 @@ pub(super) async fn after_turn() {
     wait_chunk(&mut controller, INITIAL).await;
 
     let generation = control.generation;
-    let queue = |text: &str| Action::QueueAfterTurn { text: text.into() };
+    let queue = |text: &str| submit(text, PromptDelivery::AfterTurn);
     act(
         &mut controller,
         generation - 1,
@@ -80,7 +78,7 @@ pub(super) async fn after_turn() {
         generation,
         1,
         binding,
-        Action::CancelQueuedPrompt,
+        Action::CancelQueuedPrompt { submission: 5 },
         Some("Observer cannot modify this conversation"),
     )
     .await;
@@ -192,9 +190,9 @@ pub(super) async fn after_turn() {
     loop {
         match shared_frame(&mut rejoined).await {
             ServerMessage::Update {
-                update: Update::PromptQueue(prompts),
+                update: Update::Submissions(entries),
                 ..
-            } => retained = prompts,
+            } => retained = entries,
             ServerMessage::Update {
                 update: Update::Failure(message),
                 ..
@@ -212,7 +210,14 @@ pub(super) async fn after_turn() {
         conflict,
         "binding retired without reporting the conflicting native turn"
     );
-    assert_eq!(retained, [UNKNOWN, HELD]);
+    assert_eq!(
+        retained
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect::<Vec<_>>(),
+        [UNKNOWN, HELD]
+    );
+    assert_eq!(retained[0].phase, SubmissionPhase::Uncertain);
     assert_eq!(states(), final_states);
     assert_eq!(
         fs::read_to_string(log).unwrap().lines().collect::<Vec<_>>(),

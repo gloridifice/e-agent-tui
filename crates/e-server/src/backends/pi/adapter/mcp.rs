@@ -26,6 +26,12 @@ pub(super) struct McpAdapter {
     browser: Option<(String, String, Instant, bool)>,
 }
 
+impl McpAdapter {
+    pub(super) fn settled(&self) -> bool {
+        self.pending.is_none() && self.browser.is_none()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Get,
@@ -115,6 +121,7 @@ fn command(adapter: &mut PiAdapter, id: String, stage: Stage, message: String) -
 
 pub(super) fn request(adapter: &mut PiAdapter, request: McpRequest) -> AdapterOutput {
     match request {
+        McpRequest::Reload { id } => return failed(id, "Use /reload to reload Pi resources."),
         McpRequest::OpenUrl { id, url } => {
             let valid = adapter.mcp.pending.as_ref().is_some_and(|pending| {
                 pending.id == id
@@ -373,6 +380,12 @@ pub(super) fn ui(adapter: &mut PiAdapter, record: &RpcRecord) -> Option<AdapterO
         Some("input") if pending.stage == Stage::Action(McpOperation::Login) => {
             let prompt_id = record.string("id")?.to_owned();
             if pending.cancelled || pending.timed_out {
+                return Some(AdapterOutput::command(RpcCommand::ExtensionUiResponse {
+                    id: prompt_id,
+                    response: ExtensionUiResponse::Cancelled { cancelled: true },
+                }));
+            }
+            if !pending.prompts.is_empty() {
                 return Some(AdapterOutput::command(RpcCommand::ExtensionUiResponse {
                     id: prompt_id,
                     response: ExtensionUiResponse::Cancelled { cancelled: true },

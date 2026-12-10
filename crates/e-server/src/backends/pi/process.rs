@@ -213,6 +213,7 @@ impl PiProcess {
     ) -> anyhow::Result<Self> {
         let executable = resolve_executable(&options.executable);
         let mut command = e_runtime::background_process::async_command(&executable);
+        crate::backends::detach_pane_context(&mut command);
         command
             .args(&options.executable_args)
             .args(args)

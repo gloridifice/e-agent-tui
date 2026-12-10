@@ -25,7 +25,6 @@ use crate::{
     agent::{ModelProvider, ModelSelection, ReasoningEffort, SessionSummary},
     catalog::CatalogModel,
     config::Config,
-    login::{LoginAction, LoginState, LoginView, Page as LoginPage, PROXY_SAVE_ROW},
     question::QuestionBatch,
     settings::{items_in, ItemKind, SettingsAction, SettingsState},
     theme::ThemeFile,
@@ -67,7 +66,6 @@ impl ThemePage {
 pub enum InputPage {
     ModelPicker(ModelPicker),
     Settings(SettingsState),
-    Login(LoginState),
     Model(ModelPage),
     Effort(EffortPage),
     Theme(ThemePage),
@@ -84,21 +82,6 @@ pub struct InputPageSession {
 impl InputPageSession {
     pub fn settings(state: SettingsState) -> Self {
         let mut page = Self::new(InputPage::Settings(state));
-        page.rebuild_focus();
-        page
-    }
-
-    pub fn login() -> Self {
-        let mut page = Self::new(InputPage::Login(LoginState::default()));
-        page.rebuild_focus();
-        page
-    }
-
-    pub fn authentication(provider_ref: Option<String>, logout: bool) -> Self {
-        let mut page = Self::new(InputPage::Login(LoginState::native_loading(
-            provider_ref,
-            logout,
-        )));
         page.rebuild_focus();
         page
     }
@@ -186,7 +169,6 @@ impl InputPageSession {
         match &self.page {
             InputPage::ModelPicker(_) => Scope::PageModel,
             InputPage::Settings(settings) => settings.key_scope(),
-            InputPage::Login(login) => login.key_scope(),
             InputPage::Resume(_) => Scope::PageResume,
             InputPage::Question(question) if question.is_free_text() => Scope::PageQuestionEdit,
             InputPage::Question(_) => Scope::PageQuestion,
@@ -222,19 +204,6 @@ impl InputPageSession {
                     effects: vec![PageEffect::ConfigChanged],
                 },
                 SettingsAction::Exit => PageOutcome::close(),
-            },
-            InputPage::Login(login) => match login.handle_input(key) {
-                LoginAction::None => PageOutcome::default(),
-                LoginAction::Exit => PageOutcome::close(),
-                LoginAction::Send(message) => PageOutcome::send(message, false),
-                LoginAction::Copy(value) => PageOutcome {
-                    close: false,
-                    effects: vec![PageEffect::WriteClipboard(value)],
-                },
-                LoginAction::Cancel => PageOutcome {
-                    close: true,
-                    effects: vec![PageEffect::Send(AgentRequest::AuthCancel)],
-                },
             },
             InputPage::Model(model) => match key {
                 Command(Action::Back | Action::Close) => PageOutcome::close(),
@@ -319,11 +288,7 @@ impl InputPageSession {
                 _ => PageOutcome::default(),
             },
         };
-        if matches!(
-            self.page,
-            InputPage::Settings(_) | InputPage::Login(_) | InputPage::Question(_)
-        ) && !outcome.close
-        {
+        if matches!(self.page, InputPage::Settings(_) | InputPage::Question(_)) && !outcome.close {
             self.rebuild_focus();
         }
         outcome
@@ -332,66 +297,6 @@ impl InputPageSession {
     pub fn apply_modes(&mut self, modes: Vec<String>) {
         if let InputPage::Settings(settings) = &mut self.page {
             settings.modes = modes;
-        }
-    }
-
-    pub fn apply_login(&mut self, view: LoginView) {
-        if let InputPage::Login(login) = &mut self.page {
-            login.apply(view);
-            self.rebuild_focus();
-        }
-    }
-
-    pub fn apply_auth_catalog(
-        &mut self,
-        providers: Vec<crate::agent::AuthProvider>,
-        provider_ref: Option<String>,
-        logout: bool,
-        error: Option<String>,
-    ) {
-        if let InputPage::Login(login) = &mut self.page {
-            login.apply_auth_catalog(providers, provider_ref, logout, error);
-            self.rebuild_focus();
-        }
-    }
-
-    pub fn start_auth(&mut self, flow_id: String) {
-        if let InputPage::Login(login) = &mut self.page {
-            login.start_auth(flow_id);
-            self.rebuild_focus();
-        }
-    }
-
-    pub fn apply_auth_prompt(&mut self, prompt: crate::agent::AuthPrompt) {
-        if let InputPage::Login(login) = &mut self.page {
-            login.apply_auth_prompt(prompt);
-            self.rebuild_focus();
-        }
-    }
-
-    pub fn withdraw_auth_prompt(&mut self, flow_id: &str, prompt_id: &str) {
-        if let InputPage::Login(login) = &mut self.page {
-            login.withdraw_auth_prompt(flow_id, prompt_id);
-            self.rebuild_focus();
-        }
-    }
-
-    pub fn apply_auth_notice(&mut self, notice: crate::agent::AuthNotice) {
-        if let InputPage::Login(login) = &mut self.page {
-            login.apply_auth_notice(notice);
-            self.rebuild_focus();
-        }
-    }
-
-    pub fn finish_auth(
-        &mut self,
-        flow_id: &str,
-        outcome: crate::agent::AuthOutcomeKind,
-        message: String,
-    ) {
-        if let InputPage::Login(login) = &mut self.page {
-            login.finish_auth(flow_id, outcome, message);
-            self.rebuild_focus();
         }
     }
 
@@ -428,14 +333,6 @@ impl InputPageSession {
                     false
                 }
             }
-            InputPage::Login(login) => {
-                if let Some(buf) = &mut login.editing {
-                    buf.push_str(text);
-                    true
-                } else {
-                    false
-                }
-            }
             InputPage::Resume(resume) => {
                 resume.query.push_str(text);
                 resume.sel = 0;
@@ -454,7 +351,6 @@ impl InputPageSession {
         let nodes = match &self.page {
             InputPage::ModelPicker(_) => return,
             InputPage::Settings(settings) => settings_focus_nodes(settings),
-            InputPage::Login(login) => login_focus_nodes(login),
             InputPage::Model(model) => {
                 model.rebuild_focus(&mut self.focus);
                 return;
@@ -484,9 +380,6 @@ impl InputPageSession {
     fn page_focus_id(&self) -> Option<FocusId> {
         match &self.page {
             InputPage::Settings(settings) => settings_focus_id(settings),
-            InputPage::Login(login) => login_focus_targets(login)
-                .into_iter()
-                .find_map(|(id, pos)| (pos == login.pos).then_some(id)),
             InputPage::ModelPicker(_) => None,
             InputPage::Model(_) | InputPage::Effort(_) => self.focus.current.clone(),
             InputPage::Theme(theme) => self
@@ -512,14 +405,6 @@ impl InputPageSession {
                         settings.pos[settings.category] = index;
                         return;
                     }
-                }
-            }
-            InputPage::Login(login) => {
-                if let Some((_, pos)) = login_focus_targets(login)
-                    .into_iter()
-                    .find(|(candidate, _)| candidate == id)
-                {
-                    login.pos = pos;
                 }
             }
             InputPage::Question(question) => {
@@ -601,62 +486,6 @@ fn settings_focus_nodes(settings: &SettingsState) -> Vec<FocusNode> {
             node
         })
         .collect()
-}
-
-fn login_focus_targets(login: &LoginState) -> Vec<(FocusId, usize)> {
-    match &login.page {
-        LoginPage::Menu => ["api-key", "proxy"]
-            .into_iter()
-            .enumerate()
-            .map(|(pos, name)| (FocusId::new(format!("login:menu:{name}")), pos))
-            .collect(),
-        LoginPage::Providers => login
-            .providers
-            .iter()
-            .enumerate()
-            .filter(|(_, provider)| provider.api_key_writable)
-            .map(|(pos, provider)| (FocusId::new(format!("login:provider:{}", provider.id)), pos))
-            .collect(),
-        LoginPage::ProxyList => login
-            .proxies
-            .iter()
-            .enumerate()
-            .map(|(pos, proxy)| (FocusId::new(format!("login:proxy:{}", proxy.id)), pos))
-            .chain(std::iter::once((
-                FocusId::new("login:proxy:new"),
-                login.proxies.len(),
-            )))
-            .collect(),
-        LoginPage::ProxyForm => (0..=PROXY_SAVE_ROW)
-            .map(|pos| (FocusId::new(format!("login:proxy-form:{pos}")), pos))
-            .collect(),
-        LoginPage::ProxyDelete { id, .. } => vec![
-            (FocusId::new(format!("login:proxy-delete:{id}:cancel")), 0),
-            (FocusId::new(format!("login:proxy-delete:{id}:delete")), 1),
-        ],
-        LoginPage::NativeProviders
-        | LoginPage::NativeMethods { .. }
-        | LoginPage::NativeLogout { .. }
-        | LoginPage::NativePrompt(_) => (0..login.row_count())
-            .filter_map(|pos| Some((FocusId::new(login.row_focus_id(pos)?), pos)))
-            .collect(),
-        LoginPage::ApiKey { .. } => Vec::new(),
-        LoginPage::NativeWaiting { .. } | LoginPage::NativeOutcome { .. } => Vec::new(),
-    }
-}
-
-fn login_focus_nodes(login: &LoginState) -> Vec<FocusNode> {
-    let ids: Vec<FocusId> = login_focus_targets(login)
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
-    linear_focus_nodes(
-        &ids,
-        matches!(
-            login.page,
-            LoginPage::ProxyDelete { .. } | LoginPage::NativeLogout { .. }
-        ),
-    )
 }
 
 #[cfg(test)]
@@ -797,35 +626,6 @@ mod tests {
             .current
             .as_ref()
             .is_some_and(|id| id.0.starts_with("settings:item:1:")));
-
-        let mut login = InputPageSession::login();
-        login.handle_key(&key(KeyCode::Enter), &mut config);
-        login.apply_login(LoginView {
-            providers: vec![
-                crate::agent::CredentialProvider {
-                    id: "readonly".into(),
-                    name: "Read only".into(),
-                    api_key_configured: true,
-                    api_key_writable: false,
-                    api_key_source: Some("env".into()),
-                    api_key_hint: None,
-                },
-                crate::agent::CredentialProvider {
-                    id: "writable".into(),
-                    name: "Writable".into(),
-                    api_key_configured: false,
-                    api_key_writable: true,
-                    api_key_source: None,
-                    api_key_hint: None,
-                },
-            ],
-            ..Default::default()
-        });
-        assert!(login
-            .focus
-            .current
-            .as_ref()
-            .is_some_and(|id| id.0 == "login:provider:writable"));
     }
 
     #[test]
@@ -892,35 +692,6 @@ mod tests {
             ),
             "the choice cursor is not derived from its translated label"
         );
-
-        let provider = |id: &str| crate::agent::CredentialProvider {
-            id: id.into(),
-            name: format!("Provider {id}"),
-            api_key_configured: false,
-            api_key_writable: true,
-            api_key_source: None,
-            api_key_hint: None,
-        };
-        let mut login = InputPageSession::login();
-        if let InputPage::Login(page) = &mut login.page {
-            page.page = LoginPage::Providers;
-            page.providers = vec![provider("a"), provider("b")];
-            page.pos = 1;
-            page.editing = Some("partly typed".into());
-        }
-        login.rebuild_focus();
-        login.apply_login(LoginView {
-            providers: vec![provider("b"), provider("a")],
-            ..Default::default()
-        });
-        assert_eq!(
-            login.focus.current.as_ref().map(|id| id.0.as_str()),
-            Some("login:provider:b")
-        );
-        assert!(matches!(
-            &login.page,
-            InputPage::Login(page) if page.editing.as_deref() == Some("partly typed")
-        ));
 
         let model_provider = |id: &str| ModelProvider {
             id: id.into(),

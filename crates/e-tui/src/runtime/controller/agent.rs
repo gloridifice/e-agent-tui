@@ -2,8 +2,7 @@
 
 use super::{
     normalized_session_status, AgentEvent, ApprovalCard, Arc, DrawPriority, InputPageSession,
-    Instant, LoginView, Mutex, NewMode, QuestionBatch, RuntimeState, RuntimeUiState, ScrollState,
-    UiAction,
+    Instant, Mutex, NewMode, QuestionBatch, RuntimeState, RuntimeUiState, ScrollState, UiAction,
 };
 use crate::i18n::tr_args;
 
@@ -369,6 +368,10 @@ pub(super) fn apply_session(
             }
             Vec::new()
         }
+        SessionEvent::ControlPending(pending) => {
+            state.lock().unwrap().session.native_control_pending = pending;
+            Vec::new()
+        }
         SessionEvent::Title(title) => {
             state.lock().unwrap().session.session_title = Some(title);
             Vec::new()
@@ -466,34 +469,6 @@ pub(super) fn apply_catalog(
             };
             refresh_input_catalogs(state, ui, &catalogs);
         }
-        CatalogEvent::Login {
-            providers,
-            proxies,
-            error,
-        } => {
-            {
-                let mut app = state.lock().unwrap();
-                app.catalogs.credential_providers = providers.clone();
-                app.catalogs.proxies = proxies.clone();
-            }
-            if let Some(page) = ui.input_page.as_mut() {
-                page.apply_login(LoginView {
-                    providers,
-                    proxies,
-                    error,
-                });
-            }
-        }
-        CatalogEvent::Authentication {
-            providers,
-            provider_ref,
-            logout,
-            error,
-        } => {
-            if let Some(page) = ui.input_page.as_mut() {
-                page.apply_auth_catalog(providers, provider_ref, logout, error);
-            }
-        }
         CatalogEvent::Models { providers, current } => {
             let selected = current
                 .as_ref()
@@ -520,6 +495,8 @@ pub(super) fn apply_catalog(
                 app.session.provider = Some(current.provider);
                 app.session.model = Some(current.model);
             }
+            let backend = app.frontend.backend();
+            let follow_live_target = app.pending_model_route.is_none();
             drop(app);
             if effort_mismatch {
                 return apply_agent_error(
@@ -532,7 +509,12 @@ pub(super) fn apply_catalog(
             refresh_input_catalogs(state, ui, &catalogs);
             if let Some(page) = ui.input_page.as_mut() {
                 if let crate::input_page::InputPage::ModelPicker(picker) = &mut page.page {
-                    picker.publish_live(providers, catalogs.current_model.clone());
+                    picker.publish_live(
+                        backend,
+                        providers,
+                        catalogs.current_model.clone(),
+                        follow_live_target,
+                    );
                 } else {
                     page.apply_model(providers, selected);
                     page.apply_effort(&catalogs);
@@ -751,35 +733,6 @@ pub(super) fn apply_interaction(
                 == Some(request_id.as_str())
             {
                 *ui.input_page = None;
-            }
-        }
-        InteractionEvent::AuthStarted { flow_id } => {
-            if let Some(page) = ui.input_page.as_mut() {
-                page.start_auth(flow_id);
-            }
-        }
-        InteractionEvent::AuthPrompt(prompt) => {
-            if let Some(page) = ui.input_page.as_mut() {
-                page.apply_auth_prompt(prompt);
-            }
-        }
-        InteractionEvent::AuthPromptWithdrawn { flow_id, prompt_id } => {
-            if let Some(page) = ui.input_page.as_mut() {
-                page.withdraw_auth_prompt(&flow_id, &prompt_id);
-            }
-        }
-        InteractionEvent::AuthNotice(notice) => {
-            if let Some(page) = ui.input_page.as_mut() {
-                page.apply_auth_notice(notice);
-            }
-        }
-        InteractionEvent::AuthFinished {
-            flow_id,
-            outcome,
-            message,
-        } => {
-            if let Some(page) = ui.input_page.as_mut() {
-                page.finish_auth(&flow_id, outcome, message);
             }
         }
         InteractionEvent::Error { code, message } => {

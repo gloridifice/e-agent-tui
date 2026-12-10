@@ -35,7 +35,7 @@ pub mod composition {
 
     pub mod pi {
         pub use crate::backends::pi::{
-            adapter, auth, discover_models, process, protocol, session_index, session_worker, side,
+            adapter, discover_models, process, protocol, session_index, session_worker, side,
             Availability,
         };
     }

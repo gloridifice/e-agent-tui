@@ -416,6 +416,8 @@ impl Database {
     ) -> Result<Option<String>> {
         let dir = self.artifact_dir(id)?;
         let tx = self.sql.transaction_with_behavior(Immediate)?;
+        let notice =
+            activation_notice(&tx, id, expected.as_ref(), &target, shared_route.as_deref())?;
         if tx.execute(
             "UPDATE conversations SET active_binding = ?1, shared_route = coalesce(?2, shared_route)
             WHERE id = ?3 AND deleted = 0 AND active_binding IS ?4",
@@ -435,7 +437,6 @@ impl Database {
                 params![id, parent],
             )?;
         }
-        let notice = activation_notice(&tx, id, expected.as_ref(), &target)?;
         let mark = append_record(
             &tx,
             &dir,
@@ -750,8 +751,9 @@ fn activation_notice(
     id: &ConversationId,
     previous: Option<&BindingId>,
     target: &BindingId,
+    target_route: Option<&str>,
 ) -> Result<Option<String>> {
-    use e_runtime::BackendId;
+    use e_runtime::{shared_session::Route, BackendId};
 
     let Some(previous) = previous.filter(|previous| *previous != target) else {
         return Ok(None);
@@ -767,26 +769,34 @@ fn activation_notice(
     let Some(target) = backend(target)? else {
         return Ok(None);
     };
-    if backend(previous)? == Some(target) {
+    let Some(previous) = backend(previous)?.filter(|previous| *previous != target) else {
         return Ok(None);
-    }
-    // Run-less records are committed activations, not merely prepared bindings.
-    let mut query = tx.prepare(
-        "SELECT b.agent_instance, max((
-             SELECT max(r.seq) FROM records r
-             WHERE r.conversation = b.conversation AND r.binding = b.id AND r.run IS NULL
-         )) AS last_used
-         FROM bindings b WHERE b.conversation = ? AND b.agent_instance <> ?
-         GROUP BY b.agent_instance HAVING last_used IS NOT NULL ORDER BY last_used",
+    };
+    let previous_route: Option<String> = tx.query_row(
+        "SELECT shared_route FROM conversations WHERE id = ?",
+        [id],
+        |row| row.get(0),
     )?;
-    let sources = query
-        .query_map(params![id, target.name()], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let sources = sources
-        .iter()
-        .filter_map(|name| BackendId::from_name(name).map(BackendId::name))
-        .collect::<Vec<_>>();
-    Ok((!sources.is_empty()).then(|| format!("{} -> {}", sources.join(", "), target.name())))
+    let label = |backend: BackendId, route: Option<&str>| {
+        route
+            .and_then(|route| serde_json::from_str::<Route>(route).ok())
+            .filter(|route| route.backend == backend)
+            .and_then(|route| route.model)
+            .filter(|model| {
+                !model.model.trim().is_empty()
+                    && model.model.len() <= 256
+                    && !model.model.chars().any(char::is_control)
+            })
+            .map_or_else(
+                || backend.name().to_owned(),
+                |model| format!("{} ({})", backend.name(), model.model),
+            )
+    };
+    Ok(Some(format!(
+        "{} -> {}",
+        label(previous, previous_route.as_deref()),
+        label(target, target_route)
+    )))
 }
 
 pub(super) fn has_conversation_column(sql: &Connection, column: &str) -> Result<bool> {

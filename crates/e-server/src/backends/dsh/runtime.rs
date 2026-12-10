@@ -229,7 +229,7 @@ async fn run(
                         _ => {},
                     }
                 }
-                let event = transport_port.normalize(msg);
+                let Some(event) = transport_port.normalize(msg) else { continue };
                 match &event {
                     AgentEvent::Session(SessionEvent::Attached(_)) => attached = true,
                     AgentEvent::Timeline(TimelineEvent::Snapshot { .. }) => snapshot = true,

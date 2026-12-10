@@ -10,9 +10,11 @@ use e_runtime::{
         TimelineFact,
     },
     local_ipc::{Connection, Endpoint},
+    prompt_queue::PromptDelivery,
     shared_session::{
         Action, AttachMode, AttachTarget, ClientMessage, Control, Cursor, FrontendPresence,
-        HistoryFact, PresenceSnapshot, ServerMessage, Update,
+        HistoryFact, PresenceSnapshot, Route, ServerMessage, Submission, SubmissionPhase,
+        SubmissionProgress, Update,
     },
     *,
 };
@@ -26,6 +28,8 @@ use serde_json::{json, Value};
 mod idle_shutdown;
 #[path = "codex_native/shared_children.rs"]
 mod shared_children;
+#[path = "codex_native/shared_mcp.rs"]
+mod shared_mcp;
 #[path = "codex_native/shared_queue.rs"]
 mod shared_queue;
 #[path = "codex_native/shared_routes.rs"]
@@ -34,6 +38,17 @@ mod shared_routes;
 mod shared_shell;
 #[path = "codex_native/shared_steering.rs"]
 mod shared_steering;
+
+fn submit(text: &str, delivery: PromptDelivery) -> Action {
+    Action::Submit {
+        text: text.into(),
+        route: Route {
+            backend: BackendId::Codex,
+            model: None,
+        },
+        delivery,
+    }
+}
 
 const MCP_URL: &str = "http://127.0.0.1:12345/mcp";
 const SHARED_PROMPT: &str = "fixture-shared-session";
@@ -64,8 +79,14 @@ async fn main() {
     let mode = std::env::args().nth(1);
     if mode.as_deref() == Some("app-server") {
         server();
+    } else if mode.as_deref() == Some("--mode") {
+        shared_routes::native_pi(&std::env::args().collect::<Vec<_>>());
+    } else if mode.as_deref() == Some("shared-routes") {
+        shared_routes::run().await;
     } else if mode.as_deref() == Some("idle-shutdown") {
         idle_shutdown::run().await;
+    } else if mode.as_deref() == Some("shared-mcp") {
+        shared_mcp::run().await;
     } else if mode.as_deref() == Some("shared-steering") {
         steering_test().await;
     } else {
@@ -73,11 +94,8 @@ async fn main() {
         if mode.as_deref() == Some("shared-shell") {
             return;
         }
-        shared_routes::detached_selection().await;
-        shared_routes::attached_selection().await;
-        println!(
-            "Shared Codex: attached route switched without transferring child results or decisions"
-        );
+        shared_routes::run().await;
+        shared_mcp::run().await;
         lifecycle().await;
         continuation_and_policy().await;
         parent_context().await;
@@ -93,12 +111,14 @@ async fn main() {
 }
 
 async fn steering_test() {
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        shared_steering::controller_steering(),
-    )
-    .await
-    .expect("shared Codex steering timeout");
+    for echo_first in [false, true] {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            shared_steering::controller_steering(echo_first),
+        )
+        .await
+        .expect("shared Codex steering timeout");
+    }
 }
 
 async fn shared_frame(client: &mut Connection) -> ServerMessage {
@@ -173,6 +193,7 @@ async fn start_shared_server(
         .arg(endpoint.state_dir())
         .env("EAGENT_WAVE2_SMOKE_LOG", log)
         .env("EAGENT_CODEX_EXECUTABLE", std::env::current_exe().unwrap())
+        .env("EAGENT_PI_EXECUTABLE", std::env::current_exe().unwrap())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -240,9 +261,7 @@ async fn shared_session_handoff() {
         generation: control.generation,
         id: 1,
         binding: None,
-        action: Action::Prompt {
-            text: SHARED_PROMPT.into(),
-        },
+        action: submit(SHARED_PROMPT, PromptDelivery::Asap),
     })
     .await
     .unwrap();
@@ -255,8 +274,8 @@ async fn shared_session_handoff() {
         let message = shared_message(&mut a).await;
         if let ServerMessage::Reply { id: 1, error: None } = message {
             assert!(
-                admitted,
-                "IPC acknowledged the prompt before native admission"
+                !admitted,
+                "Queue acceptance must be separate from native admission"
             );
             acknowledged = true;
         }
@@ -284,7 +303,10 @@ async fn shared_session_handoff() {
             break;
         }
     }
-    assert!(acknowledged, "missing prompt admission reply");
+    assert!(
+        acknowledged && admitted,
+        "missing queue acknowledgement or native admission"
+    );
 
     let mut b = endpoint.connect().await.unwrap();
     b.send(&ClientMessage::Attach {
@@ -1286,11 +1308,12 @@ fn server() {
     let mut initialized = false;
     let mut interrupt_gate = None;
     let mut result_turns = 0;
+    let mut mcp_reloaded = false;
     let mut decision_scope = "";
     let mut managed_bridge = Value::Null;
     let managed_fixture = std::path::Path::new("managed-fixture").exists();
     let queue_fixture = std::path::Path::new("queue-fixture").exists();
-    let route_fixture = std::path::Path::new("route-fixture").exists();
+    let route_fixture = std::path::Path::new("routed-submission-fixture").exists();
     let steering_fixture = std::path::Path::new("steering-fixture").exists();
     if managed_fixture || queue_fixture || route_fixture || steering_fixture {
         std::panic::set_hook(Box::new(|error| mark(&error.to_string())));
@@ -1333,16 +1356,7 @@ fn server() {
                         std::path::Path::new(&cwd).canonicalize().unwrap()
                     );
                 }
-                if route_fixture && p["model"] == "fixture-switch" {
-                    assert_eq!(p["modelProvider"], "test");
-                    thread = "replacement".into();
-                    mark("candidate-started");
-                    wait_for_gate("release-candidate");
-                }
                 let mut response = json!({"cwd":cwd,"model":"fixture-model","modelProvider":"test","thread":{"id":thread,"cwd":cwd,"preview":"","createdAt":0,"status":{"type":"idle"}}});
-                if thread == "replacement" {
-                    response["model"] = p["model"].clone();
-                }
                 if p["model"] == "fixture-parent" {
                     assert_eq!(
                         p["config"]["mcp_servers.e-agent"],
@@ -1423,9 +1437,22 @@ fn server() {
                     json!({"model":"fixture-model","displayName":"Fixture Model","description":"fixture","hidden":false,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"high","description":"High effort"}]}),
                 ];
                 if route_fixture {
-                    models.push(json!({"model":"fixture-switch","displayName":"Fixture Switch","description":"fixture","hidden":false,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[]}));
+                    models.push(json!({"model":"fixture-switch","displayName":"Fixture Switch","description":"fixture","hidden":false,"defaultReasoningEffort":"high","supportedReasoningEfforts":[{"reasoningEffort":"high","description":"High effort"}]}));
                 }
                 reply(id, json!({"data": models}));
+            }
+            Some("config/mcpServer/reload") => {
+                assert_eq!(p, &json!({}));
+                mcp_reloaded = true;
+                reply(id, json!({}));
+            }
+            Some("mcpServerStatus/list") => {
+                assert_eq!(p["threadId"], thread);
+                assert_eq!(p["detail"], "toolsAndAuthOnly");
+                reply(
+                    id,
+                    json!({"data":[{"name":"fixture","runtimeStatus":if mcp_reloaded { Some("connected") } else { None },"authStatus":"oAuth","httpOrigin":"https://example.test","httpUrl":"https://example.test/private-marker","tools":{"inspect":{"description":"private-marker"}}}],"nextCursor":null}),
+                );
             }
             Some("thread/turns/list") => {
                 if thread != "thread" || managed_fixture || route_fixture {
@@ -1444,8 +1471,21 @@ fn server() {
             }
             Some("turn/steer") if steering_fixture => shared_steering::native_steer(id, p, &thread),
             Some("turn/start") if steering_fixture => shared_steering::native_start(id, p, &thread),
+            Some("turn/start") if route_fixture => shared_routes::native_start(id, p, &thread),
+            Some("turn/interrupt") if route_fixture => {
+                shared_routes::native_interrupt(id, p, &thread)
+            }
+            Some("thread/settings/update") if route_fixture => {
+                shared_routes::native_settings(id, p, &thread)
+            }
             Some("turn/start") => {
                 let text = p["input"][0]["text"].as_str().unwrap();
+                if text == "fixture-mcp" {
+                    reply(id, json!({"turn":turn("inProgress")}));
+                    notify("turn/started", scoped(&thread, "inProgress"));
+                    notify("turn/completed", scoped(&thread, "completed"));
+                    continue;
+                }
                 if queue_fixture {
                     shared_queue::native_turn(id, &thread, text);
                     continue;
@@ -1462,46 +1502,6 @@ fn server() {
                     };
                     emit(json!({"id":id,"error":{"code":code,"message":"fixture error"}}));
                     continue;
-                }
-                if route_fixture {
-                    assert!(!text.contains("<e_task_result>"), "retired result replayed");
-                    if let Some(child) = ["running", "pending"]
-                        .into_iter()
-                        .find(|child| text.contains(&format!("fixture-route-child-{child}")))
-                    {
-                        reply(id, json!({"turn":turn("inProgress")}));
-                        mark(&format!("child-running:{child}"));
-                        wait_for_gate(&format!("finish-{child}"));
-                        if child == "running" {
-                            command_review(108, &cwd, "retired child review");
-                            notify(
-                                "serverRequest/resolved",
-                                json!({"threadId":thread,"requestId":108}),
-                            );
-                        }
-                        notify(
-                            "item/completed",
-                            json!({"threadId":thread,"turnId":"turn","item":{"id":"agent","type":"agentMessage","text":format!("child answer {child}")}}),
-                        );
-                        notify("turn/completed", scoped(&thread, "completed"));
-                        continue;
-                    }
-                    if text.starts_with("fixture-route-probe") {
-                        assert_eq!(thread, "replacement");
-                        mark("replacement-prompt");
-                        reply(id, json!({"turn":turn("inProgress")}));
-                        let item = json!({"id":"collaboration","type":"collabAgentToolCall","status":"completed"});
-                        notify(
-                            "item/started",
-                            json!({"threadId":thread,"turnId":"turn","item":item}),
-                        );
-                        notify(
-                            "item/completed",
-                            json!({"threadId":thread,"turnId":"turn","item":item}),
-                        );
-                        notify("turn/completed", scoped(&thread, "completed"));
-                        continue;
-                    }
                 }
                 if text.contains("<e_task_result>") {
                     result_turns += 1;
@@ -1541,7 +1541,7 @@ fn server() {
                 {
                     decision_scope = scope;
                     command_review(105, &cwd, &format!("review {scope}"));
-                    if (managed_fixture || route_fixture) && scope == "parent" {
+                    if managed_fixture && scope == "parent" {
                         assert!(p["additionalContext"]["e_agent_orchestration_01"]["value"]
                             .as_str()
                             .unwrap()

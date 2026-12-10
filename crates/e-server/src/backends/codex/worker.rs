@@ -465,6 +465,27 @@ impl Actor {
                     .await
             }
             AgentRequest::ModelGet => self.catalog(Some(operation)).await,
+            AgentRequest::Mcp(request) if self.child_policy.is_none() => {
+                if self.active.is_some()
+                    || self.pending.is_some()
+                    || self.interrupt.is_some()
+                    || self.steer.is_some()
+                {
+                    self.send(
+                        Some(operation),
+                        AgentEvent::Mcp(e_runtime::mcp::McpEvent::Finished {
+                            id: request.id().to_owned(),
+                            error: Some("Wait for Codex to become idle before managing MCP".into()),
+                        }),
+                    )
+                    .await?;
+                } else {
+                    for event in super::mcp::request(wire, &self.thread, request).await? {
+                        self.send(Some(operation), AgentEvent::Mcp(event)).await?;
+                    }
+                }
+                Ok(())
+            }
             AgentRequest::ListSessions if self.active.is_none() => {
                 self.list_sessions(wire, operation).await
             }
@@ -541,6 +562,22 @@ impl Actor {
             AgentRequest::Steer { .. } | AgentRequest::ClearAsap => Err(unsupported(
                 "This Codex binding does not support that steering control",
             )),
+            AgentRequest::ModelSet {
+                provider,
+                model,
+                reasoning_effort,
+            } if self.shared_steering => {
+                self.set_model(
+                    wire,
+                    operation,
+                    ModelSelection {
+                        provider,
+                        model,
+                        reasoning_effort,
+                    },
+                )
+                .await
+            }
             AgentRequest::ModelSet { .. }
             | AgentRequest::CapturePromptState { .. }
             | AgentRequest::Record { .. } => Err(unsupported(
@@ -550,6 +587,100 @@ impl Actor {
                 "This command has no qualified Codex implementation",
             )),
         }
+    }
+
+    async fn set_model(
+        &mut self,
+        wire: &mut Wire,
+        operation: OperationId,
+        target: ModelSelection,
+    ) -> Result<(), RuntimeError> {
+        if self.active.is_some() || self.interrupt.is_some() || self.pending.is_some() {
+            return Err(rejection("thread/settings/update (not idle)", -32600));
+        }
+        if self
+            .current
+            .as_ref()
+            .is_none_or(|model| model.provider != target.provider)
+        {
+            return Err(unsupported(
+                "Codex cannot change the provider of an active thread",
+            ));
+        }
+        let qualified = self.models.iter().any(|provider| {
+            provider.id == target.provider
+                && provider.models.iter().any(|model| {
+                    model.id == target.model
+                        && target.reasoning_effort.as_ref().is_none_or(|effort| {
+                            model.reasoning.as_ref().is_some_and(|reasoning| {
+                                reasoning.efforts.iter().any(|level| &level.id == effort)
+                            })
+                        })
+                })
+        });
+        if !qualified {
+            return Err(rejection(
+                "thread/settings/update (unadvertised model or effort)",
+                -32602,
+            ));
+        }
+        let mut params = json!({"threadId": self.thread, "model": target.model});
+        if let Some(effort) = &target.reasoning_effort {
+            params["effort"] = json!(effort);
+        }
+        let verified =
+            timeout(RPC_TIMEOUT, async {
+                let request = wire.request("thread/settings/update", params).await?;
+                let mut acknowledged = false;
+                let mut observed = None;
+                loop {
+                    match wire.read().await? {
+                        Frame::Response { id, result } if id == request && !acknowledged => {
+                            match result {
+                                Ok(_) => acknowledged = true,
+                                Err(code @ -32602..=-32600) if observed.is_none() => {
+                                    return Err(rejection("thread/settings/update", code))
+                                }
+                                Err(_) => return Err(uncertain(
+                                    "Codex did not confirm rejection of its thread settings change",
+                                )),
+                            }
+                        }
+                        Frame::Notification { method, params }
+                            if method == "thread/settings/updated"
+                                && params["threadId"] == self.thread =>
+                        {
+                            let settings = &params["threadSettings"];
+                            if settings["modelProvider"] != target.provider
+                                || settings["model"] != target.model
+                                || target.reasoning_effort.as_ref().is_some_and(|effort| {
+                                    settings["effort"].as_str() != Some(effort)
+                                })
+                            {
+                                return Err(uncertain(
+                                    "Codex did not confirm the selected thread route",
+                                ));
+                            }
+                            observed = Some(ModelSelection {
+                                reasoning_effort: settings["effort"].as_str().map(str::to_owned),
+                                ..target.clone()
+                            });
+                        }
+                        frame => self.frame(wire, frame).await?,
+                    }
+                    if acknowledged {
+                        if let Some(observed) = observed.take() {
+                            return Ok(observed);
+                        }
+                    }
+                }
+            })
+            .await
+            .map_err(|_| {
+                uncertain("Codex did not confirm its thread settings before the deadline")
+            })??;
+        self.current = Some(verified);
+        self.catalog(Some(operation)).await
     }
 
     async fn submit(

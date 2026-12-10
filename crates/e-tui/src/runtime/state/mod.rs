@@ -74,6 +74,7 @@ pub struct RuntimeState {
     pub tui: TuiApp,
     pub application_conversation: bool,
     pub first_send: Option<e_runtime::PromptInput>,
+    pub first_record: Option<e_runtime::prompt_queue::Record>,
     pub awaiting_first_admission: bool,
     pub open_new_conversation: bool,
     pub resume_conversation: Option<String>,
@@ -108,6 +109,7 @@ impl Default for RuntimeState {
             tui: TuiApp::default(),
             application_conversation: false,
             first_send: None,
+            first_record: None,
             awaiting_first_admission: false,
             open_new_conversation: false,
             resume_conversation: None,
@@ -142,7 +144,7 @@ impl RuntimeState {
         self.model_route_intent.take()
     }
 
-    /// Reflect an accepted detached route; this does not admit or dispatch input.
+    /// Update the private composer selection without affecting the live binding.
     pub fn set_pending_model_route(&mut self, route: Option<ModelRouteIntent>) {
         self.pending_model_route = route;
     }
@@ -156,26 +158,30 @@ impl RuntimeState {
     }
 
     pub(crate) fn open_model_picker(&self) -> InputPageSession {
-        let backend = self
-            .pending_backend
-            .unwrap_or_else(|| self.frontend.backend());
-        let detached = self.pending_backend.is_some();
-        let (target, providers) = if detached {
-            (self.pending_model_target().cloned(), Vec::new())
+        let live_backend = (self.pending_backend.is_none()).then(|| self.frontend.backend());
+        let backend = self.pending_model_route.as_ref().map_or_else(
+            || {
+                self.pending_backend
+                    .unwrap_or_else(|| self.frontend.backend())
+            },
+            |route| route.backend,
+        );
+        let target = self.pending_model_target().cloned().or_else(|| {
+            self.catalogs
+                .current_model
+                .clone()
+                .map(ModelRouteTarget::Exact)
+        });
+        let providers = if live_backend.is_some() {
+            self.catalogs.model_providers.clone()
         } else {
-            (
-                self.catalogs
-                    .current_model
-                    .clone()
-                    .map(ModelRouteTarget::Exact),
-                self.catalogs.model_providers.clone(),
-            )
+            Vec::new()
         };
         InputPageSession::model_picker(ModelPicker::new(
             self.model_discovery.clone(),
             backend,
             target,
-            detached,
+            live_backend,
             providers,
         ))
     }
@@ -218,18 +224,36 @@ impl RuntimeState {
         ),
         &'static str,
     > {
-        let (backend, route, reasoning) = if let Some(backend) = self.pending_backend {
-            let Some(ModelRouteTarget::Exact(route)) = self.pending_model_target() else {
+        let (backend, route, reasoning) = if let Some(selection) = &self.pending_model_route {
+            let ModelRouteTarget::Exact(route) = &selection.target else {
                 return Err("command.effort.choose_model_first");
             };
-            let reasoning = match self.model_discovery.get(&backend) {
-                Some(ModelDiscovery::Available { .. } | ModelDiscovery::Cached { .. }) => self
-                    .discovered_model(backend, &route.provider, &route.model)
+            let backend = selection.backend;
+            let discovered = self.discovered_model(backend, &route.provider, &route.model);
+            let live = (self.pending_backend.is_none() && self.frontend.backend() == backend)
+                .then(|| {
+                    self.catalogs
+                        .model_providers
+                        .iter()
+                        .find(|p| p.id == route.provider)
+                })
+                .flatten()
+                .and_then(|provider| provider.models.iter().find(|m| m.id == route.model));
+            if live.is_none()
+                && discovered.is_none()
+                && matches!(
+                    self.model_discovery.get(&backend),
+                    None | Some(ModelDiscovery::Checking)
+                )
+            {
+                return Err("input_page.effort.loading");
+            }
+            (
+                backend,
+                route,
+                live.or(discovered)
                     .and_then(|model| model.reasoning.as_ref()),
-                Some(ModelDiscovery::Unavailable { .. }) => None,
-                None | Some(ModelDiscovery::Checking) => return Err("input_page.effort.loading"),
-            };
-            (backend, route, reasoning)
+            )
         } else {
             (
                 self.frontend.backend(),
@@ -520,7 +544,7 @@ impl RuntimeState {
     }
 
     pub fn has_active_command(&self) -> bool {
-        self.session.active_commands > 0
+        self.session.active_commands > 0 || self.session.native_control_pending
     }
 
     /// Apply the direct command acknowledgment without duplicating the
@@ -760,6 +784,7 @@ impl RuntimeState {
         self.session.response_wait = Default::default();
         self.session.interrupt_pending = false;
         self.session.active_commands = 0;
+        self.session.native_control_pending = false;
         self.session.active_compaction = None;
         self.session.activity_epoch = None;
         // The title belongs to the session being left (welcome sets the

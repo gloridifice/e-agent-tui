@@ -219,9 +219,7 @@ pub(super) async fn scoped_handoff() {
         control,
         None,
         1,
-        Action::Prompt {
-            text: "fixture-scoped-parent".into(),
-        },
+        submit("fixture-scoped-parent", PromptDelivery::Asap),
         None,
     )
     .await;
@@ -710,12 +708,23 @@ pub(super) async fn scoped_handoff() {
         control,
         None,
         1,
-        Action::Prompt {
-            text: "fixture-replacement-parent".into(),
-        },
+        submit("fixture-replacement-parent", PromptDelivery::Asap),
         None,
     )
     .await;
+    loop {
+        if matches!(
+            shared_message(&mut c).await,
+            ServerMessage::Update {
+                update: Update::Agent(AgentEvent::Interaction(
+                    InteractionEvent::PromptAdmission { .. }
+                )),
+                ..
+            }
+        ) {
+            break;
+        }
+    }
     let fresh: Value =
         serde_json::from_slice(&fs::read(cwd.join("managed-endpoint.json")).unwrap()).unwrap();
     let mut expired = fresh.clone();

@@ -29,7 +29,6 @@ pub enum CompletionKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandAction {
     Settings,
-    Login,
     New,
     Resume,
     Model,
@@ -134,7 +133,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         None,
         Settings
     ),
-    command!("login", "command.login.description", None, None, Login),
     command!(
         "new",
         "command.new.description",

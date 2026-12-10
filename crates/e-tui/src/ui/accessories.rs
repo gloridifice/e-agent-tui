@@ -100,15 +100,12 @@ pub(super) fn render_queue(
     let truncated = queue.len() > visible;
     let shown = visible.saturating_sub(usize::from(truncated));
     let width = (area.width as usize).saturating_sub(4 + usize::from(ACCESSORY_RIGHT_PAD));
-    let ordered = queue
-        .iter()
-        .filter(|item| item.delivery == PromptDelivery::Asap)
-        .chain(
-            queue
-                .iter()
-                .filter(|item| item.delivery == PromptDelivery::AfterTurn),
-        );
+    let mut ordered: Vec<_> = queue.iter().collect();
+    if queue.first().is_some_and(|item| item.shared.is_none()) {
+        ordered.sort_by_key(|item| item.delivery == PromptDelivery::AfterTurn);
+    }
     let mut rows: Vec<Line<'static>> = ordered
+        .into_iter()
         .take(shown)
         .map(|item| {
             let marker = match item.delivery {
@@ -127,8 +124,20 @@ pub(super) fn render_queue(
                     }
                 })
                 .collect();
+
+            let mut prefix = format!("  {marker} ");
+            if let Some(backend) = item.shared.as_ref().and_then(|row| row.transition) {
+                prefix.push_str(&format!("↱ {} ", backend.name()));
+            }
+            let row_width = usize::from(area.width.saturating_sub(ACCESSORY_RIGHT_PAD));
+            let remaining = row_width.saturating_sub(prefix.width());
+            let text = if remaining == 0 {
+                trim_to_width(&prefix, row_width)
+            } else {
+                format!("{prefix}{}", trim_to_width(&preview, remaining))
+            };
             Line::from(Span::styled(
-                format!("  {marker} {}", trim_to_width(&preview, width)),
+                text,
                 Style::default().fg(theme.dim).bg(theme.bg),
             ))
         })
@@ -571,6 +580,28 @@ mod tests {
         assert!(rows[1].contains("⌁ c"));
         assert!(rows[2].contains("○ b"));
         assert!(rows[3].contains("○ d"));
+    }
+
+    #[test]
+    fn routed_queue_preserves_transition_prefix_and_fixed_dispatch_order() {
+        use e_runtime::{prompt_queue::SharedQueueRow, BackendId};
+        let row = |delivery, transition| {
+            let mut prompt = PendingPrompt::new("long preview\nthat does not fit".into(), delivery);
+            prompt.shared = Some(SharedQueueRow { transition });
+            prompt
+        };
+        let queue = [
+            row(PromptDelivery::AfterTurn, Some(BackendId::Pi)),
+            row(PromptDelivery::Asap, Some(BackendId::Codex)),
+            row(PromptDelivery::AfterTurn, None),
+        ];
+        let rows = strip_rows(17, 3, |frame, area, theme| {
+            render_queue(frame, area, &queue, 3, theme, Language::English);
+        });
+        assert!(rows[0].starts_with("  ○ ↱ pi long"), "{:?}", rows[0]);
+        assert!(rows[1].starts_with("  ⌁ ↱ codex"), "{:?}", rows[1]);
+        assert!(rows[2].starts_with("  ○ long"), "{:?}", rows[2]);
+        assert!(rows.iter().all(|row| !row.contains("does not fit")));
     }
 
     #[test]

@@ -34,6 +34,7 @@ pub(crate) fn discover() -> Option<PathBuf> {
 
 pub(crate) async fn list_models(program: &Path, cwd: &Path) -> Result<Vec<u8>, RuntimeError> {
     let mut cmd = Command::new(program);
+    crate::backends::detach_pane_context(&mut cmd);
     cmd.arg("models")
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -137,6 +138,7 @@ impl Transport {
         full_access: bool,
     ) -> Result<Self, RuntimeError> {
         let mut cmd = Command::new(program);
+        crate::backends::detach_pane_context(&mut cmd);
         cmd.arg("acp");
         if full_access {
             cmd.arg("--dangerously-skip-permissions");

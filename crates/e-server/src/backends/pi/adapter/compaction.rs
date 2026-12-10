@@ -142,8 +142,10 @@ pub(super) fn command(adapter: &mut PiAdapter, args: &str) -> AdapterOutput {
             }
             let instructions = (!args.trim().is_empty()).then(|| args.trim().to_owned());
             let Some(target) = adapter.compaction_model.clone() else {
+                let id = adapter.request_id("compact");
+                adapter.configuration_request = Some(id.clone());
                 return AdapterOutput::command(RpcCommand::Compact {
-                    id: Some(adapter.request_id("compact")),
+                    id: Some(id),
                     custom_instructions: instructions,
                 });
             };

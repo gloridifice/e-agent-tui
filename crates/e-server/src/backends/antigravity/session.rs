@@ -679,7 +679,7 @@ impl Session {
             AgentRequest::ModelSet { provider, model, reasoning_effort } => {
                 self.require_idle()?;
                 let result = self.set_route(transport, &ModelSelection { provider, model, reasoning_effort }, Some(endpoint)).await;
-                self.publish_models(endpoint, op).await?;
+                self.publish_models(endpoint, if result.is_ok() { op } else { None }).await?;
                 result
             }
             AgentRequest::Command { line, images } if images.is_empty() && (line == "/mode" || line.starts_with("/mode ")) => {
@@ -692,7 +692,6 @@ impl Session {
             }
             AgentRequest::ListSessions => self.list(transport, endpoint, operation).await,
             AgentRequest::Ping => self.publish_status(endpoint, op).await,
-            AgentRequest::AuthGet { .. } | AgentRequest::AuthStart { .. } | AgentRequest::LoginGet => Err(error(RuntimeErrorKind::Unsupported, "Antigravity sign-in is owned by the native agy CLI")),
             AgentRequest::History { .. } => Err(error(RuntimeErrorKind::Unsupported, "Antigravity has no qualified bounded history export")),
             AgentRequest::NewInput { .. } | AgentRequest::Attach { .. } => Err(error(RuntimeErrorKind::Unsupported, "Open a new Antigravity binding through its factory to create or resume a native session")),
             AgentRequest::Record { .. } | AgentRequest::CapturePromptState { .. } => Err(error(RuntimeErrorKind::Unsupported, "Antigravity cannot fence temporary routes against detached work")),

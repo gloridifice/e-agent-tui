@@ -85,7 +85,14 @@ async fn prompt(
             generation,
             id,
             binding,
-            action: Action::Prompt { text: text.into() },
+            action: Action::Submit {
+                text: text.into(),
+                route: e_runtime::shared_session::Route {
+                    backend: BackendId::Dsh,
+                    model: None,
+                },
+                delivery: e_runtime::prompt_queue::PromptDelivery::Asap,
+            },
         })
         .await
         .unwrap();

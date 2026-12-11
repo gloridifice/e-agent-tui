@@ -1120,7 +1120,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "e-agent"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1150,7 +1150,7 @@ dependencies = [
 
 [[package]]
 name = "e-runtime"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "pulldown-cmark",
  "rustix 1.1.4",
@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "e-server"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1190,7 +1190,7 @@ dependencies = [
 
 [[package]]
 name = "e-tui"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "ab_glyph",
  "base64-simd",

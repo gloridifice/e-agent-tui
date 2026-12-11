@@ -138,14 +138,16 @@ impl Actor {
         progress: SubmissionProgress,
     ) -> anyhow::Result<()> {
         let head = self.queue.first_mut().expect("scheduled submission");
-        if head.display.is_none() {
-            head.display = Some(SubmissionDisplay {
-                progress,
-                notice: None,
-                failure: None,
-            });
+        if head.display.is_some() {
+            return self.phase(phase);
         }
-        self.phase(phase)
+        head.display = Some(SubmissionDisplay {
+            progress,
+            notice: None,
+            failure: None,
+        });
+        head.phase = phase;
+        self.publish_queue()
     }
 
     pub(super) async fn submission_ready(&mut self, notice: Option<String>) -> anyhow::Result<()> {
@@ -264,6 +266,9 @@ impl Actor {
             }
         }
         self.queue.remove(index);
+        if self.deferred_steer == Some(id) {
+            self.deferred_steer = None;
+        }
         if let Some((client, id)) = self.dsh_reply.take() {
             self.reply(
                 client,
@@ -359,6 +364,8 @@ impl Actor {
     }
 
     pub(super) fn defer_steering(&mut self) -> anyhow::Result<()> {
+        let head = self.queue.first().context("Missing deferred submission")?;
+        self.deferred_steer = Some(head.id);
         self.phase(SubmissionPhase::Waiting)
     }
 
@@ -416,6 +423,7 @@ impl Actor {
                     return Ok(());
                 }
                 if head.display.is_none()
+                    && self.deferred_steer != Some(head.id)
                     && self.steering_available
                     && self.route_matches(target)
                     && self.log.as_ref().is_some_and(LiveTranscript::can_steer)
@@ -457,10 +465,11 @@ impl Actor {
         let operation = self.dispatch(request).await?;
         if steer {
             self.steer = Some(operation);
-        } else {
-            self.prompt = Some(operation);
-            self.submission_echo = Some((operation, head.id, head.text.clone()));
+            return self.phase(SubmissionPhase::Dispatched);
         }
+        self.deferred_steer = None;
+        self.prompt = Some(operation);
+        self.submission_echo = Some((operation, head.id, head.text.clone()));
         self.begin_submission(SubmissionPhase::Dispatched, SubmissionProgress::Sending)?;
         if self.backend == BackendId::Dsh && !self.dsh_admission {
             self.dsh_delivery_status(Some(dsh::UNCONFIRMED))?;

@@ -92,7 +92,6 @@ type ChildExit = (TaskId, BackendId, anyhow::Result<ChildOutcome>);
 struct Child {
     job: tokio::task::Id,
     parent: Parent,
-    label: String,
     binding: Binding,
     backend: BackendId,
     cancel: watch::Sender<bool>,
@@ -164,9 +163,7 @@ impl Delegation {
         task: ChildTask,
     ) -> anyhow::Result<(Value, bool)> {
         let ChildTask {
-            id: task,
-            label,
-            prompt,
+            id: task, prompt, ..
         } = task;
         ensure!(
             !self.children.values().any(|child| child.binding == binding),
@@ -226,7 +223,6 @@ impl Delegation {
             Child {
                 job: job.id(),
                 parent: parent.clone(),
-                label,
                 binding,
                 backend,
                 cancel: signal,
@@ -392,10 +388,10 @@ impl Delegation {
         }
     }
 
-    pub fn settled(&mut self, id: &TaskId) -> Option<(u64, String)> {
+    pub fn settled(&mut self, id: &TaskId) -> Option<u64> {
         let child = self.children.remove(id)?;
         self.interactions.retire(child.binding);
-        Some((child.parent.epoch, child.label))
+        Some(child.parent.epoch)
     }
 
     pub fn lost_child(&mut self, job: tokio::task::Id) -> Option<TaskId> {

@@ -14,7 +14,7 @@ use e_runtime::{
     prompt_queue::PromptDelivery,
     shared_session::{
         Action, AttachMode, ClientMessage, Control, Cursor, HistoryEntry, HistoryFact, Route,
-        ServerMessage, Submission, SubmissionPhase, Update,
+        ServerMessage, Submission, SubmissionPhase, SubmissionProgress, Update,
     },
     AgentEvent, AgentRequest, ApprovalKey, BackendId, Binding, CommandEnvelope, NativeContinuation,
     OperationId, PromptInput, RuntimeCommand, RuntimeErrorKind, RuntimeEvent, RuntimeEventKind,
@@ -106,6 +106,7 @@ struct Actor {
     starting: Option<Starting>,
     prompt: Option<OperationId>,
     steer: Option<OperationId>,
+    deferred_steer: Option<u64>,
     submission_echo: Option<(OperationId, u64, String)>,
     steering_available: bool,
     queue: Vec<Submission>,
@@ -549,6 +550,7 @@ impl Actor {
             starting: None,
             prompt: None,
             steer: None,
+            deferred_steer: None,
             submission_echo: None,
             steering_available: false,
             queue: Vec::new(),
@@ -654,6 +656,13 @@ impl Actor {
                 };
                 measure(&children)?;
                 state.push(Arc::new(children));
+            }
+            if !self.tasks.live.is_empty() {
+                let tasks = ServerMessage::SnapshotChildTasks {
+                    tasks: self.tasks.live.clone(),
+                };
+                measure(&tasks)?;
+                state.push(Arc::new(tasks));
             }
             if !self.queue.is_empty() {
                 let queue = ServerMessage::SnapshotSubmissions {
@@ -1549,6 +1558,7 @@ impl Actor {
                     .first()
                     .context("Missing steering submission")?
                     .id;
+                self.begin_submission(SubmissionPhase::Dispatched, SubmissionProgress::Sending)?;
                 self.broadcast(Update::SubmissionEcho { submission, record })?;
                 self.steer = None;
                 self.consumed_submission()?;

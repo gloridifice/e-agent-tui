@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use anyhow::{ensure, Context};
 use e_runtime::{
     agent::ModelSelection,
-    shared_session::{ChildDecision, ChildResponse, ChildReview, SubmissionPhase, Update},
+    shared_session::{
+        ChildDecision, ChildResponse, ChildReview, ChildTaskStatus, SubmissionPhase, Update,
+    },
     AgentEvent, AgentRequest, BackendId, Binding, OperationId,
 };
 use serde_json::{json, Value};
@@ -25,6 +27,7 @@ use super::Actor;
 pub(super) struct Tasks {
     pub coordinator: Delegation,
     pub decisions: Vec<ChildDecision>,
+    pub(super) live: Vec<ChildTaskStatus>,
     pub delivery: Option<NativeDelivery>,
     pub bridge: Option<(Binding, Bridge)>,
     pub aliases: Option<Snapshot>,
@@ -188,11 +191,13 @@ impl Actor {
             .await?;
         if started {
             self.tasks.started = true;
-            self.broadcast(Update::Notice(format!(
-                "Shared {} child started · {} · {label}",
-                backend.name(),
-                result["task_id"].as_str().expect("accepted task ID"),
-            )))?;
+            let status = ChildTaskStatus {
+                task: result["task_id"].as_str().expect("accepted task ID").into(),
+                label,
+                retrying: false,
+            };
+            self.tasks.live.push(status.clone());
+            self.broadcast(Update::ChildTask(status))?;
         }
         Ok(result)
     }
@@ -482,27 +487,63 @@ impl Actor {
         Ok(())
     }
 
+    fn sync_child_retries(&mut self) -> anyhow::Result<()> {
+        let mut changes = Vec::new();
+        for (task, retrying) in self.tasks.coordinator.retry_statuses() {
+            if let Some(status) = self
+                .tasks
+                .live
+                .iter_mut()
+                .find(|status| status.task == task.as_str() && status.retrying != retrying)
+            {
+                status.retrying = retrying;
+                changes.push(status.clone());
+            }
+        }
+        for status in changes {
+            self.broadcast(Update::ChildTask(status))?;
+        }
+        Ok(())
+    }
+
+    fn settle_child_status(
+        &mut self,
+        task: &TaskId,
+        succeeded: bool,
+        first_line: Option<String>,
+    ) -> anyhow::Result<()> {
+        if let Some(index) = self
+            .tasks
+            .live
+            .iter()
+            .position(|status| status.task == task.as_str())
+        {
+            let status = self.tasks.live.remove(index);
+            self.broadcast(Update::ChildSettled {
+                task: status.task,
+                label: status.label,
+                succeeded,
+                first_line,
+            })?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn task_progress(&mut self, progress: Progress) -> anyhow::Result<()> {
         match progress {
             Progress::Interaction(event) => self.tasks.coordinator.interact(*event),
             Progress::Child(Ok((task, backend, result))) => {
-                let settled = self.tasks.coordinator.settled(&task);
-                let epoch = settled.as_ref().map(|(epoch, _)| *epoch);
-                let result = result.map(|outcome| (outcome.state, outcome.first_line));
-                match result {
-                    Ok((
-                        TaskChildState::Completed
-                        | TaskChildState::Failed
-                        | TaskChildState::Cancelled,
-                        first_line,
-                    )) => {
-                        if let (Some((_, label)), Some(first_line)) = (settled, first_line) {
-                            self.broadcast(Update::ChildResult {
-                                task: task.as_str().into(),
-                                label,
-                                first_line,
-                            })?;
-                        }
+                let epoch = self.tasks.coordinator.settled(&task);
+                let outcome = result?;
+                self.settle_child_status(
+                    &task,
+                    outcome.state == TaskChildState::Completed,
+                    outcome.first_line,
+                )?;
+                match outcome.state {
+                    TaskChildState::Completed
+                    | TaskChildState::Failed
+                    | TaskChildState::Cancelled => {
                         if epoch.is_some()
                             && epoch == self.task_parent().ok().map(|parent| parent.epoch)
                         {
@@ -515,11 +556,10 @@ impl Actor {
                                 .await?;
                         }
                     }
-                    Ok(_) => self.broadcast(Update::Failure(format!(
+                    _ => self.broadcast(Update::Failure(format!(
                         "{} Settlement is uncertain. Inspect history tasks.",
                         delegation::label(&task, backend.name())
                     )))?,
-                    Err(error) => return Err(error),
                 }
             }
             Progress::Child(Err(error)) => {
@@ -535,7 +575,7 @@ impl Actor {
                     .await?;
                 return self.broadcast(Update::Failure("Pi did not confirm a child result. Inspect history tasks; results are not replayed.".into()));
             }
-            Progress::RetryChanged => return Ok(()),
+            Progress::RetryChanged => return self.sync_child_retries(),
         }
         self.sync_child_decisions()
     }
@@ -638,6 +678,14 @@ impl Actor {
             self.tasks.coordinator.shutdown().await;
             if !self.tasks.decisions.is_empty() {
                 self.broadcast(Update::ChildDecisions(Vec::new()))?;
+            }
+            for status in std::mem::take(&mut self.tasks.live) {
+                self.broadcast(Update::ChildSettled {
+                    task: status.task,
+                    label: status.label,
+                    succeeded: false,
+                    first_line: None,
+                })?;
             }
             self.tasks = Tasks::default();
             self.lease

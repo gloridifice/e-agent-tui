@@ -1,4 +1,7 @@
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 use crate::{
     backends::pi::{process::PiLaunchOptions, session_worker::PiFactory},
@@ -19,7 +22,7 @@ use e_runtime::{
 };
 use tokio::{
     sync::{mpsc, watch},
-    time::{timeout, Instant},
+    time::timeout,
 };
 
 use super::{truncate, ChildEvent, ChildRetry, NativeLaunch};
@@ -308,12 +311,9 @@ mod tests {
     }
 }
 
-fn settled(reason: Option<&str>, answer: String, timed_out: bool, phase: State) -> Outcome {
+fn settled(reason: Option<&str>, answer: String, phase: State) -> Outcome {
     match reason {
         Some("completed" | "end_turn" | "stop") => Outcome(State::Completed, Some(answer), None),
-        Some("interrupted" | "cancelled" | "aborted") if timed_out => {
-            Outcome::failed("Child exceeded its time limit and was interrupted")
-        }
         Some("interrupted" | "cancelled" | "aborted") if phase == State::Cancelling => {
             Outcome(State::Cancelled, None, None)
         }
@@ -429,8 +429,7 @@ async fn execute(
         return Ok(Outcome::failed("Worker closed before child submission"));
     }
 
-    let mut deadline = Instant::now() + Duration::from_secs(15 * 60);
-    let mut timed_out = false;
+    let mut cancellation_deadline = None;
     let mut dispatched = false;
     let mut brief = Some(brief);
     let mut outcome = None;
@@ -511,13 +510,13 @@ async fn execute(
                     },
                     RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::PromptSettlement { confirmed, .. })) if event.operation == Some(PROMPT) => {
                         return Ok(if confirmed {
-                            settled(outcome.as_deref(), answer, timed_out, *phase)
+                            settled(outcome.as_deref(), answer, *phase)
                         } else {
                             Outcome::uncertain("The native runtime did not confirm child settlement")
                         });
                     }
                     RuntimeEventKind::Agent(AgentEvent::Session(SessionEvent::Status(AgentStatus::Idle))) if pi && pi_run_finished => {
-                        return Ok(settled(outcome.as_deref(), answer, timed_out, *phase));
+                        return Ok(settled(outcome.as_deref(), answer, *phase));
                     }
                     _ => {}
                 }
@@ -531,9 +530,8 @@ async fn execute(
                 continue;
             }
             _ = async { let _ = cancel.wait_for(|value| *value).await; }, if *phase == State::Running => {}
-            _ = tokio::time::sleep_until(deadline) => {
-                if *phase == State::Cancelling { return Ok(Outcome::uncertain("Worker did not confirm child settlement after interruption")); }
-                timed_out = true;
+            _ = e_runtime::wait_for_deadline(cancellation_deadline) => {
+                return Ok(Outcome::uncertain("Worker did not confirm child settlement after interruption"));
             }
         }
         retry.set(false);
@@ -541,7 +539,7 @@ async fn execute(
             .transition_task_child(task.clone(), State::Running, State::Cancelling, None, None)
             .await?;
         *phase = State::Cancelling;
-        deadline = Instant::now() + Duration::from_secs(25);
+        cancellation_deadline = Some(Instant::now() + Duration::from_secs(25));
         if send
             .try_send(CommandEnvelope {
                 operation: INTERRUPT,

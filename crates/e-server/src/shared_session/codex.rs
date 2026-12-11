@@ -79,7 +79,6 @@ impl Plan {
             .with_approval_review()
             .with_shared_steering();
         let mut system_guidance = shared_codex_orchestration_sections();
-        system_guidance.push("In user-facing replies, prefer inline Markdown links for local files and web URLs. Use the exact filename as the label and the file path alone as its destination, without line or column suffixes. Put line/column descriptions outside the link.".into());
         if previous_workspace {
             system_guidance.push("This conversation has switched worktrees. Its current working directory is authoritative. Verify historical file references against the current checkout before acting.".into());
         }

@@ -291,6 +291,7 @@ pub(super) async fn scoped_handoff() {
     ));
     let mut snapshot_parent = false;
     let mut children = None;
+    let mut snapshot_tasks = None;
     for _ in 0..state_events {
         match shared_message(&mut b).await {
             ServerMessage::SnapshotEvent {
@@ -304,12 +305,19 @@ pub(super) async fn scoped_handoff() {
                 snapshot_parent = true;
             }
             ServerMessage::SnapshotChildDecisions { decisions } => children = Some(decisions),
+            ServerMessage::SnapshotChildTasks { tasks } => snapshot_tasks = Some(tasks),
             _ => {}
         }
     }
     assert!(snapshot_parent);
     let children = children.expect("pending child snapshot");
     assert_eq!(children.len(), 2);
+    let snapshot_tasks = snapshot_tasks.expect("missing live child tasks in replacement snapshot");
+    assert_eq!(snapshot_tasks.len(), 2);
+    assert!(snapshot_tasks.iter().all(|entry| !entry.retrying));
+    assert!(children
+        .iter()
+        .all(|child| snapshot_tasks.iter().any(|entry| entry.task == child.task)));
     let mut observer = endpoint.connect().await.unwrap();
     observer
         .send(&ClientMessage::Attach {
@@ -336,19 +344,23 @@ pub(super) async fn scoped_handoff() {
         }
     ));
     let mut next = sequence + 1;
+    let mut replayed_tasks = Vec::new();
     loop {
         let ServerMessage::Update { sequence, update } = shared_message(&mut observer).await else {
             panic!("expected the contiguous replay suffix");
         };
         assert_eq!(sequence, next);
         next += 1;
-        if let Update::ChildDecisions(replayed) = update {
-            if replayed.len() == 2 {
+        match update {
+            Update::ChildTask(entry) => replayed_tasks.push(entry),
+            Update::ChildDecisions(replayed) if replayed.len() == 2 => {
                 assert!(replayed == children);
                 break;
             }
+            _ => {}
         }
     }
+    assert_eq!(replayed_tasks, snapshot_tasks);
     let parent_id = ConversationId::parse(&conversation).unwrap();
     let state = endpoint.state_dir().to_owned();
     let live_task = TaskId::parse(&children[0].task).unwrap();
@@ -559,6 +571,20 @@ pub(super) async fn scoped_handoff() {
         None,
     )
     .await;
+    for (gate, retrying) in [("start-child-retry", true), ("resume-child-retry", false)] {
+        fs::write(cwd.join(gate), "").unwrap();
+        loop {
+            if let ServerMessage::Update {
+                update: Update::ChildTask(entry),
+                ..
+            } = shared_message(&mut b).await
+            {
+                assert_eq!(entry.task, first.task);
+                assert_eq!(entry.retrying, retrying);
+                break;
+            }
+        }
+    }
     request(
         &mut b,
         successor,
@@ -666,12 +692,14 @@ pub(super) async fn scoped_handoff() {
                 panic!("expected a replay or retirement update");
             };
             match update {
-                Update::ChildResult {
+                Update::ChildSettled {
                     task,
                     label,
+                    succeeded,
                     first_line,
                 } => {
-                    assert_eq!(first_line, "child answer");
+                    assert!(succeeded);
+                    assert_eq!(first_line.as_deref(), Some("child answer"));
                     assert!(
                         returned.insert(task, label).is_none(),
                         "duplicate result preview"

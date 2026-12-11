@@ -148,13 +148,37 @@ async fn steering() {
         .await,
         None
     );
+    let mut pending = false;
+    let mut displayed = false;
     loop {
         let msg = next(&mut client).await;
         assert!(
             !matches!(msg, ServerMessage::Update { update: Update::Agent(AgentEvent::Timeline(TimelineEvent::Append(ref record))), .. }
             if matches!(record.fact, TimelineFact::RunFinished))
         );
+        if let ServerMessage::Update {
+            update: Update::Submissions(entries),
+            ..
+        } = &msg
+        {
+            if let Some(entry) = entries.iter().find(|entry| {
+                entry.text == "inside run" && entry.phase == SubmissionPhase::Dispatched
+            }) {
+                if !pending {
+                    assert!(
+                        entry.display.is_none(),
+                        "unconsumed steering left the ASAP strip"
+                    );
+                    assert_eq!(entry.delivery, PromptDelivery::Asap);
+                    pending = true;
+                    fs::write(cwd.join("consume-steering"), []).unwrap();
+                } else {
+                    displayed |= entry.display.is_some();
+                }
+            }
+        }
         if echo(msg, "inside run") {
+            assert!(displayed, "consumed steering did not enter the transcript");
             break;
         }
     }
@@ -169,15 +193,33 @@ async fn steering() {
         .await,
         None
     );
+    let mut deferred = false;
     let mut original_settled = false;
     loop {
         let msg = next(&mut client).await;
+        if let ServerMessage::Update {
+            update: Update::Submissions(entries),
+            ..
+        } = &msg
+        {
+            if let Some(entry) = entries
+                .iter()
+                .find(|entry| entry.text == "next run" && entry.phase == SubmissionPhase::Waiting)
+            {
+                assert!(
+                    entry.display.is_none(),
+                    "deferred steering left the ASAP strip"
+                );
+                deferred = true;
+            }
+        }
         original_settled |= matches!(msg, ServerMessage::Update { update: Update::Agent(AgentEvent::Timeline(TimelineEvent::Append(ref record))), .. }
             if matches!(record.fact, TimelineFact::RunFinished));
         if echo(msg, "next run") {
             break;
         }
     }
+    assert!(deferred, "declined steering did not return to waiting");
     assert!(
         original_settled,
         "a declined steer must wait for the enclosing run to settle"
@@ -1172,6 +1214,7 @@ fn native_fixture(args: &[String]) {
                         );
                         reply(json!({"disposition":"handled"}));
                         if text == "inside run" {
+                            wait_for_file("consume-steering");
                             emit(
                                 json!({"type":"message_end","message":{"role":"custom","customType":"pie-shared-steer","details":{"id":id},"content":text}}),
                             );

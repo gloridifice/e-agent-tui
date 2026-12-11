@@ -89,6 +89,8 @@ async fn main() {
         shared_mcp::run().await;
     } else if mode.as_deref() == Some("shared-steering") {
         steering_test().await;
+    } else if mode.as_deref() == Some("shared-children") {
+        shared_children::scoped_handoff().await;
     } else {
         shared_shell::controller_hold().await;
         if mode.as_deref() == Some("shared-shell") {
@@ -1641,6 +1643,18 @@ fn server() {
                     json!([decision_scope])
                 );
                 mark(&format!("question-{decision_scope}"));
+                if decision_scope == "first" {
+                    wait_for_gate("start-child-retry");
+                    notify(
+                        "error",
+                        json!({"threadId":thread,"turnId":"turn","willRetry":true,"error":{"message":"transient fixture error"}}),
+                    );
+                    wait_for_gate("resume-child-retry");
+                    notify(
+                        "item/agentMessage/delta",
+                        json!({"threadId":thread,"turnId":"turn","itemId":"agent","delta":"child answer"}),
+                    );
+                }
                 wait_for_gate("finish-children");
                 notify(
                     "item/completed",

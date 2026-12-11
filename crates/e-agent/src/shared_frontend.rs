@@ -14,9 +14,9 @@ use e_runtime::{
     mcp::{McpEvent, McpRequest},
     prompt_queue::{PendingPrompt, PromptDelivery, SharedQueueRow},
     shared_session::{
-        cancellable_submission, Action, AttachMode, AttachTarget, ChildDecision, ClientMessage,
-        Control, Cursor, HistoryEntry, HistoryFact, Route, ServerMessage, Submission,
-        SubmissionPhase, SubmissionProgress, Update,
+        cancellable_submission, Action, AttachMode, AttachTarget, ChildDecision, ChildTaskStatus,
+        ClientMessage, Control, Cursor, HistoryEntry, HistoryFact, Route, ServerMessage,
+        Submission, SubmissionPhase, SubmissionProgress, Update,
     },
     AgentEvent, BackendId, Binding, PromptInput,
 };
@@ -260,6 +260,7 @@ struct Attachment {
     page: Option<HistoryPage>,
     events: Vec<AgentEvent>,
     children: Vec<ChildDecision>,
+    child_tasks: Vec<ChildTaskStatus>,
     submissions: Vec<Submission>,
 }
 
@@ -305,6 +306,7 @@ async fn attach_timed(
         };
         let mut events = Vec::new();
         let mut children = None;
+        let mut child_tasks = None;
         let mut submissions = None;
         let page = if matches!(mode, AttachMode::Resume) {
             None
@@ -336,6 +338,9 @@ async fn attach_timed(
                         {
                             children = Some(decisions)
                         }
+                        ServerMessage::SnapshotChildTasks { tasks } if child_tasks.is_none() => {
+                            child_tasks = Some(tasks);
+                        }
                         ServerMessage::SnapshotSubmissions { entries } if submissions.is_none() => {
                             submissions = Some(entries);
                         }
@@ -362,6 +367,7 @@ async fn attach_timed(
             page,
             events,
             children: children.unwrap_or_default(),
+            child_tasks: child_tasks.unwrap_or_default(),
             submissions: submissions.unwrap_or_default(),
         })
     })
@@ -490,6 +496,7 @@ async fn new_client(
         page,
         events,
         children,
+        child_tasks,
         submissions,
         ..
     } = attached;
@@ -560,16 +567,26 @@ async fn new_client(
             client.error(format!("Could not restore the private draft: {error}"));
         }
     }
-    client.state.lock().unwrap().interaction.input = input;
-    client
-        .children
-        .replace(children, &mut client.state.lock().unwrap());
+    {
+        let mut state = client.state.lock().unwrap();
+        state.interaction.input = input;
+        client.children.replace(children, &mut state);
+        project_child_tasks(&mut state, child_tasks);
+    }
     client.notice(format!(
         "Shared {} session {conversation} · {} · F12: take control",
         backend.name(),
         role(control)
     ));
     Ok((client, reader))
+}
+
+fn project_child_tasks(state: &mut RuntimeState, tasks: impl IntoIterator<Item = ChildTaskStatus>) {
+    let now = Instant::now();
+    for task in tasks {
+        state.session.start_app_task(task.task.clone(), task.label);
+        state.set_app_task_retrying(&task.task, task.retrying, now);
+    }
 }
 
 async fn receive_initial(reader: &mut Reader) -> anyhow::Result<ServerMessage> {
@@ -1054,6 +1071,7 @@ impl Client {
             page,
             events,
             children,
+            child_tasks,
             submissions,
             ..
         } = attached;
@@ -1099,6 +1117,7 @@ impl Client {
             state.history_page = history_view;
             self.children = ChildDecisions::default();
             self.children.replace(children, &mut state);
+            project_child_tasks(&mut state, child_tasks);
         } else {
             anyhow::ensure!(
                 stream == self.stream && sequence == self.sequence,
@@ -1466,6 +1485,7 @@ impl Client {
             ServerMessage::Attached { .. }
             | ServerMessage::SnapshotEvent { .. }
             | ServerMessage::SnapshotChildDecisions { .. }
+            | ServerMessage::SnapshotChildTasks { .. }
             | ServerMessage::SnapshotSubmissions { .. } => {
                 bail!("Unexpected shared session attachment state")
             }
@@ -1580,15 +1600,27 @@ impl Client {
                         self.children
                             .replace(decisions, &mut self.state.lock().unwrap());
                     }
-                    Update::ChildResult {
+                    Update::ChildTask(task) => {
+                        project_child_tasks(&mut self.state.lock().unwrap(), [task]);
+                    }
+                    Update::ChildSettled {
                         task,
                         label,
+                        succeeded,
                         first_line,
                     } => {
-                        self.state
-                            .lock()
-                            .unwrap()
-                            .push_task_return(&task, label, 0, first_line);
+                        let mut state = self.state.lock().unwrap();
+                        let slot = state
+                            .session
+                            .settle_app_task(&task, succeeded, Instant::now());
+                        if let (true, Some(first_line)) = (succeeded, first_line) {
+                            state.push_task_return(
+                                &task,
+                                label,
+                                slot.unwrap_or_default(),
+                                first_line,
+                            );
+                        }
                     }
                     Update::Submissions(entries) => self.install_submissions(entries),
                     Update::SubmissionEcho { .. } => {}

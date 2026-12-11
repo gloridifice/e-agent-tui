@@ -304,6 +304,9 @@ pub enum ServerMessage {
     SnapshotChildDecisions {
         decisions: Vec<ChildDecision>,
     },
+    SnapshotChildTasks {
+        tasks: Vec<ChildTaskStatus>,
+    },
     SnapshotSubmissions {
         entries: Vec<Submission>,
     },
@@ -346,6 +349,14 @@ pub struct Control {
     pub controller: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChildTaskStatus {
+    pub task: String,
+    pub label: String,
+    pub retrying: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Update {
@@ -359,10 +370,12 @@ pub enum Update {
         record: crate::agent::TimelineRecord,
     },
     ChildDecisions(Vec<ChildDecision>),
-    ChildResult {
+    ChildTask(ChildTaskStatus),
+    ChildSettled {
         task: String,
         label: String,
-        first_line: String,
+        succeeded: bool,
+        first_line: Option<String>,
     },
     Submissions(Vec<Submission>),
     Notice(String),

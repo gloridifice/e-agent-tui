@@ -29,8 +29,12 @@ use crate::display::{
     TranscriptBlock, TranscriptFormat,
 };
 use crate::projection::{
-    assistant::AssistantMutation, command::CommandProjection, is_surface_node,
-    lifecycle::LifecycleProjection, tool::ToolMutation, workflow::WorkflowProjection,
+    assistant::{self, AssistantMutation},
+    command::CommandProjection,
+    is_surface_node,
+    lifecycle::LifecycleProjection,
+    tool::ToolMutation,
+    workflow::WorkflowProjection,
     AccessoryStateEffect, ActivityMutation, EventProjector, PageStateEffect,
     PendingActivityEnrichment, PendingActivityResult, PendingToolResult, ProjectionEffect,
 };
@@ -64,7 +68,20 @@ pub enum AppTaskAction {
 }
 
 pub enum LocalTranscriptEntry {
-    Timeline(Box<TimelineRecord>),
+    User {
+        sequence: u64,
+        text: String,
+    },
+    Assistant {
+        sequence: u64,
+        text: String,
+    },
+    Tool {
+        sequence: u64,
+        label: String,
+        summary: String,
+        state: ActivityState,
+    },
     CenteredNotice(String),
 }
 
@@ -407,7 +424,29 @@ impl RuntimeState {
 
     fn apply_local_transcript_entry(&mut self, entry: &LocalTranscriptEntry) {
         match entry {
-            LocalTranscriptEntry::Timeline(record) => self.apply_host_event(record),
+            LocalTranscriptEntry::User { sequence, text } => {
+                let id = DisplayId::correlated("local-history", &sequence.to_string());
+                let mut card = assistant::user_card(id, text, self.config.user_input_padding);
+                card.unit = Some(self.allocate_copy_unit(text));
+                self.insert_transcript_item(DisplayItem::Card(card), None, None);
+            }
+            LocalTranscriptEntry::Assistant { sequence, text } => {
+                let id =
+                    DisplayId::correlated("assistant-answer", &format!("local-history:{sequence}"));
+                self.upsert_answer_store(None, assistant::answer_block(id, text, false));
+            }
+            LocalTranscriptEntry::Tool {
+                sequence,
+                label,
+                summary,
+                state,
+            } => {
+                let id = DisplayId::correlated("local-history", &sequence.to_string());
+                let mut row = ActivityRow::tool(id, label.clone());
+                row.summary = summary.clone();
+                row.state = *state;
+                self.upsert_activity(row);
+            }
             LocalTranscriptEntry::CenteredNotice(text) => self.push_centered_notice(text.clone()),
         }
     }

@@ -63,16 +63,7 @@ pub fn project_with_language(
                 matches!(event.surface, Some(SurfaceOperation::Replace { .. }))
                     && matches!(source.producer.as_deref(), Some("compact" | "compaction"));
             let item = if source_kind.as_deref() == Some("user") && attachments.is_empty() {
-                DisplayItem::Card(ContentCard {
-                    id: id("user"),
-                    unit: None,
-                    header: None,
-                    content: text.clone(),
-                    role: CardRole::User,
-                    tone: DisplayTone::Normal,
-                    horizontal_padding,
-                    copy_source: text.clone(),
-                })
+                DisplayItem::Card(user_card(id("user"), text, horizontal_padding))
             } else if is_compaction_checkpoint {
                 DisplayItem::Card(ContentCard {
                     id: id("compaction-summary"),
@@ -156,7 +147,9 @@ pub fn project_with_language(
             }
             if !text.is_empty() {
                 mutations.push(AssistantMutation::UpsertAnswer(answer_block(
-                    *turn, *step, text, true,
+                    answer_id(*turn, *step),
+                    text,
+                    true,
                 )));
             }
             Some(mutations)
@@ -176,7 +169,9 @@ pub fn project_with_language(
             }
             if !text.is_empty() {
                 mutations.push(AssistantMutation::UpsertAnswer(answer_block(
-                    *turn, *step, text, false,
+                    answer_id(*turn, *step),
+                    text,
+                    false,
                 )));
             }
             Some(mutations)
@@ -206,14 +201,26 @@ fn reasoning_block(
     }
 }
 
-fn answer_block(
-    turn: Option<u64>,
-    step: Option<u64>,
-    text: &str,
-    streaming: bool,
-) -> TranscriptBlock {
+pub(crate) fn user_card(id: DisplayId, text: &str, horizontal_padding: usize) -> ContentCard {
+    ContentCard {
+        id,
+        unit: None,
+        header: None,
+        content: text.to_owned(),
+        role: CardRole::User,
+        tone: DisplayTone::Normal,
+        horizontal_padding,
+        copy_source: text.to_owned(),
+    }
+}
+
+fn answer_id(turn: Option<u64>, step: Option<u64>) -> DisplayId {
+    DisplayId::correlated("assistant-answer", &correlation(turn, step))
+}
+
+pub(crate) fn answer_block(id: DisplayId, text: &str, streaming: bool) -> TranscriptBlock {
     TranscriptBlock {
-        id: DisplayId::correlated("assistant-answer", &correlation(turn, step)),
+        id,
         unit: None,
         content: text.to_owned(),
         format: TranscriptFormat::Markdown,

@@ -302,7 +302,8 @@ impl RuntimeState {
                     self.upsert_reasoning_store(block, turn, live && !self.replaying);
                 }
                 AssistantMutation::UpsertAnswer(block) => {
-                    self.upsert_answer_store(event, block);
+                    let surface_seq = event.sequence.filter(|_| is_surface_node(&event.fact));
+                    self.upsert_answer_store(surface_seq, block);
                 }
             }
         }
@@ -512,7 +513,7 @@ impl RuntimeState {
 
     pub(super) fn upsert_answer_store(
         &mut self,
-        event: &TimelineRecord,
+        surface_seq: Option<u64>,
         incoming: TranscriptBlock,
     ) {
         let id = incoming.id.clone();
@@ -533,7 +534,6 @@ impl RuntimeState {
         if existed {
             self.transcript.touch(&id);
         } else {
-            let surface_seq = event.sequence.filter(|_| is_surface_node(&event.fact));
             self.insert_transcript_item(DisplayItem::Block(incoming.clone()), surface_seq, None);
         }
         if !self.replaying {

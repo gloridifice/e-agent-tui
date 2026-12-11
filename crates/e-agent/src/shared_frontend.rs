@@ -9,7 +9,7 @@ use anyhow::{bail, Context};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use e_agent::storage::{resolve_state_root, ConversationId, Store, TaskId};
 use e_runtime::{
-    agent::{InteractionEvent, ModelSelection, TimelineEvent, TimelineFact, TimelineRecord},
+    agent::{InteractionEvent, ModelSelection, TimelineEvent},
     local_ipc::{Endpoint, Reader, Writer},
     mcp::{McpEvent, McpRequest},
     prompt_queue::{PendingPrompt, PromptDelivery, SharedQueueRow},
@@ -21,6 +21,7 @@ use e_runtime::{
     AgentEvent, BackendId, Binding, PromptInput,
 };
 use e_tui::{
+    display::ActivityState,
     input::InputState,
     key_mapping::Action as KeyAction,
     model_picker::{ModelRouteIntent, ModelRouteTarget},
@@ -72,6 +73,81 @@ fn queue_acknowledgment_preserves_a_newer_composer() {
     pending.prompt = Some(PromptInput::text("new draft\nsecond line"));
     pending.acknowledge_prompt(&mut interaction);
     assert!(interaction.input.buf.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn saved_history_retains_message_cards_and_settled_tool_rows() {
+    use e_tui::display::{CardRole, DisplayItem, TranscriptFormat};
+
+    let mut state = RuntimeState::default();
+    let long_prompt = "**prompt** ".repeat(30);
+    let mut prepend = |first, facts: Vec<_>| {
+        let page = facts
+            .into_iter()
+            .enumerate()
+            .map(|(offset, fact)| {
+                history_entry(HistoryEntry {
+                    sequence: first + offset as u64,
+                    fact,
+                })
+            })
+            .collect::<Vec<_>>();
+        state.prepend_local_transcript(&page);
+    };
+    prepend(
+        5,
+        vec![
+            HistoryFact::User("new prompt".into()),
+            HistoryFact::Tool {
+                tool: "File".into(),
+                summary: "src/lib.rs · Completed".into(),
+            },
+            HistoryFact::Assistant("**new answer**".into()),
+            HistoryFact::Notice("pi -> codex".into()),
+        ],
+    );
+    prepend(
+        1,
+        vec![
+            HistoryFact::User(long_prompt.clone()),
+            HistoryFact::Tool {
+                tool: "Command".into(),
+                summary: "cargo check · Failed".into(),
+            },
+            HistoryFact::Tool {
+                tool: "native tool".into(),
+                summary: "Cancelled".into(),
+            },
+            HistoryFact::Assistant("**older answer**".into()),
+        ],
+    );
+    let items = state
+        .transcript
+        .nodes()
+        .iter()
+        .map(|node| &node.item)
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(items.as_slice(), [
+            DisplayItem::Card(old_user), DisplayItem::Activity(failed), DisplayItem::Activity(cancelled),
+            DisplayItem::Block(old_answer), DisplayItem::Card(new_user), DisplayItem::Activity(success),
+            DisplayItem::Block(new_answer), DisplayItem::Block(notice),
+        ] if old_user.role == CardRole::User && old_user.content == long_prompt && old_user.copy_source == long_prompt
+            && new_user.role == CardRole::User && new_user.content == "new prompt"
+            && failed.state == ActivityState::Failure && failed.label == "Command" && failed.summary.contains("cargo check")
+            && cancelled.state == ActivityState::Cancelled
+            && success.state == ActivityState::Success && success.label == "File" && success.summary.contains("src/lib.rs")
+            && old_answer.format == TranscriptFormat::Markdown && old_answer.content == "**older answer**"
+            && new_answer.format == TranscriptFormat::Markdown && new_answer.content == "**new answer**"
+            && notice.format == TranscriptFormat::CenteredNotice && notice.content == "pi -> codex"
+        ),
+        "unexpected restored transcript: {items:?}"
+    );
+    assert_eq!(
+        state.latest_completed_assistant_markdown(),
+        Some("**new answer**")
+    );
 }
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -2214,32 +2290,26 @@ impl AgentRequestPort for Client {
 }
 
 fn history_entry(entry: HistoryEntry) -> LocalTranscriptEntry {
-    let fact = match entry.fact {
-        HistoryFact::User(text) => TimelineFact::UserMessage {
-            text,
-            source_kind: None,
-            content: Vec::new(),
-            source: Default::default(),
-        },
-        HistoryFact::Assistant(text) => TimelineFact::AssistantMessage {
-            text,
-            reasoning: String::new(),
-            content: Vec::new(),
-            turn: None,
-            step: None,
-            usage: None,
-        },
+    let HistoryEntry { sequence, fact } = entry;
+    match fact {
+        HistoryFact::User(text) => LocalTranscriptEntry::User { sequence, text },
+        HistoryFact::Assistant(text) => LocalTranscriptEntry::Assistant { sequence, text },
         HistoryFact::Tool { tool, summary } => {
-            return LocalTranscriptEntry::CenteredNotice(format!("{tool}: {summary}"))
+            let outcome = summary
+                .rsplit_once(" · ")
+                .map_or(summary.as_str(), |(_, outcome)| outcome);
+            let state = match outcome {
+                "Failed" => ActivityState::Failure,
+                "Cancelled" => ActivityState::Cancelled,
+                _ => ActivityState::Success,
+            };
+            LocalTranscriptEntry::Tool {
+                sequence,
+                label: tool,
+                summary,
+                state,
+            }
         }
-        HistoryFact::Notice(text) => return LocalTranscriptEntry::CenteredNotice(text),
-    };
-    LocalTranscriptEntry::Timeline(Box::new(TimelineRecord {
-        // Storage cursor and native surface ownership are different sequence domains.
-        sequence: None,
-        time_ms: None,
-        surface: None,
-        source_sequences: Vec::new(),
-        fact,
-    }))
+        HistoryFact::Notice(text) => LocalTranscriptEntry::CenteredNotice(text),
+    }
 }

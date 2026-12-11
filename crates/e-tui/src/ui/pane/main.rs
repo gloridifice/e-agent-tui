@@ -144,14 +144,7 @@ fn render_main_pane_with_cursor(
             accessories::render_todo(frame, chunks[4], &state.todos, theme, state.config.language);
         }
         if queue_visible > 0 {
-            accessories::render_queue(
-                frame,
-                chunks[5],
-                queue,
-                queue_visible,
-                theme,
-                state.config.language,
-            );
+            accessories::render_queue(frame, chunks[5], queue, queue_visible, theme, &state.config);
         }
         let cursor_anchor = if let Some(page) = input_page.as_mut() {
             region::input_page::render(frame, chunks[6], page, &state.config, theme)
@@ -260,7 +253,7 @@ fn render_main_pane_with_cursor(
             queue,
             queue_visible,
             theme,
-            state.config.language,
+            &state.config,
         );
         y = y.saturating_add(queue_visible as u16);
     }

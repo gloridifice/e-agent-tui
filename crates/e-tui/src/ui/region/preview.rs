@@ -98,14 +98,7 @@ pub fn render(
                                 PreviewRef::Deferred { key, .. } => key.0.strip_prefix("file:"),
                                 PreviewRef::Inline { .. } => None,
                             });
-                    selected_content_layout(
-                        content,
-                        file_path,
-                        theme,
-                        inner_width,
-                        config.language,
-                        &syntax,
-                    )
+                    selected_content_layout(content, file_path, theme, inner_width, config, &syntax)
                 };
                 preview.store_row_metadata(layout.copy_rows, layout.math_images);
                 preview.store_preview_layout(layout_key, layout.layout.clone());
@@ -324,7 +317,7 @@ fn selected_content_layout(
     file_path: Option<&str>,
     theme: &Theme,
     width: usize,
-    language: crate::Language,
+    config: &Config,
     requests: &SyntaxRequests,
 ) -> ContentLayout {
     let rows = match (content, file_path) {
@@ -335,7 +328,14 @@ fn selected_content_layout(
             _,
         ) => {
             return layout_content_rows(
-                weak_markdown_layout(source, theme, width, language, Some(requests)),
+                weak_markdown_layout(
+                    source,
+                    theme,
+                    width,
+                    config.language,
+                    config.images_enabled(),
+                    Some(requests),
+                ),
                 width,
             );
         }
@@ -346,7 +346,7 @@ fn selected_content_layout(
             let lines = source.lines().collect::<Vec<_>>();
             syntax::highlight_code(&lines, SyntaxHint::Path(path), &theme.code, Some(requests))
         }
-        _ => return content_layout(content, theme, width, language),
+        _ => return content_layout(content, theme, width, config.language),
     };
     layout_content_rows(rows.into_iter().map(Into::into), width)
 }
@@ -366,7 +366,7 @@ fn content_layout(
         PreviewContent::Markdown(source)
         | PreviewContent::Reasoning(source)
         | PreviewContent::MutedMarkdown(source) => {
-            weak_markdown_layout(source, theme, width, language, None)
+            weak_markdown_layout(source, theme, width, language, false, None)
         }
         _ => content_lines(content, theme, width, language)
             .into_iter()
@@ -594,7 +594,7 @@ fn weak_markdown_lines(
     width: usize,
     language: crate::Language,
 ) -> Vec<Line<'static>> {
-    weak_markdown_layout(source, theme, width, language, None)
+    weak_markdown_layout(source, theme, width, language, false, None)
         .into_iter()
         .map(|row| row.line)
         .collect()
@@ -605,6 +605,7 @@ fn weak_markdown_layout(
     theme: &Theme,
     width: usize,
     language: crate::Language,
+    show_images: bool,
     requests: Option<&SyntaxRequests>,
 ) -> Vec<LayoutLine> {
     let mut next_unit = 0u64;
@@ -614,6 +615,7 @@ fn weak_markdown_layout(
         mermaid_enabled: false,
         markdown_strength: MarkdownStrength::Weak,
         content_width: Some(width),
+        show_images,
         ..Default::default()
     };
     render_markdown_with_syntax(

@@ -19,14 +19,14 @@ impl RuntimeState {
         use crate::display::{CardRole, ContentCard, DisplayId, DisplayTone};
         let id = DisplayId::correlated("submission", &self.next_local_display_id.to_string());
         self.next_local_display_id = self.next_local_display_id.wrapping_add(1);
+        let displayed = prompt.display_text_in(self.config.language, self.config.images_enabled());
         ContentCard {
             id,
             unit: None,
             header: None,
             content: prompt
                 .skill_name()
-                .map(str::to_owned)
-                .unwrap_or_else(|| prompt.display_text_in(self.config.language)),
+                .map_or_else(|| displayed.clone(), str::to_owned),
             role: if prompt.skill_name().is_some() {
                 CardRole::Skill
             } else if prompt.has_images() {
@@ -36,7 +36,7 @@ impl RuntimeState {
             },
             tone: DisplayTone::Normal,
             horizontal_padding: self.config.user_input_padding,
-            copy_source: prompt.display_text_in(self.config.language),
+            copy_source: displayed,
         }
     }
 
@@ -288,6 +288,7 @@ impl RuntimeState {
                         event,
                         self.config.user_input_padding,
                         self.config.language,
+                        self.config.images_enabled(),
                     ) {
                         self.reduce_assistant_event(event, mutations);
                     } else if let Some(mutation) = self.project_tool_family(event) {

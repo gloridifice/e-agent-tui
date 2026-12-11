@@ -758,7 +758,10 @@ impl Client {
         config: Config,
         themes: Vec<ThemeFile>,
     ) -> Self {
-        let config = config.for_backend(backend.name());
+        let images_enabled = config.images_enabled();
+        let config = config
+            .for_backend(backend.name())
+            .with_startup_image_display(images_enabled);
         let theme = config.theme();
         let mut state = RuntimeState::default();
         state.application_conversation = true;
@@ -1806,7 +1809,9 @@ impl Client {
             for result in execution.completed {
                 match result {
                     EffectResult::ConfigReloaded { config, themes } => {
-                        let config = config.for_backend(self.backend.name());
+                        let config = config
+                            .for_backend(self.backend.name())
+                            .with_startup_image_display(self.config.images_enabled());
                         let state = Arc::clone(&self.state);
                         let mut interaction =
                             std::mem::take(&mut state.lock().unwrap().interaction);

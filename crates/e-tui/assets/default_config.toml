@@ -31,6 +31,8 @@ history_limit = 1000
 show_model_in_status = true
 show_tool_duration = true
 show_tips = true
+# Experimental terminal image display. Changes take effect after restarting e.
+show_images = false
 read_merge = true
 # Thinking content display: compact | lines | full.
 thinking_display = "compact"

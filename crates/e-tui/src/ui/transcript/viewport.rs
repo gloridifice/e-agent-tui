@@ -51,7 +51,9 @@ pub(super) fn render_transcript_impl(
         };
         let mut display: Vec<_> = cards
             .into_iter()
-            .flat_map(|card| display_item_lines(&DisplayItem::Card(card), state, width))
+            .map(DisplayItem::Card)
+            .filter(|item| !hidden_image_content(item, state))
+            .flat_map(|item| display_item_lines(&item, state, width))
             .collect();
         if let Some(notice) = &draft.notice {
             display

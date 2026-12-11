@@ -14,23 +14,24 @@ use crate::{
 pub use e_runtime::action::*;
 
 pub(crate) trait PromptDisplay {
-    fn display_text_in(&self, language: Language) -> String;
+    fn display_text_in(&self, language: Language, show_images: bool) -> String;
 }
 
 impl PromptDisplay for PromptInput {
-    fn display_text_in(&self, language: Language) -> String {
+    fn display_text_in(&self, language: Language, show_images: bool) -> String {
         self.parts
             .iter()
-            .map(|part| match part {
-                PromptPart::Text(text) => text.clone(),
-                PromptPart::Image(image) => tr_args(
+            .filter_map(|part| match part {
+                PromptPart::Text(text) => Some(text.clone()),
+                PromptPart::Image(image) if show_images => Some(tr_args(
                     language,
                     "composer.image",
                     &[(
                         "name",
                         image.name.as_deref().unwrap_or("clipboard.png").to_owned(),
                     )],
-                ),
+                )),
+                PromptPart::Image(_) => None,
             })
             .collect()
     }

@@ -1030,9 +1030,11 @@ pub(super) async fn run(
         ProductionTerminalEvents::new(),
     );
     phases.mark("terminal setup");
-    terminal.negotiate_graphics(&mut events, false).await;
+    if main.0.config.images_enabled() {
+        terminal.negotiate_graphics(&mut events, false).await;
+        terminal.enable_transcript_images(crate::transcript_images::load);
+    }
     phases.mark("terminal graphics negotiation");
-    terminal.enable_transcript_images(crate::transcript_images::load);
     e_tui::syntax::warm_up();
     phases.mark("syntax warm-up");
     let mut workspace = Workspace {

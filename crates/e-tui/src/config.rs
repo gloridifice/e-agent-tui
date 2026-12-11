@@ -402,6 +402,9 @@ pub struct Config {
     pub show_model_in_status: bool,
     pub show_tool_duration: bool,
     pub show_tips: bool,
+    pub show_images: bool,
+    #[serde(skip)]
+    pub startup_image_display: Option<bool>,
     pub read_merge: bool,
     /// How reasoning content is shown: `compact` (default), `lines`, or `full`.
     pub thinking_display: String,
@@ -464,6 +467,15 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn images_enabled(&self) -> bool {
+        self.startup_image_display.unwrap_or(self.show_images)
+    }
+
+    pub fn with_startup_image_display(mut self, enabled: bool) -> Self {
+        self.startup_image_display = Some(enabled);
+        self
+    }
+
     fn backend_marks(
         &self,
         agent: e_runtime::BackendId,

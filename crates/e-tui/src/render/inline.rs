@@ -42,6 +42,10 @@ pub(super) struct InlineBuilder<'a> {
     stack: Vec<Style>,
     /// Pending link/image: (url, span index on the current line at start).
     pending: Option<(String, usize)>,
+    image_depth: usize,
+    hidden_image_row: bool,
+    hidden_image_in_link: bool,
+    hid_image: bool,
 }
 
 struct ActiveLink {
@@ -67,10 +71,31 @@ impl<'a> InlineBuilder<'a> {
             style: base,
             stack: Vec::new(),
             pending: None,
+            image_depth: 0,
+            hidden_image_row: false,
+            hidden_image_in_link: false,
+            hid_image: false,
         }
     }
 
     pub(super) fn push_event(&mut self, event: &Event, source: &str) {
+        if !self.options.show_images {
+            match event {
+                Event::Start(Tag::Image { .. }) => {
+                    self.image_depth += 1;
+                    self.hid_image = true;
+                    self.hidden_image_row = true;
+                    self.hidden_image_in_link |= self.pending.is_some();
+                    return;
+                }
+                Event::End(TagEnd::Image) if self.image_depth > 0 => {
+                    self.image_depth -= 1;
+                    return;
+                }
+                _ if self.image_depth > 0 => return,
+                _ => {}
+            }
+        }
         match event {
             Event::Text(text) => self.push_text(text),
             Event::InlineMath(formula) => {
@@ -175,6 +200,7 @@ impl<'a> InlineBuilder<'a> {
                         return;
                     }
                 }
+                let hidden_image = std::mem::take(&mut self.hidden_image_in_link);
                 if let Some((url, start_idx)) = self.pending.take() {
                     if !url.is_empty() {
                         let spans = &self.lines.last().unwrap().line.spans;
@@ -182,7 +208,7 @@ impl<'a> InlineBuilder<'a> {
                             .iter()
                             .map(|s| s.content.as_ref())
                             .collect();
-                        if text != url {
+                        if text != url && !(hidden_image && text.trim().is_empty()) {
                             let url_style = self.theme.markdown.link_url.style();
                             let line = &mut self.lines.last_mut().unwrap().line;
                             line.push_span(Span::styled(" ", self.base));
@@ -264,7 +290,18 @@ impl<'a> InlineBuilder<'a> {
     /// Start a new logical row (hard break, or a loose list item's next
     /// paragraph).
     pub(super) fn break_line(&mut self) {
-        self.lines.push(Line::default().into());
+        if std::mem::take(&mut self.hidden_image_row)
+            && self.lines.last().is_some_and(|row| {
+                row.line
+                    .spans
+                    .iter()
+                    .all(|span| span.style.bg.is_none() && span.content.trim().is_empty())
+            })
+        {
+            *self.lines.last_mut().unwrap() = Line::default().into();
+        } else {
+            self.lines.push(Line::default().into());
+        }
     }
 
     fn span_count(&self) -> usize {
@@ -303,7 +340,7 @@ impl<'a> InlineBuilder<'a> {
 
     pub(super) fn finish(mut self) -> Vec<LayoutLine> {
         let lines = self.take_lines();
-        if lines.is_empty() {
+        if lines.is_empty() && !self.hid_image {
             vec![Line::default().into()]
         } else {
             lines

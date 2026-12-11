@@ -94,8 +94,9 @@ pub(super) fn render_queue(
     queue: &[PendingPrompt],
     visible: usize,
     theme: &Theme,
-    language: Language,
+    config: &crate::Config,
 ) {
+    let language = config.language;
     frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
     let truncated = queue.len() > visible;
     let shown = visible.saturating_sub(usize::from(truncated));
@@ -114,7 +115,7 @@ pub(super) fn render_queue(
             };
             let preview: String = item
                 .prompt
-                .display_text_in(language)
+                .display_text_in(language, config.images_enabled())
                 .chars()
                 .map(|ch| {
                     if ch.is_whitespace() || ch.is_control() {
@@ -482,7 +483,7 @@ mod tests {
                 )],
                 1,
                 theme,
-                Language::English,
+                &crate::Config::default(),
             );
         });
         assert_last_column_blank(&queue, 0, width);
@@ -574,7 +575,7 @@ mod tests {
             PendingPrompt::new("d".into(), PromptDelivery::AfterTurn),
         ];
         let rows = strip_rows(20, 4, |frame, area, theme| {
-            render_queue(frame, area, &queue, 4, theme, Language::English);
+            render_queue(frame, area, &queue, 4, theme, &crate::Config::default());
         });
         assert!(rows[0].contains("⌁ a"));
         assert!(rows[1].contains("⌁ c"));
@@ -596,7 +597,7 @@ mod tests {
             row(PromptDelivery::AfterTurn, None),
         ];
         let rows = strip_rows(17, 3, |frame, area, theme| {
-            render_queue(frame, area, &queue, 3, theme, Language::English);
+            render_queue(frame, area, &queue, 3, theme, &crate::Config::default());
         });
         assert!(rows[0].starts_with("  ○ ↱ pi long"), "{:?}", rows[0]);
         assert!(rows[1].starts_with("  ⌁ ↱ codex"), "{:?}", rows[1]);
@@ -610,7 +611,14 @@ mod tests {
         queue.update_remote(vec!["first\nsecond\tthird".into()]);
         queue.push("waiting".into(), PromptDelivery::AfterTurn);
         let rows = strip_rows(40, 2, |frame, area, theme| {
-            render_queue(frame, area, queue.entries(), 2, theme, Language::English);
+            render_queue(
+                frame,
+                area,
+                queue.entries(),
+                2,
+                theme,
+                &crate::Config::default(),
+            );
         });
         assert!(rows[0].contains("⌁ first second third"));
         assert!(rows[1].contains("○ waiting"));
@@ -631,7 +639,7 @@ mod tests {
                 ],
                 1,
                 theme,
-                Language::English,
+                &crate::Config::default(),
             );
         });
         assert_last_column_blank(&queue, 0, width);

@@ -966,12 +966,34 @@ fn is_hidden_item(item: &DisplayItem, state: &TuiApp) -> bool {
     if state.session.new_conversation.is_some() && !state.shell.draft_ids.contains(item.id()) {
         return true;
     }
-    matches!(
-        item,
-        DisplayItem::Block(block)
-            if block.format == TranscriptFormat::Reasoning
-                && !state.config.thinking_display_mode().shows_reasoning()
-    )
+    match item {
+        DisplayItem::Block(block) if block.format == TranscriptFormat::Reasoning => {
+            !state.config.thinking_display_mode().shows_reasoning()
+        }
+        _ => hidden_image_content(item, state),
+    }
+}
+
+fn hidden_image_content(item: &DisplayItem, state: &TuiApp) -> bool {
+    if state.config.images_enabled() {
+        return false;
+    }
+    match item {
+        DisplayItem::Block(block) if block.format == TranscriptFormat::Markdown => state
+            .render
+            .markdown_layout
+            .lines(&block.id)
+            .is_some_and(<[_]>::is_empty),
+        DisplayItem::Card(card) if matches!(card.role, CardRole::User | CardRole::Attachment) => {
+            card.header.is_none()
+                && state
+                    .render
+                    .markdown_layout
+                    .lines(&card.id)
+                    .is_some_and(<[_]>::is_empty)
+        }
+        _ => false,
+    }
 }
 
 fn is_hidden_node(nodes: &[TranscriptNode], index: usize, state: &TuiApp) -> bool {
@@ -1306,6 +1328,28 @@ mod tests {
                 assert!(text.contains(name), "lost {name}");
             }
         }
+    }
+
+    #[test]
+    fn disabled_images_leave_no_transcript_gap_for_image_only_messages() {
+        use crate::projection::assistant::answer_block;
+
+        let mut state = crate::runtime::RuntimeState::default();
+        let mut add_answer = |key, text| {
+            let id = DisplayId::correlated("assistant", key);
+            state
+                .transcript
+                .append(DisplayItem::Block(answer_block(id, text, false)), None);
+        };
+        add_answer("before", "Before");
+        add_answer("image", "![hidden](image.png)");
+        add_answer("after", "After");
+        refresh_transcript_cache(&mut state, 80);
+        let rows = &state.render.transcript_cache.lines;
+        assert_eq!(
+            rows.iter().map(Line::to_string).collect::<Vec<_>>(),
+            ["Before", "", "After", ""]
+        );
     }
 
     #[test]

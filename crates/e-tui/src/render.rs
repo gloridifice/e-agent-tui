@@ -127,6 +127,7 @@ pub struct RenderOptions {
     /// logical rows and leaves wrapping to the paint-time wrapper.
     pub content_width: Option<usize>,
     pub link_tags: Vec<crate::link_copy::TaggedLink>,
+    pub show_images: bool,
     pub transcript_images: bool,
 }
 
@@ -138,6 +139,7 @@ impl Default for RenderOptions {
             markdown_strength: MarkdownStrength::Normal,
             content_width: None,
             link_tags: Vec::new(),
+            show_images: false,
             transcript_images: false,
         }
     }
@@ -150,6 +152,7 @@ pub(crate) fn transcript_options(config: &Config, content_width: usize) -> Rende
         markdown_strength: MarkdownStrength::Normal,
         content_width: Some(content_width),
         link_tags: Vec::new(),
+        show_images: config.images_enabled(),
         transcript_images: false,
     }
 }
@@ -261,7 +264,24 @@ pub(crate) fn render_markdown_with_syntax(
                 *next_unit += 1;
                 units.insert(unit, raw.to_string());
                 let kind = block_kind.as_ref().unwrap();
-                if options.transcript_images
+                if !options.show_images {
+                    let layout_source = image_layout_source(text, block_start..range.end, &block);
+                    let start = out.len();
+                    emit_block(
+                        kind,
+                        layout_source.as_deref().unwrap_or(raw),
+                        unit,
+                        theme,
+                        options,
+                        &mut out,
+                    );
+                    if layout_source.is_some() {
+                        for row in &mut out[start..] {
+                            row.raw_line = None;
+                            row.atomic = true;
+                        }
+                    }
+                } else if options.transcript_images
                     && *kind == BlockKind::Paragraph
                     && block
                         .iter()
@@ -306,6 +326,32 @@ pub(crate) fn render_markdown_with_syntax(
     }
     normalize_blanks(&mut out);
     out
+}
+
+// Keep a recognizable image tag for the per-block parsers, even if its
+// reference definition lives outside the block. The copy unit stays original.
+fn image_layout_source(
+    text: &str,
+    block: Range<usize>,
+    events: &[(Event<'_>, Range<usize>)],
+) -> Option<String> {
+    let mut result = None::<String>;
+    let mut cursor = block.start;
+    for (event, range) in events {
+        if matches!(event, Event::Start(Tag::Image { .. }))
+            && range.start >= cursor
+            && range.end <= block.end
+        {
+            let layout = result.get_or_insert_with(String::new);
+            layout.push_str(&text[cursor..range.start]);
+            layout.push_str("![]()");
+            cursor = range.end;
+        }
+    }
+    if let Some(layout) = &mut result {
+        layout.push_str(&text[cursor..block.end]);
+    }
+    result
 }
 
 /// Render one block and append it with glamour-style margins: a blank line
@@ -1787,6 +1833,7 @@ mod tests {
             &theme,
             &mut 0,
             &RenderOptions {
+                show_images: true,
                 transcript_images: true,
                 ..RenderOptions::default()
             },
@@ -1815,6 +1862,25 @@ mod tests {
             .line
             .to_string()
             .contains("https://example.test/image.png")));
+    }
+
+    #[test]
+    fn disabled_markdown_images_leave_neither_labels_nor_rows() {
+        let source = "Before\n![alt][asset]\nafter `![literal](no.png)`\n\n> ![quote](quote.png)\n\n- [![linked](linked.png)](https://example.test/)\n- Keep this\n\n[asset]: <shots/my shot.png>";
+        let config = Config::default();
+        let mut units = HashMap::new();
+        let lines = render_markdown(
+            source,
+            &config.theme(),
+            &mut 0,
+            &transcript_options(&config, 80),
+            &mut units,
+        );
+        assert_eq!(
+            plain(&lines),
+            ["Before", "after ![literal](no.png)", "", "◦ Keep this"]
+        );
+        assert!(units[&lines[0].unit].contains("![alt][asset]"));
     }
 
     #[test]

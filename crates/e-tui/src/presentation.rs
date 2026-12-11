@@ -29,7 +29,7 @@ pub fn materialize_transcript(state: &mut TuiApp) {
         .collect::<Vec<_>>();
     let theme = state.config.theme();
     let mut render_options = options(state);
-    render_options.transcript_images = true;
+    render_options.transcript_images = render_options.show_images;
     for (id, source, current_unit) in blocks {
         render_options.link_tags = if state.link_copy.owner.as_ref() == Some(&id) {
             state.link_copy.links.clone()
@@ -38,7 +38,11 @@ pub fn materialize_transcript(state: &mut TuiApp) {
         };
         let primary = {
             let render = &mut state.render;
-            render
+            let was_empty = render
+                .markdown_layout
+                .lines(&id)
+                .is_some_and(<[_]>::is_empty);
+            let primary = render
                 .markdown_layout
                 .materialize(
                     &id,
@@ -49,7 +53,11 @@ pub fn materialize_transcript(state: &mut TuiApp) {
                     &mut render.units,
                 )
                 .first()
-                .map(|line| line.unit)
+                .map(|line| line.unit);
+            if !render_options.show_images && was_empty != primary.is_none() {
+                render.transcript_cache.invalidate();
+            }
+            primary
         };
         if primary.is_some() && primary != current_unit {
             if let Some(node) = state.transcript.get_mut(&id) {

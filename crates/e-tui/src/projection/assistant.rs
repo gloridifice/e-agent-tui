@@ -20,13 +20,14 @@ pub fn project(
     event: &TimelineRecord,
     horizontal_padding: usize,
 ) -> Option<Vec<AssistantMutation>> {
-    project_with_language(event, horizontal_padding, Language::English)
+    project_with_language(event, horizontal_padding, Language::English, false)
 }
 
 pub fn project_with_language(
     event: &TimelineRecord,
     horizontal_padding: usize,
     language: Language,
+    show_images: bool,
 ) -> Option<Vec<AssistantMutation>> {
     match &event.fact {
         TimelineFact::UserMessage {
@@ -35,10 +36,13 @@ pub fn project_with_language(
             content,
             source,
         } => {
+            let has_images = content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Image { .. }));
             let attachments = content
                 .iter()
                 .filter_map(|block| match block {
-                    ContentBlock::Image { label } => Some(tr_args(
+                    ContentBlock::Image { label } if show_images => Some(tr_args(
                         language,
                         "transcript.image",
                         &[("name", label.clone())],
@@ -62,7 +66,7 @@ pub fn project_with_language(
             let is_compaction_checkpoint =
                 matches!(event.surface, Some(SurfaceOperation::Replace { .. }))
                     && matches!(source.producer.as_deref(), Some("compact" | "compaction"));
-            let item = if source_kind.as_deref() == Some("user") && attachments.is_empty() {
+            let item = if source_kind.as_deref() == Some("user") && !has_images {
                 DisplayItem::Card(user_card(id("user"), text, horizontal_padding))
             } else if is_compaction_checkpoint {
                 DisplayItem::Card(ContentCard {
@@ -102,7 +106,7 @@ pub fn project_with_language(
                     copy_source: notice.to_owned(),
                     streaming: false,
                 })
-            } else if source.form.is_some() || !attachments.is_empty() {
+            } else if source.form.is_some() || has_images {
                 DisplayItem::Card(ContentCard {
                     id: id("context"),
                     unit: None,

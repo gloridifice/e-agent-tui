@@ -40,7 +40,7 @@ This force-stops only the project-managed DSH process recorded by the launcher a
 
 ## Image captions appear but thumbnails are blank
 
-A multiplexer can answer the graphics probe even if the outer terminal does not display the pixels. Compare the same image outside the multiplexer. To use text instead of reserving space for thumbnails, set `$env:EAGENT_DISABLE_GRAPHICS='1'` in PowerShell before starting `e` (on Unix: `EAGENT_DISABLE_GRAPHICS=1 e`). This also uses the character grid for math. Unset the variable and restart to restore automatic negotiation.
+Image display is experimental and off by default. If you enabled it, a multiplexer can answer the graphics probe even when the outer terminal does not display the pixels. Compare the same image outside the multiplexer. To hide images and their captions, turn off **Show Images (Experimental)** in `/settings` and restart `e`. To keep textual captions but suppress terminal graphics for one launch, set `$env:EAGENT_DISABLE_GRAPHICS='1'` in PowerShell before starting `e` (on Unix: `EAGENT_DISABLE_GRAPHICS=1 e`).
 
 ## Inline images leave rows of `A` or other Base64 text on Windows
 

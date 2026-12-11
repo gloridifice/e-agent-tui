@@ -22,6 +22,7 @@ use super::{
         self, Delta, Page, ScopedItem, ScopedTurn, Thread, ThreadReply, ThreadStatus, Turn,
         TurnReply, TurnStatus,
     },
+    same_workspace,
     wire::{decode_value, fault, rejection, Frame, Id, Wire, MAX_FRAME, RPC_TIMEOUT},
 };
 
@@ -1731,25 +1732,6 @@ async fn read_thread(wire: &mut Wire, thread: &str) -> Result<Thread, RuntimeErr
         return Err(fault("Codex read returned a different thread"));
     }
     Ok(result.thread)
-}
-
-async fn same_workspace(requested: &std::path::Path, reported: &std::path::Path) -> bool {
-    if !requested.is_absolute() || !reported.is_absolute() {
-        return false;
-    }
-    if requested == reported {
-        return true;
-    }
-    let requested = requested.to_owned();
-    let reported = reported.to_owned();
-    tokio::task::spawn_blocking(
-        move || match (requested.canonicalize(), reported.canonicalize()) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        },
-    )
-    .await
-    .unwrap_or(false)
 }
 
 async fn wait_deadline(deadline: Option<Instant>) {

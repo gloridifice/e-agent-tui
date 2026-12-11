@@ -18,6 +18,25 @@ use e_runtime::{
     RuntimeFactory, RuntimeHandle,
 };
 
+async fn same_workspace(requested: &Path, reported: &Path) -> bool {
+    if !requested.is_absolute() || !reported.is_absolute() {
+        return false;
+    }
+    if requested == reported {
+        return true;
+    }
+    let requested = requested.to_owned();
+    let reported = reported.to_owned();
+    tokio::task::spawn_blocking(
+        move || match (requested.canonicalize(), reported.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        },
+    )
+    .await
+    .unwrap_or(false)
+}
+
 /// Spawns one native Codex app-server per runtime binding.
 #[derive(Clone, Default)]
 pub struct CodexFactory {

@@ -4,7 +4,7 @@ use anyhow::{ensure, Context};
 use e_runtime::RuntimeErrorKind;
 use serde_json::{json, Value};
 
-use super::{process, protocol::valid_id, wire::Wire};
+use super::{process, protocol::valid_id, same_workspace, wire::Wire};
 
 pub(crate) async fn prepare(
     cwd: &Path,
@@ -32,7 +32,7 @@ pub(crate) async fn prepare(
             Err(error) => return Err(error.into()),
         };
         let thread = &result["thread"];
-        verify_thread(thread, cwd, source)?;
+        verify_thread(thread, cwd, source).await?;
         let turns = turn_ids(thread)?;
         let cut = match before_turn {
             Some(anchor) => match turns.iter().position(|turn| *turn == anchor) {
@@ -55,7 +55,7 @@ pub(crate) async fn prepare(
             .as_str()
             .filter(|id| valid_id(id) && *id != source)
             .context("Codex fork did not report an independent thread")?;
-        verify_thread(target, cwd, id)?;
+        verify_thread(target, cwd, id).await?;
         ensure!(
             target["forkedFromId"].as_str() == Some(source) && turn_ids(target)? == turns[..cut],
             "Codex fork did not confirm the requested history boundary"
@@ -67,13 +67,12 @@ pub(crate) async fn prepare(
     result.and_then(|result| cleanup.map(|()| result).map_err(Into::into))
 }
 
-fn verify_thread(thread: &Value, cwd: &Path, expected: &str) -> anyhow::Result<()> {
+async fn verify_thread(thread: &Value, cwd: &Path, expected: &str) -> anyhow::Result<()> {
+    let error = "Codex branch thread did not confirm its identity and workspace";
+    let reported = thread["cwd"].as_str().context(error)?;
     ensure!(
-        thread["id"].as_str() == Some(expected)
-            && thread["cwd"]
-                .as_str()
-                .is_some_and(|path| crate::worktrees::same_path(Path::new(path), cwd)),
-        "Codex branch thread did not confirm its identity and workspace"
+        thread["id"].as_str() == Some(expected) && same_workspace(cwd, Path::new(reported)).await,
+        "{error}"
     );
     Ok(())
 }

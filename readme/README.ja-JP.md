@@ -12,7 +12,7 @@
 
 </div>
 
-`e` は Pi や [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) などのコーディングエージェント向けのターミナル UI です。各エージェントのネイティブランタイムを使います。
+`e` は Pi、Codex、Antigravity、[DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 向けのターミナル UI です。各エージェントをそれぞれの CLI で実行します。
 
 > 開発初期のソフトウェアです。主なサポート環境は Windows と PowerShell で、Linux x64 向けのビルド済みバイナリも提供しています。
 
@@ -22,30 +22,35 @@ https://github.com/user-attachments/assets/45a75c55-7e3b-4af3-b1e2-1c6306b80358
 
 ### インストール
 
-使うエージェントのランタイムをインストールしてください。
+[crates.io](https://crates.io/crates/e-agent) から `e` と `e-server` をまとめてインストールできます。
 
-- **Pi（既定）：** `npm install --global @earendil-works/pi-coding-agent`
-- **DeepSeek Harness：** [Git](https://git-scm.com/) をインストールし、`npm install --global pnpm @deepseek-ai/dsh` を実行します。
+```bash
+cargo install e-agent --locked
+```
 
-[GitHub Releases](https://github.com/gloridifice/e/releases) から `e` の Windows x64 向け ZIP または Linux x64 向け tarball をダウンロードします。`SHA256SUMS` で検証し、`e.exe` または `e` を `PATH` の通ったディレクトリに展開してください。Rust と Cargo でソースからインストールする場合は、リポジトリのルートで `cargo install --path crates/e-agent --locked` を実行します。
+ビルド済みバイナリを使う場合は、[GitHub Releases](https://github.com/gloridifice/e-agent-tui/releases) から Windows x64 向け ZIP または Linux x64 向け tarball をダウンロードします。`SHA256SUMS` で検証し、両方の実行ファイルを `PATH` が通った同じディレクトリに展開します。
 
-Pi を使うには、プロジェクトのディレクトリで `e` を実行します。DSH を使う場合は、先に `e dsh setup` を実行し、プロジェクトのディレクトリで `e --agent dsh` を実行します。
+使うエージェントのランタイムをインストールし、その CLI でサインインします。
 
-起動オプションは `e --help`、アプリ内のキー操作は `/help` で確認できます。[DSH のセットアップと更新](../doco/guides/dsh-integration.md)と[ランタイムの要件](../doco/guides/development.md#prerequisites)も参照してください。
+- **Pi（既定）：** `npm install --global @earendil-works/pi-coding-agent` を実行し、プロジェクトのディレクトリで `e` を起動します。
+- **Codex または Antigravity：** `codex` または `agy` を `PATH` に追加し、`e --agent codex` または `e --agent antigravity` を実行します。
+- **DSH：** [Git](https://git-scm.com/) をインストールし、`npm install --global pnpm @deepseek-ai/dsh` を実行します。`e --agent dsh` の前に `e dsh setup` を実行します。現在のブリッジでは、1 セッションにつきプロンプトを 1 回だけ送信できます。詳しくは [DSH ガイド](../doco/guides/dsh-integration.md)を参照してください。
+
+起動オプションは `e --help`、アプリ内のキー操作は `/help` で確認できます。
 
 ### 更新
 
-新しいリリースの実行ファイルに置き換えるか、ローカルのリポジトリを更新して Cargo のインストールコマンドを再実行します。DSH を使う場合は、DSH または `e` の更新後に `e dsh setup` を再実行し、稼働中の DSH サービスを再起動して新しいブリッジを読み込んでください。
+更新前に `e` を終了し、実行中の `e-server` を停止します。`cargo install e-agent --locked` を再実行するか、同じリリースの実行ファイルで 2 つとも置き換えます。Cargo で `e-server` が個別のインストール済みパッケージとして表示される場合は、先にアンインストールします。DSH を使う場合は、`e` または DSH の更新後に `e dsh setup` を再実行し、DSH を再起動します。
 
 ## 機能
 
 - コードのシンタックスハイライト、表、Mermaid 図、diff プレビューに対応した Markdown のストリーミング表示。
 - メッセージやツール出力を確認できる、幅を調整可能な Preview ペインと Reading モード。
 - 複数行編集、入力履歴、コマンドとパスの補完、プロンプトのキュー。
-- モデルと推論強度の選択、再利用可能なプロンプトマクロ、コンテキスト圧縮用モデルの設定。
-- Pi ネイティブの認証、MCP 管理、セッションの再開・分岐・複製。
-- モデルのコンテキストやエージェントの履歴に残らないローカル shell コマンド。非対話形式で、ユーザー自身の権限で実行されます。
-- 操作時間と token／コストのタイムラインを確認できる実行履歴。エクスポートしたメタデータには、機密性のあるコマンド引数が含まれる場合があります。
+- エージェント、モデル、推論強度の選択と、Pi で使える再利用可能なプロンプトマクロ。
+- 会話の保存と、並べたペインでの履歴の分岐・複製。
+- Pi と Codex からのバックグラウンド委任。タスクの履歴と結果を確認できます。
+- ユーザー自身の権限で非対話形式で実行するローカル shell コマンド。モデルのコンテキストやエージェントの履歴には残りません。
 - カスタムテーマ、変更可能なキーバインド、英語または簡体字中国語の UI。
 
 ## 設定
@@ -56,21 +61,21 @@ Pi を使うには、プロジェクトのディレクトリで `e` を実行し
 - Linux：`$XDG_CONFIG_HOME/e`（既定値は `~/.config/e`）
 - macOS：`~/.config/e`
 
-設定は `config.toml` に保存されます。簡体字中国語を使うには `language = "zh-CN"` を指定してください。既定の言語とフォールバック言語は英語です。エージェントの認証情報とセッションファイルは引き続き DSH または Pi が管理します。
+設定は `config.toml` に保存されます。簡体字中国語を使うには `language = "zh-CN"` を指定してください。既定の言語とフォールバック言語は英語です。認証情報とネイティブのセッションファイルは各エージェントが管理します。
 
-`key_mapping.toml` の変更には[キーマッピングガイド](../doco/guides/key-mapping.md)と[既定のキーバインド](../crates/e-tui/assets/default_key_mapping.toml)を参照してください。カスタムテーマの TOML ファイルは `themes/` に配置します。[同梱テーマ](../crates/e-tui/assets/themes/)を参考にできます。`/reload` は設定、テーマ、バックエンドのリソースを再読み込みします。
+`key_mapping.toml` の変更には[キーマッピングガイド](../doco/guides/key-mapping.md)と[既定のキーバインド](../crates/e-tui/assets/default_key_mapping.toml)を参照してください。カスタムテーマの TOML ファイルは `themes/` に配置します。[同梱テーマ](../crates/e-tui/assets/themes/)を参考にできます。`/reload` はローカル設定とテーマを再読み込みします。
 
 ## ソースからビルド
 
 Git と Rust/Cargo が必要です。実行時には上記のランタイム要件も満たしてください。
 
 ```bash
-git clone https://github.com/gloridifice/e.git
+git clone https://github.com/gloridifice/e-agent-tui.git e
 cd e
-cargo build --release --locked -p e-agent --bin e
+cargo build --release --locked -p e-agent --bins
 ```
 
-実行ファイルは `target/release/e`（Windows では `target/release/e.exe`）です。チェックアウトしたソースからのインストール、ブリッジの変更、プロファイリング用ビルドについては[開発ガイド](../doco/guides/development.md)を参照してください。
+実行ファイルは両方とも `target/release/` に生成されます（Windows では `.exe` が付きます）。チェックアウトしたソースからのインストール、ブリッジの変更、プロファイリング用ビルドについては[開発ガイド](../doco/guides/development.md)を参照してください。
 
 ## ライセンス
 

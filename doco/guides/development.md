@@ -107,11 +107,9 @@ Use the actual workspace version and a new tag; do not move an existing release 
 
 ### Development changelog
 
-Push and pull-request CI runs generate a complete changelog, including an `Unreleased` section when there are changes after the latest release tag. Download `CHANGELOG.md` from the run's `development-changelog` artifact; CI does not commit generated logs back to the repository.
+GitHub Actions only runs the tag-triggered release workflow. Generate development changelogs locally with [`cliff.toml`](../../cliff.toml), the same configuration used for release notes. Changes are grouped by Conventional Commit type, with scopes, commit links, and breaking-change markers. Non-conventional messages are retained under `Other`; ordinary merge commits and release-version commits are omitted. Generation uses local Git history and release tags reachable from the checked-out commit, without remote API enrichment or external command execution.
 
-Both workflows use the shared [`cliff.toml`](../../cliff.toml) and a pinned git-cliff version. Changes are grouped by Conventional Commit type, with scopes, commit links, and breaking-change markers. Non-conventional messages are retained under `Other`; ordinary merge commits and release-version commits are omitted. Generation uses local Git history and release tags reachable from the checked-out commit, without remote API enrichment or external command execution.
-
-For local previews, install the git-cliff version pinned in the workflows and run from a checkout with complete history and tags:
+Install the git-cliff version pinned in the release workflow and run from a checkout with complete history and tags:
 
 ```powershell
 git cliff --config cliff.toml --offline --no-exec --use-branch-tags

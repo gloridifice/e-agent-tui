@@ -51,8 +51,12 @@ impl Actor {
                 "Shared DSH does not participate in routed handoffs"
             );
             ensure!(
+                self.dsh_cancellation.is_none(),
+                "Waiting for DSH ACP cancellation and process-tree teardown"
+            );
+            ensure!(
                 self.dsh.is_some(),
-                "Saved DSH history is read-only without a live shared binding"
+                "Saved or retired DSH history is read-only without an eligible shared binding"
             );
             ensure!(
                 self.log.as_ref().is_none_or(LiveTranscript::switch_ready),
@@ -251,6 +255,10 @@ impl Actor {
             .position(|entry| entry.id == id)
             .expect("matched submission");
         if index == 0 {
+            ensure!(
+                !self.uses_dsh_acp() || self.starting.is_none(),
+                "Wait for DSH ACP startup before cancelling its prompt"
+            );
             ensure!(
                 self.native_record.is_none(),
                 "Wait for Record restoration before removing its submission"

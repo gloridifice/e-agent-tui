@@ -266,6 +266,12 @@ pub(crate) fn rejection(method: &'static str, code: i64) -> RuntimeError {
             "Codex app-server does not expose standalone provider discovery",
         );
     }
+    if method == "thread/fork" && code == -32601 {
+        return RuntimeError::new(
+            Unsupported,
+            "Codex app-server does not expose native thread fork",
+        );
+    }
     // Server error messages and data can contain user input, paths or credentials.
     RuntimeError::new(Rejected, format!("Codex rejected {method} (code {code})"))
 }

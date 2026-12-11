@@ -5,83 +5,14 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::error;
+use crate::native_acp::RpcError;
 
-pub(crate) enum Frame {
-    Reply {
-        id: u64,
-        result: Result<Value, RpcError>,
-    },
-    Call {
-        id: Value,
-        method: String,
-        params: Value,
-    },
-    Notification {
-        method: String,
-        params: Value,
-    },
-}
-
-#[derive(Deserialize)]
-pub(crate) struct RpcError {
-    pub code: i64,
-}
-
-impl RpcError {
-    pub(crate) fn report(self, method: &str) -> RuntimeError {
-        match self.code {
-            -32000 => error(RuntimeErrorKind::Rejected, "Antigravity authentication required. Sign in using the native agy CLI, then reconnect `e`."),
-            -32601 => error(RuntimeErrorKind::Unsupported, format!("Antigravity does not implement {method}")),
-            code => error(RuntimeErrorKind::Rejected, format!("Antigravity rejected {method} (ACP error {code})")),
-        }
+pub(super) fn report_rpc_error(err: RpcError, method: &str) -> RuntimeError {
+    match err.code {
+        -32000 => error(RuntimeErrorKind::Rejected, "Antigravity authentication required. Sign in using the native agy CLI, then reconnect `e`."),
+        -32601 => error(RuntimeErrorKind::Unsupported, format!("Antigravity does not implement {method}")),
+        code => error(RuntimeErrorKind::Rejected, format!("Antigravity rejected {method} (ACP error {code})")),
     }
-}
-
-impl Frame {
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, RuntimeError> {
-        let malformed = || error(RuntimeErrorKind::Transport, "Malformed ACP JSON-RPC frame");
-        let text = std::str::from_utf8(bytes).map_err(|_| malformed())?;
-        let Value::Object(mut value) = serde_json::from_str(text).map_err(|_| malformed())? else {
-            return Err(malformed());
-        };
-        if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            return Err(malformed());
-        }
-        let id = value.remove("id");
-        let result = value.remove("result");
-        let rpc_error = value.remove("error");
-        if let Some(method) = value.remove("method") {
-            if result.is_some() || rpc_error.is_some() {
-                return Err(malformed());
-            }
-            let Value::String(method) = method else {
-                return Err(malformed());
-            };
-            let params = value.remove("params").unwrap_or(Value::Null);
-            return match id {
-                Some(id)
-                    if id.as_i64().is_some()
-                        || id.as_u64().is_some()
-                        || id.as_str().is_some_and(|s| s.len() <= 1024) =>
-                {
-                    Ok(Self::Call { id, method, params })
-                }
-                None => Ok(Self::Notification { method, params }),
-                _ => Err(malformed()),
-            };
-        }
-        let id = id.and_then(|id| id.as_u64()).ok_or_else(malformed)?;
-        let result = match (result, rpc_error) {
-            (Some(result), None) => Ok(result),
-            (None, Some(err)) => Err(serde_json::from_value(err).map_err(|_| malformed())?),
-            _ => return Err(malformed()),
-        };
-        Ok(Self::Reply { id, result })
-    }
-}
-
-pub(crate) fn rpc_error(id: Value, code: i32, message: &str) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
 pub(crate) fn permission_response(id: &Value, option: Option<&str>) -> Value {
@@ -106,6 +37,13 @@ pub(crate) fn initialize() -> Value {
 pub(crate) struct Initialize {
     pub protocol_version: u64,
     pub agent_capabilities: Option<NativeCapabilities>,
+    #[serde(default)]
+    pub auth_methods: Vec<AuthMethod>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AuthMethod {
+    pub id: String,
 }
 
 impl Initialize {
@@ -142,6 +80,13 @@ impl NativeCapabilities {
             .as_ref()
             .and_then(|cap| cap["http"].as_bool())
             != Some(false)
+    }
+
+    pub(crate) fn advertises_http_mcp(&self) -> bool {
+        self.mcp_capabilities
+            .as_ref()
+            .and_then(|cap| cap["http"].as_bool())
+            == Some(true)
     }
 
     pub(crate) fn append_system_prompt(&self) -> bool {

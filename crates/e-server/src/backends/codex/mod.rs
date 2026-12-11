@@ -1,5 +1,6 @@
 //! Native adapter for the official Codex app-server stdio transport.
 
+pub(crate) mod branch;
 mod catalog;
 mod history;
 mod interaction;

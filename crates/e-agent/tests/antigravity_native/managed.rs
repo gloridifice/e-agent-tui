@@ -1,0 +1,396 @@
+use std::{
+    fs,
+    io::{self, BufRead, BufReader, Write},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    time::Duration,
+};
+
+use e_runtime::{
+    agent::{InteractionEvent, TimelineEvent, TimelineFact},
+    local_ipc::Endpoint,
+    shared_session::{AttachTarget, ClientMessage, ServerMessage, Update},
+    AgentEvent, ApprovalDecision,
+};
+use e_server::storage::{ConversationId, Store, TaskChildState, TaskDeliveryState};
+use serde_json::{json, Value};
+
+use super::shared::{act, next, submission, wait_for};
+
+const INPUT: &str = "Start one managed task";
+const ADMITTED: &str = "Parent has started";
+const BRIEF: &str = "Return a test result";
+const ANSWER: &str = "Managed Antigravity child answer";
+const RECEIVED: &str = "Parent received the managed result";
+
+pub(super) async fn check() {
+    for settled in [true, false] {
+        tokio::time::timeout(Duration::from_secs(20), run(settled, None))
+            .await
+            .expect("Antigravity managed delegation did not settle");
+    }
+}
+
+pub(super) async fn check_live() {
+    let agy = std::env::var_os("E_TEST_AGY_EXECUTABLE")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_file())
+        .expect("set E_TEST_AGY_EXECUTABLE to an absolute agy path");
+    tokio::time::timeout(Duration::from_secs(85), run(true, Some(agy)))
+        .await
+        .expect("Live Antigravity managed delegation did not settle");
+}
+
+async fn run(settled: bool, live: Option<std::path::PathBuf>) {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("managed-acp");
+    fs::create_dir(&cwd).unwrap();
+    if !settled {
+        fs::write(cwd.join("unsettled-result"), []).unwrap();
+    }
+    let endpoint = Endpoint::new(temp.path().join("state")).unwrap();
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_e-server"));
+    cmd.arg("--state-dir")
+        .arg(endpoint.state_dir())
+        .env("EAGENT_EXPERIMENTAL_AGY_DELEGATION", "1")
+        .env_remove("E_TEST_MANAGED_AGY_LAUNCHER")
+        .kill_on_drop(true);
+    if let Some(agy) = &live {
+        cmd.env("E_TEST_MANAGED_AGY_LAUNCHER", agy);
+    }
+    let mut server = cmd.spawn().unwrap();
+    let mut client = loop {
+        assert!(server.try_wait().unwrap().is_none());
+        if let Ok(client) = endpoint.connect().await {
+            break client;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    client
+        .send(&ClientMessage::Attach {
+            target: AttachTarget::NewAntigravity {
+                route: None,
+                cwd: Some(cwd.clone()),
+                executable: Some(std::env::current_exe().unwrap()),
+            },
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Attached {
+        conversation,
+        control,
+        ..
+    } = next(&mut client).await
+    else {
+        panic!("missing Antigravity attachment");
+    };
+    let input = if live.is_some() {
+        "Compatibility check. Say you are starting, then call the MCP e_delegate tool exactly once with agent antigravity, label Probe, and prompt 'Reply with only AGY_CHILD_TEST_OK. Do not use tools or touch files.'. End the turn. When the application sends the result, repeat the returned marker. Do not use other tools or touch files."
+    } else {
+        INPUT
+    };
+    act(&mut client, control.generation, 1, None, submission(input)).await;
+    let mut result_seen = false;
+    let mut settlements = 0;
+    let mut approvals = 0;
+    loop {
+        match client
+            .recv::<ServerMessage>()
+            .await
+            .unwrap()
+            .expect("managed ACP disconnected")
+        {
+            ServerMessage::Update {
+                update: Update::Failure(message),
+                ..
+            } if !settled && result_seen && message.contains("did not confirm a child result") => {}
+            ServerMessage::Error { message }
+            | ServerMessage::Update {
+                update: Update::Failure(message),
+                ..
+            } => {
+                panic!(
+                    "{message}; fixture: {}",
+                    fs::read_to_string(cwd.join("fixture-error")).unwrap_or_default()
+                );
+            }
+            ServerMessage::Update {
+                update: Update::ChildTask(_),
+                ..
+            } if live.is_none() => {
+                client.send(&ClientMessage::Detach).await.unwrap();
+                drop(client);
+                client = endpoint.connect().await.unwrap();
+                client
+                    .send(&ClientMessage::Attach {
+                        target: AttachTarget::Existing {
+                            conversation: conversation.clone(),
+                            cursor: None,
+                        },
+                    })
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(next(&mut client).await, ServerMessage::Attached { conversation: attached, binding: Some(_), .. } if attached == conversation)
+                );
+                fs::write(cwd.join("complete-child"), []).unwrap();
+            }
+            ServerMessage::Update {
+                update: Update::Agent(AgentEvent::Timeline(TimelineEvent::Append(record))),
+                ..
+            } => {
+                if let TimelineFact::AssistantChunk { text, .. } = record.fact {
+                    if text == ADMITTED {
+                        fs::write(cwd.join("delegate-now"), []).unwrap();
+                    }
+                    result_seen |= text == RECEIVED;
+                }
+            }
+            ServerMessage::Update {
+                update:
+                    Update::Agent(AgentEvent::Interaction(InteractionEvent::PromptSettlement {
+                        confirmed,
+                        ..
+                    })),
+                ..
+            } if result_seen || live.is_some() => {
+                assert_eq!(confirmed, settled);
+                settlements += 1;
+                if live.is_none() || settlements == 2 {
+                    break;
+                }
+            }
+            ServerMessage::Update {
+                update:
+                    Update::Agent(AgentEvent::Interaction(InteractionEvent::Approval {
+                        label,
+                        review,
+                        ..
+                    })),
+                ..
+            } if live.is_some() => {
+                let review = review.expect("unreviewable live MCP approval");
+                assert_eq!(approvals, 0, "more than one approval: {label}");
+                assert!(
+                    label.contains("e_delegate")
+                        && review
+                            .fields
+                            .iter()
+                            .any(|field| field.value.contains("AGY_CHILD_TEST_OK")),
+                    "unexpected approval: {label}"
+                );
+                approvals += 1;
+                let binding = review.key.binding;
+                act(
+                    &mut client,
+                    control.generation,
+                    2,
+                    Some(binding),
+                    e_runtime::shared_session::Action::DecideApproval {
+                        key: review.key,
+                        decision: ApprovalDecision::Approve,
+                    },
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+    let tasks = Store::read_task_list(
+        endpoint.state_dir().to_owned(),
+        ConversationId::parse(&conversation).unwrap(),
+    )
+    .await
+    .unwrap();
+    let delivery_state = if settled {
+        TaskDeliveryState::Consumed
+    } else {
+        TaskDeliveryState::Unreconciled
+    };
+    let expected = if live.is_some() {
+        "AGY_CHILD_TEST_OK"
+    } else {
+        ANSWER
+    };
+    assert!(
+        matches!(tasks.as_slice(), [task]
+        if task.child_state == TaskChildState::Completed
+            && task.delivery_state == delivery_state
+            && task.result_summary.as_deref().is_some_and(|text| text.trim() == expected)),
+        "{tasks:?}"
+    );
+    server.kill().await.unwrap();
+    if live.is_some() {
+        println!("Live agy parent and child through e-server: managed result confirmed");
+    }
+}
+
+struct Mcp {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+impl Mcp {
+    fn open(descriptor: &Value) -> Self {
+        let mut cmd = Command::new(descriptor["command"].as_str().unwrap());
+        for arg in descriptor["args"].as_array().unwrap() {
+            cmd.arg(arg.as_str().unwrap());
+        }
+        for row in descriptor["env"].as_array().unwrap() {
+            cmd.env(
+                row["name"].as_str().unwrap(),
+                row["value"].as_str().unwrap(),
+            );
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let mut mcp = Self {
+            child,
+            input,
+            output,
+        };
+        assert_eq!(
+            mcp.rpc(1, "initialize", json!({"protocolVersion":"2025-03-26"}))["protocolVersion"],
+            "2025-03-26"
+        );
+        assert!(mcp.rpc(2, "tools/list", json!({}))["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "e_delegate"));
+        mcp
+    }
+
+    fn rpc(&mut self, id: u64, method: &str, params: Value) -> Value {
+        let packet = json!({"jsonrpc":"2.0", "id":id,"method":method,"params":params});
+        writeln!(self.input, "{packet}").unwrap();
+        let mut line = String::new();
+        assert_ne!(self.output.read_line(&mut line).unwrap(), 0);
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], id);
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["result"].clone()
+    }
+
+    fn delegate(&mut self, id: u64) -> Value {
+        self.rpc(
+            id,
+            "tools/call",
+            json!({"name":"e_delegate", "arguments":{"agent":"antigravity", "prompt":BRIEF}}),
+        )
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub(super) fn fixture(cwd: &str) {
+    std::panic::set_hook(Box::new(|panic| {
+        let _ = fs::write("fixture-error", panic.to_string());
+    }));
+    assert!(!std::env::args().any(|arg| arg == "--dangerously-skip-permissions"));
+    if let Some(agy) = std::env::var_os("E_TEST_MANAGED_AGY_LAUNCHER") {
+        let home = tempfile::tempdir_in(cwd).unwrap();
+        let status = Command::new(agy)
+            .args(["acp", "--disable-telemetry", "--gemini-dir"])
+            .arg(home.path())
+            .args(["--app-data-dir", "antigravity-acp"])
+            .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
+            .env_remove("GEMINI_API_KEY")
+            .env_remove("GOOGLE_API_KEY")
+            .env_remove("ANTIGRAVITY_API_KEY")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut authenticated = false;
+    let mut mcp = None;
+    let mut received = false;
+    for line in io::stdin().lock().lines() {
+        let packet: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let id = &packet["id"];
+        let p = &packet["params"];
+        match packet["method"].as_str().unwrap() {
+            "initialize" => super::reply(
+                id,
+                json!({"protocolVersion":1,
+                "authMethods":[{"id":"oauth-personal"}], "agentCapabilities":{
+                    "sessionCapabilities":{"close":{}}, "_meta":{"antigravity":{"systemPrompt":{"append":true}}}
+                }}),
+            ),
+            "authenticate" => {
+                assert_eq!(p["methodId"], "oauth-personal");
+                authenticated = true;
+                super::reply(id, json!({}));
+            }
+            "session/new" => {
+                assert!(authenticated);
+                let servers = p["mcpServers"].as_array().unwrap();
+                if !servers.is_empty() {
+                    assert_eq!(servers.len(), 1);
+                    assert!(p["_meta"]["antigravity"]["systemPrompt"]["append"]
+                        .as_str()
+                        .unwrap()
+                        .contains("`e_delegate`"));
+                    mcp = Some(Mcp::open(&servers[0]));
+                }
+                super::reply(id, json!({"sessionId":"fixture-session","cwd":cwd}));
+            }
+            "session/prompt" => {
+                assert_eq!(p["sessionId"], "fixture-session");
+                let text = p["prompt"][0]["text"].as_str().unwrap();
+                let chunk = |text| {
+                    super::update(
+                        json!({"sessionUpdate":"agent_message_chunk", "content":{"type":"text","text":text}}),
+                    )
+                };
+                if mcp.is_none() {
+                    assert!(text.contains(BRIEF));
+                    wait_for("complete-child");
+                    chunk(ANSWER);
+                } else if text == INPUT {
+                    let mcp = mcp.as_mut().unwrap();
+                    let denied = mcp.delegate(3);
+                    assert_eq!(denied["isError"], true);
+                    assert!(denied["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("active parent run"));
+                    chunk(ADMITTED);
+                    wait_for("delegate-now");
+                    let first = mcp.delegate(4);
+                    let task_id = |reply: Value| {
+                        assert_eq!(reply["isError"], false, "{reply}");
+                        let payload: Value =
+                            serde_json::from_str(reply["content"][0]["text"].as_str().unwrap())
+                                .unwrap();
+                        payload["task_id"].as_str().unwrap().to_owned()
+                    };
+                    assert_eq!(task_id(mcp.delegate(4)), task_id(first));
+                } else {
+                    assert!(!std::mem::replace(&mut received, true));
+                    assert!(text.contains("<e_task_result>") && text.contains(ANSWER));
+                    chunk(RECEIVED);
+                    if std::path::Path::new("unsettled-result").exists() {
+                        super::update(
+                            json!({"sessionUpdate":"tool_call","toolCallId":"outstanding","title":"Pending native work","kind":"other","status":"in_progress"}),
+                        );
+                    }
+                }
+                super::reply(id, json!({"stopReason":"end_turn"}));
+            }
+            "session/close" => super::reply(id, json!({})),
+            method => panic!("unexpected ACP method: {method}"),
+        }
+    }
+}

@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -34,8 +34,11 @@ use crate::{
     worktrees,
 };
 
-use super::{activation, dsh, lifecycle, measure, pi, presence, Command, Wire};
+use super::{
+    activation, dsh, lifecycle, measure, pi, presence, BranchLaunch, Command, Registry, Wire,
+};
 
+mod branches;
 mod controls;
 mod mcp;
 mod records;
@@ -78,6 +81,7 @@ struct Starting {
 
 struct Actor {
     store: Store,
+    registry: Weak<Registry>,
     id: ConversationId,
     instance: u64,
     epoch: u64,
@@ -95,6 +99,7 @@ struct Actor {
     dsh_admission: bool,
     dsh_settlement: bool,
     dsh_reply: Option<(u64, u64)>,
+    dsh_cancellation: Option<DshCancellation>,
     title: String,
     seed_draft: Option<String>,
     initial_history: Wire,
@@ -138,6 +143,12 @@ struct Actor {
     tasks: Tasks,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DshCancellation {
+    Requested,
+    Matched,
+}
+
 enum Event {
     Deadline,
     SwitchDeadline,
@@ -154,17 +165,20 @@ enum Event {
     Native(Option<RuntimeEvent>),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     store: Store,
     id: ConversationId,
     instance: u64,
     new: Option<activation::New>,
+    branch: BranchLaunch,
+    registry: Weak<Registry>,
     mut commands: mpsc::Receiver<Command>,
     presence: presence::Publisher,
     activity: lifecycle::Activity,
 ) {
     let mut stop = activity.stop_signal();
-    let mut actor = match Actor::open(store, id, instance, new).await {
+    let mut actor = match Actor::open(store, id, instance, new, branch, registry).await {
         Ok(actor) => actor,
         Err(error) => {
             commands.close();
@@ -409,9 +423,11 @@ impl Actor {
         id: ConversationId,
         instance: u64,
         new: Option<activation::New>,
+        branch: BranchLaunch,
+        registry: Weak<Registry>,
     ) -> anyhow::Result<Self> {
         let mut owned_scratch = None;
-        let mut pi_approval = None;
+        let mut pi_approval = branch.pi_approval;
         let mut worktree_discovery_us = None;
         let (
             lease,
@@ -512,9 +528,9 @@ impl Actor {
                 info.workspace,
                 info.checkout,
                 info.previous_workspace,
-                None,
+                branch.executable,
                 route,
-                None,
+                branch.dsh,
                 info.title,
                 draft,
             )
@@ -522,6 +538,7 @@ impl Actor {
         let (initial_history, initial_before) = page(lease.as_ref(), None).await?;
         Ok(Self {
             store,
+            registry,
             id,
             instance,
             epoch: 0,
@@ -539,6 +556,7 @@ impl Actor {
             dsh_admission: false,
             dsh_settlement: false,
             dsh_reply: None,
+            dsh_cancellation: None,
             title,
             seed_draft,
             initial_history,
@@ -820,6 +838,7 @@ impl Actor {
                 binding,
                 action,
             } => {
+                let mut branch_reply = None;
                 let result = async {
                     self.fence(client, id, generation)?;
                     ensure!(
@@ -871,6 +890,14 @@ impl Actor {
                             self.local_shell = Some((client, generation, id));
                             Ok(())
                         }
+                        Action::BranchChoices => {
+                            branch_reply = Some(self.branch_choices(id).await?);
+                            Ok(())
+                        }
+                        Action::Branch { point } => {
+                            branch_reply = Some(self.branch(id, point).await?);
+                            Ok(())
+                        }
                         Action::SwitchWorkspace { selector } => {
                             self.require_no_local_shell()?;
                             self.switch_workspace(&selector).await
@@ -879,7 +906,9 @@ impl Actor {
                     }
                 }
                 .await;
-                if result.is_err() || self.dsh_reply != Some((client, id)) {
+                if let Some(reply) = branch_reply {
+                    self.direct(client, Arc::new(reply));
+                } else if result.is_err() || self.dsh_reply != Some((client, id)) {
                     self.reply(client, id, result.err().map(|error| error.to_string()));
                 }
             }
@@ -953,7 +982,8 @@ impl Actor {
     }
 
     fn verified_idle(&self) -> bool {
-        self.status == AgentStatus::Idle
+        self.dsh_cancellation.is_none()
+            && self.status == AgentStatus::Idle
             && self.native_control.is_none()
             && self.mcp.is_none()
             && self.native_record.is_none()
@@ -1036,23 +1066,37 @@ impl Actor {
         }))
     }
 
+    fn uses_dsh_acp(&self) -> bool {
+        self.dsh.as_ref().is_some_and(dsh::Options::is_acp)
+    }
+
     async fn act(&mut self, action: Action) -> anyhow::Result<Option<OperationId>> {
         let supported = if self.backend == BackendId::Dsh {
             matches!(&action, Action::DismissTask { .. })
+                || (self.uses_dsh_acp()
+                    && matches!(
+                        &action,
+                        Action::Interrupt
+                            | Action::DecideApproval { .. }
+                            | Action::CancelChild { .. }
+                            | Action::RespondToChild { .. }
+                    ))
         } else {
             match &action {
                 Action::DelegateCodex { .. } => self.backend == BackendId::Codex,
                 Action::Delegate { .. } => matches!(self.backend, BackendId::Pi | BackendId::Codex),
                 Action::DecideApproval { .. } => self.backend != BackendId::Pi,
-                Action::CancelChild { .. }
-                | Action::RespondToChild { .. }
-                | Action::AnswerQuestions { .. }
-                | Action::CancelQuestions { .. } => self.backend != BackendId::Antigravity,
+                Action::CancelChild { .. } | Action::RespondToChild { .. } => true,
+                Action::AnswerQuestions { .. } | Action::CancelQuestions { .. } => {
+                    self.backend != BackendId::Antigravity
+                }
                 Action::AnswerConfirmation { .. } | Action::NativeControl { .. } => {
                     self.backend == BackendId::Pi
                 }
                 Action::Interrupt | Action::DismissTask { .. } => true,
                 Action::AcquireLocalShell
+                | Action::Branch { .. }
+                | Action::BranchChoices
                 | Action::Mcp { .. }
                 | Action::Submit { .. }
                 | Action::SubmitRecord { .. }
@@ -1069,6 +1113,8 @@ impl Actor {
         );
         let request = match action {
             Action::AcquireLocalShell
+            | Action::Branch { .. }
+            | Action::BranchChoices
             | Action::Mcp { .. }
             | Action::Submit { .. }
             | Action::SubmitRecord { .. }
@@ -1121,6 +1167,19 @@ impl Actor {
                     self.steer.is_none() && self.handoff_interrupt.is_none(),
                     "Wait for outstanding native input or interruption"
                 );
+                if self.uses_dsh_acp() {
+                    ensure!(
+                        self.dsh_cancellation.is_none(),
+                        "DSH ACP cancellation is already pending"
+                    );
+                    ensure!(
+                        self.status != AgentStatus::Idle,
+                        "No active native work to interrupt"
+                    );
+                    let operation = self.dispatch(AgentRequest::Interrupt).await?;
+                    self.dsh_cancellation = Some(DshCancellation::Requested);
+                    return Ok(Some(operation));
+                }
                 ensure!(
                     self.queue.is_empty(),
                     "Cancel queued prompts before interrupting"
@@ -1133,7 +1192,8 @@ impl Actor {
             }
             Action::DecideApproval { key, decision } => {
                 ensure!(
-                    self.can_review
+                    self.dsh_cancellation.is_none()
+                        && self.can_review
                         && self.approval.as_ref() == Some(&key)
                         && self.binding() == Some(key.binding),
                     "Approval is no longer pending on this binding"
@@ -1426,7 +1486,9 @@ impl Actor {
                     AgentEvent::Session(
                         SessionEvent::Cost { .. }
                         | SessionEvent::Delegation { .. }
-                        | SessionEvent::FastMode(_),
+                        | SessionEvent::FastMode(_)
+                        | SessionEvent::Status(AgentStatus::Idle)
+                        | SessionEvent::Title(_),
                     )
                     | AgentEvent::Mcp(_),
                 ) if starting.route.backend == BackendId::Pi => {}
@@ -1483,7 +1545,7 @@ impl Actor {
                         self.dsh_settlement =
                             matches!(capabilities.prompt_settlement, Support::Available { .. });
                     }
-                    self.can_review = self.backend != BackendId::Dsh
+                    self.can_review = (self.backend != BackendId::Dsh || self.uses_dsh_acp())
                         && matches!(capabilities.approvals, Support::Available { .. });
                     self.model = model.cloned();
                     self.models = match &starting.catalog {
@@ -1514,6 +1576,11 @@ impl Actor {
         }
         let operation = event.operation;
         match event.kind {
+            RuntimeEventKind::NativeInputAnchor(anchor) => {
+                if let Some(log) = &mut self.log {
+                    log.anchor_input(operation, anchor);
+                }
+            }
             RuntimeEventKind::SteeringAvailable => {
                 ensure!(
                     (self.backend == BackendId::Pi && operation.is_none())
@@ -1577,7 +1644,7 @@ impl Actor {
                 ) {
                     return Ok(());
                 }
-                if self.backend == BackendId::Dsh {
+                if self.backend == BackendId::Dsh && !self.uses_dsh_acp() {
                     match &event {
                         AgentEvent::Interaction(
                             InteractionEvent::Approval { .. } | InteractionEvent::Question { .. },
@@ -1680,6 +1747,47 @@ impl Actor {
                     ) => return Ok(()),
                     _ => (),
                 }
+                let mut cancelled_without_admission = false;
+                if self.uses_dsh_acp() {
+                    match &event {
+                        AgentEvent::Timeline(TimelineEvent::Append(record)) if matches!(&record.fact, e_runtime::agent::TimelineFact::TurnEnd { reason: Some(reason), .. } if reason == "cancelled") =>
+                        {
+                            ensure!(
+                                self.log.as_ref().is_some_and(|log| log.owns(operation)),
+                                "Unowned DSH ACP cancellation"
+                            );
+                            self.dsh_cancellation = Some(DshCancellation::Matched);
+                        }
+                        AgentEvent::Interaction(InteractionEvent::PromptSettlement {
+                            request_id,
+                            session_id,
+                            confirmed: true,
+                        }) if self.dsh_cancellation.is_some() => {
+                            ensure!(
+                                self.dsh_cancellation == Some(DshCancellation::Matched),
+                                "DSH ACP prompt ended without confirming cancellation"
+                            );
+                            cancelled_without_admission = self
+                                .log
+                                .as_mut()
+                                .context("Missing DSH ACP transcript")?
+                                .settle_unobserved_dsh_cancellation(
+                                    operation, request_id, session_id,
+                                )
+                                .await?;
+                        }
+                        AgentEvent::Timeline(TimelineEvent::Append(record))
+                            if self.dsh_cancellation.is_some()
+                                && !matches!(
+                                    record.fact,
+                                    e_runtime::agent::TimelineFact::UserMessage { .. }
+                                ) =>
+                        {
+                            return Ok(())
+                        }
+                        _ => (),
+                    }
+                }
                 let awaiting_admission =
                     self.owns_prompt(operation) || (is_pi && self.prompt.is_some());
                 let pi_finished = is_pi
@@ -1774,6 +1882,12 @@ impl Actor {
                         && self.log.as_ref().is_some_and(LiveTranscript::switch_ready)
                     {
                         self.dsh_delivery_status(None)?;
+                        if self.dsh_cancellation == Some(DshCancellation::Matched) {
+                            if cancelled_without_admission {
+                                self.fail_submission("DSH ACP confirmed cancellation without confirming input admission; it was not replayed", false);
+                            }
+                            self.retire_cancelled_dsh().await?;
+                        }
                     }
                 }
                 if admitted {
@@ -1889,6 +2003,23 @@ impl Actor {
         self.tasks.aliases = None;
     }
 
+    async fn retire_cancelled_dsh(&mut self) -> anyhow::Result<()> {
+        self.prompt = None;
+        self.withdraw_approval()?;
+        self.retire_pending_task_results().await?;
+        self.stop_worker().await;
+        self.log = None;
+        self.model = None;
+        self.status = AgentStatus::Idle;
+        self.can_review = false;
+        self.dsh_cancellation = None;
+        self.tasks.coordinator.retire_parent();
+        self.broadcast(Update::Binding(None))?;
+        self.broadcast(Update::Agent(AgentEvent::Session(SessionEvent::Status(
+            AgentStatus::Idle,
+        ))))
+    }
+
     async fn retire(&mut self, error: &str) {
         let _ = self.clear_mcp(Some(error));
         if let Some(record) = self.native_record.take() {
@@ -1938,8 +2069,9 @@ impl Actor {
         let _ = self.withdraw_approval();
         let _ = self.withdraw_question("retired");
         self.pi_decision_ids.clear();
-        if self.backend == BackendId::Dsh && self.log.is_some() {
+        if self.backend == BackendId::Dsh && (self.log.is_some() || self.uses_dsh_acp()) {
             self.dsh = None;
+            self.dsh_cancellation = None;
         }
         self.log = None;
         self.model = None;

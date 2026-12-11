@@ -5,6 +5,7 @@ mod delivery;
 mod interaction;
 mod native_launch;
 
+pub(crate) use bridge::stdio as mcp_stdio;
 pub use bridge::{Action, Bridge, Caller, Request, Response};
 pub use child::{ChildOutcome, Launch};
 pub use delivery::NativeDelivery;

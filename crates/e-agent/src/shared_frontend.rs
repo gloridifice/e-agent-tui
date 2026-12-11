@@ -14,9 +14,9 @@ use e_runtime::{
     mcp::{McpEvent, McpRequest},
     prompt_queue::{PendingPrompt, PromptDelivery, SharedQueueRow},
     shared_session::{
-        cancellable_submission, Action, AttachMode, AttachTarget, ChildDecision, ChildTaskStatus,
-        ClientMessage, Control, Cursor, HistoryEntry, HistoryFact, Route, ServerMessage,
-        Submission, SubmissionPhase, SubmissionProgress, Update,
+        cancellable_submission, Action, AttachMode, AttachTarget, BranchChoice, BranchContinuation,
+        BranchPoint, ChildDecision, ChildTaskStatus, ClientMessage, Control, Cursor, HistoryEntry,
+        HistoryFact, Route, ServerMessage, Submission, SubmissionPhase, SubmissionProgress, Update,
     },
     AgentEvent, BackendId, Binding, PromptInput,
 };
@@ -45,6 +45,7 @@ mod models;
 mod private_drafts;
 mod private_effects;
 mod shell;
+mod workspace;
 use child_decisions::ChildDecisions;
 use private_drafts::{Drafts, CHECKPOINT_INTERVAL};
 use private_effects::{FileOpener, PrivatePorts};
@@ -338,6 +339,13 @@ struct Attachment {
     children: Vec<ChildDecision>,
     child_tasks: Vec<ChildTaskStatus>,
     submissions: Vec<Submission>,
+    branch: Option<BranchResult>,
+}
+
+struct BranchResult {
+    conversation: String,
+    editor: Option<String>,
+    continuation: BranchContinuation,
 }
 
 struct HistoryPage {
@@ -445,6 +453,7 @@ async fn attach_timed(
             children: children.unwrap_or_default(),
             child_tasks: child_tasks.unwrap_or_default(),
             submissions: submissions.unwrap_or_default(),
+            branch: None,
         })
     })
     .await
@@ -511,7 +520,7 @@ async fn run(
         ),
     };
     let mut private_inputs = HashMap::new();
-    let (mut client, reader) = new_client(
+    let (client, reader) = new_client(
         attached,
         config,
         themes,
@@ -524,29 +533,21 @@ async fn run(
     }
     phases.mark("frontend configuration and state");
     let reporter = herdr::Reporter::from_env();
-    let result = client
-        .run_terminal(
-            &endpoint,
-            &mut phases,
-            reader,
-            executable,
-            &mut drafts,
-            &mut private_inputs,
-            reporter.as_ref(),
-        )
-        .await;
+    let result = workspace::run(
+        (client, reader),
+        &endpoint,
+        &mut phases,
+        executable,
+        &mut drafts,
+        &mut private_inputs,
+        reporter.as_ref(),
+    )
+    .await;
     if let Some(reporter) = reporter {
         reporter.shutdown().await;
     }
     phases.flush();
-    client.shell.runner.shutdown().await;
-    if let Some(writer) = &mut client.writer {
-        let _ = send(writer, ClientMessage::Detach).await;
-    }
-    let checkpoint = client.checkpoint_draft(drafts.as_mut());
     result
-        .and(checkpoint)
-        .with_context(|| format!("Shared session {}", client.conversation.as_str()))
 }
 
 async fn new_client(
@@ -577,53 +578,27 @@ async fn new_client(
         ..
     } = attached;
     let page = page.context("Cannot resume an uncached stream")?;
-    let frontend = frontend(backend);
-    let config = config.for_backend(backend.name());
-    let theme = config.theme();
-    let mut state = RuntimeState::default();
-    state.application_conversation = true;
-    state.frontend = frontend;
-    state.pending_backend = binding.is_none().then_some(backend);
-    state.set_pending_model_route(
-        binding
-            .is_none()
-            .then(|| route_intent(backend, route.clone())),
-    );
-    state.tui.config = config.clone();
-    state.tui.interaction = InteractionModel::new(&config);
-    // Leave one local recovery slot without changing the persisted preference.
-    state.interaction.input.history_limit = config.history_limit.max(1);
-    state.session.session_cwd = Some(cwd.to_string_lossy().into_owned());
-    state.session.session_title = Some(title);
-    let shell = LocalShell::default();
-    state.shell.name = shell.runner.name();
-    let mut client = Client {
-        conversation: ConversationId::parse(&conversation)?,
+    let mut client = Client::detached(
+        ConversationId::parse(&conversation)?,
         backend,
-        route,
-        selection: None,
         cwd,
-        switching: false,
-        state: Arc::new(Mutex::new(state)),
+        route,
         config,
         themes,
-        theme,
-        file_opener: FileOpener::default(),
-        shell,
-        stream,
-        sequence,
-        control,
-        binding,
-        before: None,
-        next_id: 1,
-        pending: None,
-        mcp_replies: HashMap::new(),
-        mcp_summaries: HashMap::new(),
-        question: None,
-        children: ChildDecisions::default(),
-        queued: Vec::new(),
-        writer: Some(writer),
-    };
+    );
+    client.binding = binding;
+    client.stream = stream;
+    client.sequence = sequence;
+    client.control = control;
+    client.writer = Some(writer);
+    {
+        let mut state = client.state.lock().unwrap();
+        state.session.session_title = Some(title);
+        if binding.is_some() {
+            state.pending_backend = None;
+            state.set_pending_model_route(None);
+        }
+    }
     client.apply_preamble(page, events).await?;
     client.install_submissions(submissions);
     let mut input = std::mem::replace(
@@ -763,6 +738,9 @@ struct Client {
     before: Option<u64>,
     next_id: u64,
     pending: Option<Pending>,
+    branch_reply: Option<tokio::sync::oneshot::Sender<anyhow::Result<BranchResult>>>,
+    choosing_branch: bool,
+    branch_choices: Option<anyhow::Result<Vec<BranchChoice>>>,
     mcp_replies: HashMap<u64, String>,
     mcp_summaries: HashMap<BackendId, String>,
     question: Option<AgentEvent>,
@@ -772,306 +750,64 @@ struct Client {
 }
 
 impl Client {
-    #[allow(clippy::too_many_arguments)]
-    async fn run_terminal(
-        &mut self,
-        endpoint: &Endpoint,
-        phases: &mut PhaseTimers,
-        reader: Reader,
-        executable: Option<(BackendId, PathBuf)>,
-        drafts: &mut Option<Drafts>,
-        private_inputs: &mut HashMap<ConversationId, InputState>,
-        reporter: Option<&herdr::Reporter>,
-    ) -> anyhow::Result<()> {
-        let sync_output = std::env::var("EAGENT_DISABLE_SYNC_OUTPUT").as_deref() != Ok("1");
-        #[cfg(windows)]
-        let (mut terminal, mut events) = (
-            TerminalOwner::new_with_options(
-                e_agent::windows_input::enable_virtual_terminal_input,
-                sync_output,
-            )?,
-            ProductionTerminalEvents::new(e_agent::windows_input::native_mods),
-        );
-        #[cfg(not(windows))]
-        let (mut terminal, mut events) = (
-            TerminalOwner::new_with_options(|| Ok(()), sync_output)?,
-            ProductionTerminalEvents::new(),
-        );
-        phases.mark("terminal setup");
-        terminal.negotiate_graphics(&mut events, false).await;
-        phases.mark("terminal graphics negotiation");
-        terminal.enable_transcript_images(crate::transcript_images::load);
-        e_tui::syntax::warm_up();
-        phases.mark("syntax warm-up");
-        let mut presentation = Presentation::default();
-        let mut scheduler = FrameScheduler::new(Instant::now());
-        let mut spinner = None;
-        let mut reader = Some(reader);
-        let mut recovery = None;
-        let mut uncertain = None;
-        let mut picker = None;
-        let mut reopening = None;
-        let mut checkpoint_at = drafts
-            .as_ref()
-            .map(|_| Instant::now() + CHECKPOINT_INTERVAL);
-        let mut models = tokio::task::JoinSet::new();
-        let mut first_draw = true;
-        loop {
-            let now = Instant::now();
-            if terminal.set_herdr_fallback_cell_aspect(self.config.herdr_fallback_cell_aspect) {
-                scheduler.request(DirtyReason::Content, now);
-            }
-            Picker::sync(&mut picker, &self.state, Some(endpoint.state_dir()), || {
-                (self.conversation.clone(), self.cwd.clone())
-            });
-            if self.writer.is_none() && reader.take().is_some() {
-                self.shell.runner.cancel_active();
-                self.shell.hold = None;
-                self.mcp_replies.clear();
-                self.mcp_summaries.clear();
-                let mcp_pending = self
-                    .state
-                    .lock()
-                    .unwrap()
-                    .mcp
-                    .take()
-                    .is_some_and(|menu| menu.pending.is_some());
-                if mcp_pending {
-                    self.notice("MCP panel closed on disconnect; the operation was not retried.");
-                }
-                uncertain = self.pending.take().map(|pending| {
-                    let message = format!(
-                        "Request {} has no reply; outcome unknown. It was not retried.",
-                        pending.id
-                    );
-                    self.recover_draft(pending, message)
-                });
-                self.state.lock().unwrap().session.history_loading = false;
-                self.notice(match &uncertain {
-                    Some(message) => {
-                        format!("Shared session disconnected; reconnecting… {message}")
-                    }
-                    None => "Shared session disconnected; reconnecting…".into(),
-                });
-                recovery = Some(Box::pin(reconnect(
-                    endpoint,
-                    self.conversation.as_str().to_owned(),
-                    self.cursor(),
-                )));
-                scheduler.request(DirtyReason::Content, now);
-            }
-            self.children.show(&mut self.state.lock().unwrap());
-            if let Some(reporter) = reporter {
-                reporter.report(self.herdr_status());
-            }
-            RuntimeController::reconcile_presentation(
-                &self.state,
-                &presentation,
-                &mut scheduler,
-                now,
-            );
-            if scheduler.take_due(now).is_some() {
-                self.draw(&mut terminal, &mut presentation)?;
-                scheduler.complete(Instant::now());
-                if terminal.images_deferred() {
-                    scheduler.request(DirtyReason::Content, Instant::now());
-                }
-                if std::mem::take(&mut first_draw) {
-                    phases.mark("first draw and submit");
-                    e_tui::syntax::start_gpu_worker();
-                    models = models::probe(
-                        endpoint.state_dir().to_owned(),
-                        self.cwd.clone(),
-                        executable.clone(),
-                    );
-                }
-            }
-            let presentation_deadline = {
-                let state = self.state.lock().unwrap();
-                if animation_active(&state, now) {
-                    spinner.get_or_insert(now);
-                } else {
-                    spinner = None;
-                }
-                [
-                    spinner,
-                    state.reveal_deadline(),
-                    state
-                        .interaction
-                        .notice
-                        .deadline(self.config.copy_toast_secs),
-                    state.file_link_deadline(),
-                ]
-                .into_iter()
-                .flatten()
-                .min()
-            };
-            tokio::select! {
-                msg = async { reader.as_mut().unwrap().recv::<ServerMessage>().await }, if reader.is_some() => {
-                    match msg {
-                        Ok(Some(ServerMessage::Update { sequence, .. })) if self.sequence.checked_add(1) != Some(sequence) => {
-                            self.writer = None;
-                        }
-                        Ok(Some(msg)) => {
-                            let prompt_reply = matches!(msg, ServerMessage::Reply { .. }) &&
-                                self.pending.as_ref().is_some_and(|pending| pending.prompt.is_some());
-                            if self.inbound(msg).await? { break; }
-                            if prompt_reply {
-                                self.try_checkpoint_draft(drafts.as_mut());
-                            }
-                        },
-                        Ok(None) | Err(_) => self.writer = None,
-                    }
-                    scheduler.request(DirtyReason::Content, Instant::now());
-                }
-                attached = async { recovery.as_mut().unwrap().await }, if recovery.is_some() => {
-                    recovery = None;
-                    match attached {
-                        Ok(attachment) => {
-                            reader = Some(self.install_reconnect(attachment).await?);
-                            self.notice(format!("Shared session reconnected · {}", role(self.control)));
-                            if let Some(message) = uncertain.take() {
-                                self.error(message);
-                            }
-                        }
-                        Err(error) => {
-                            self.error(format!("Could not reconnect: {error:#}. Reopen with resume {}.", self.conversation.as_str()));
-                            if let Some(message) = uncertain.take() {
-                                self.error(message);
-                            }
-                        }
-                    }
-                    scheduler.request(DirtyReason::Content, Instant::now());
-                }
-                attached = async { reopening.as_mut().unwrap().await }, if reopening.is_some() => {
-                    reopening = None;
-                    self.switching = false;
-                    let replacement = match attached {
-                        Ok(attached) => new_client(attached, self.config.clone(), self.themes.clone(), drafts.as_mut(), private_inputs).await,
-                        Err(error) => Err(error),
-                    };
-                    match replacement {
-                        Ok((replacement, replacement_reader)) => {
-                            if let Err(error) = self.checkpoint_draft(drafts.as_mut()) {
-                                replacement.error(format!("Could not save the previous private draft: {error}"));
-                            }
-                            let input = std::mem::take(&mut self.state.lock().unwrap().interaction).input;
-                            private_inputs.insert(self.conversation.clone(), input);
-                            checkpoint_at = drafts.as_ref().map(|_| Instant::now() + CHECKPOINT_INTERVAL);
-                            recovery = None;
-                            uncertain = None;
-                            // Dropping both old socket halves detaches only this frontend.
-                            reader = Some(replacement_reader);
-                            *self = replacement;
-                            models = models::probe(endpoint.state_dir().to_owned(), self.cwd.clone(), None);
-                            presentation = Presentation::default();
-                            spinner = None;
-                        }
-                        Err(error) => self.error(format!("Could not reopen conversation: {error:#}")),
-                    }
-                    scheduler.request(DirtyReason::Content, Instant::now());
-                }
-                result = self.shell.runner.next() => {
-                    self.complete_local_shell(result).await;
-                    scheduler.request(DirtyReason::Content, Instant::now());
-                }
-                result = self.file_opener.finish() => {
-                    if let Err(error) = result {
-                        self.error(error);
-                        scheduler.request(DirtyReason::Content, Instant::now());
-                    }
-                }
-                result = models.join_next(), if !models.is_empty() => {
-                    if let Some(Ok((backend, result))) = result {
-                        self.state.lock().unwrap().publish_model_discovery(backend, result);
-                        scheduler.request(DirtyReason::Content, Instant::now());
-                    }
-                }
-                (generation, update) = Picker::next(&mut picker) => {
-                    Picker::apply(&self.state, generation, update);
-                    scheduler.request(DirtyReason::Content, Instant::now());
-                }
-                event = events.next_event() => {
-                    let Some(event) = event else { break };
-                    let event = event.map_err(anyhow::Error::msg)?;
-                    let size = match &event {
-                        Event::Resize(width, height) => TerminalSize {
-                            width: *width,
-                            height: *height,
-                        },
-                        _ => {
-                            let size = terminal.size()?;
-                            TerminalSize { width: size.width, height: size.height }
-                        }
-                    };
-                    #[cfg(unix)]
-                    if let Event::Resize(columns, rows) = &event {
-                        terminal.refresh_graphics_cell_pixels(*columns, *rows);
-                    }
-                    if self.terminal(event, size, &presentation, endpoint.state_dir(), drafts.as_mut()).await? { break; }
-                    if drafts.is_some() {
-                        checkpoint_at.get_or_insert_with(|| Instant::now() + CHECKPOINT_INTERVAL);
-                    }
-                    let (new, resume) = {
-                        let mut state = self.state.lock().unwrap();
-                        (std::mem::take(&mut state.open_new_conversation), state.resume_conversation.take())
-                    };
-                    if new || resume.is_some() {
-                        let target = if let Some(id) = resume {
-                            self.reopen_target(&id)
-                        } else if self.switching || self.pending.is_some() || self.local_shell_busy() || !self.state.lock().unwrap().is_fully_idle() || !self.queued.is_empty() {
-                            Err(anyhow::anyhow!("Wait for current work before opening a new conversation"))
-                        } else {
-                            fresh_target(None, vec![], Some(endpoint.state_dir().to_owned()), false, self.cwd.clone(), self.backend, executable.as_ref()).await.map(Some)
-                        };
-                        match target {
-                            Ok(Some(target)) => {
-                                self.switching = true;
-                                reopening = Some(Box::pin(attach(endpoint, target)));
-                            }
-                            Ok(None) => {},
-                            Err(error) => self.error(format!("Could not reopen conversation: {error:#}")),
-                        }
-                    }
-                    scheduler.request(DirtyReason::Interactive, Instant::now());
-                }
-                _ = wait_for_deadline(scheduler.presentation_deadline(presentation_deadline)) => {
-                    let now = Instant::now();
-                    let action = {
-                        let mut state = self.state.lock().unwrap();
-                        if spinner.is_some_and(|deadline| deadline <= now) {
-                            tick_spinners(&mut state, now);
-                            spinner = Some(now + animation_interval(self.config.spinner_frame_ms));
-                        }
-                        state.tick_reveals(now);
-                        state.interaction.notice.expire(self.config.copy_toast_secs, now);
-                        state.take_file_link_copy(now)
-                    };
-                    if let Some(action) = action {
-                        if self.effects(vec![action]).await? { break; }
-                    }
-                    scheduler.request(DirtyReason::Animation, now);
-                }
-                _ = wait_for_deadline(checkpoint_at) => {
-                    checkpoint_at = None;
-                    self.try_checkpoint_draft(drafts.as_mut());
-                    scheduler.request(DirtyReason::Content, Instant::now());
-                }
-                _ = wait_for_deadline(scheduler.deadline()) => {},
-                _ = terminal.wait_for_graphics_change() => {
-                    scheduler.request(DirtyReason::Content, Instant::now());
-                }
-                _ = e_tui::syntax::gpu_highlights_changed() => {
-                    scheduler.request(DirtyReason::Content, Instant::now());
-                }
-            }
+    fn detached(
+        conversation: ConversationId,
+        backend: BackendId,
+        cwd: PathBuf,
+        route: Option<ModelSelection>,
+        config: Config,
+        themes: Vec<ThemeFile>,
+    ) -> Self {
+        let config = config.for_backend(backend.name());
+        let theme = config.theme();
+        let mut state = RuntimeState::default();
+        state.application_conversation = true;
+        state.frontend = frontend(backend);
+        state.pending_backend = Some(backend);
+        state.set_pending_model_route(Some(route_intent(backend, route.clone())));
+        state.tui.config = config.clone();
+        state.tui.interaction = InteractionModel::new(&config);
+        state.interaction.input.history_limit = config.history_limit.max(1);
+        state.session.session_cwd = Some(cwd.to_string_lossy().into_owned());
+        let shell = LocalShell::default();
+        state.shell.name = shell.runner.name();
+        Self {
+            conversation,
+            backend,
+            route,
+            selection: None,
+            cwd,
+            switching: false,
+            state: Arc::new(Mutex::new(state)),
+            config,
+            themes,
+            theme,
+            file_opener: FileOpener::default(),
+            shell,
+            stream: String::new(),
+            sequence: 0,
+            control: Control {
+                controller: false,
+                generation: 0,
+            },
+            binding: None,
+            before: None,
+            next_id: 1,
+            pending: None,
+            branch_reply: None,
+            choosing_branch: false,
+            branch_choices: None,
+            mcp_replies: HashMap::new(),
+            mcp_summaries: HashMap::new(),
+            question: None,
+            children: ChildDecisions::default(),
+            queued: Vec::new(),
+            writer: None,
         }
-        terminal.restore()?;
-        Ok(())
     }
 
     fn checkpoint_draft(&self, drafts: Option<&mut Drafts>) -> anyhow::Result<()> {
-        if let Some(drafts) = drafts {
+        if let Some(drafts) = drafts.filter(|_| !self.stream.is_empty()) {
             let composer = self
                 .state
                 .lock()
@@ -1129,6 +865,49 @@ impl Client {
             self.effects(actions).await?;
         }
         Ok(())
+    }
+
+    async fn install_new_side(&mut self, attached: Attachment) -> anyhow::Result<Reader> {
+        self.conversation = ConversationId::parse(&attached.conversation)?;
+        self.cwd = attached.cwd;
+        self.binding = attached.binding;
+        self.install_route(Route {
+            backend: attached.backend,
+            model: attached.route,
+        });
+        self.state.lock().unwrap().session.session_cwd =
+            Some(self.cwd.to_string_lossy().into_owned());
+        let page = attached
+            .page
+            .context("Side attachment omitted its initial history")?;
+        self.apply_preamble(page, attached.events).await?;
+        self.state.lock().unwrap().session.session_title = Some(attached.title);
+        self.control = attached.control;
+        self.stream = attached.stream;
+        self.sequence = attached.sequence;
+        self.writer = Some(attached.writer);
+        if let Some(branch) = attached.branch {
+            let mut state = self.state.lock().unwrap();
+            let untouched = state.interaction.input.buf.is_empty()
+                && state.interaction.input.history.is_empty()
+                && state.interaction.queue.is_empty();
+            if let Some(editor) = branch.editor.filter(|_| untouched) {
+                state.interaction.input.restore_text(editor);
+            }
+            drop(state);
+            self.notice(match branch.continuation {
+                BranchContinuation::Native => "Side conversation inherited native context",
+                BranchContinuation::HistoryHandoff => "Side conversation copied e history; the next send starts a fresh agent with a history reference",
+                BranchContinuation::FreshWithoutHistory => "Side conversation copied e history; DSH starts fresh and does not inherit that context",
+                BranchContinuation::HistoryOnly => "Side conversation copied e history only; this branch is read-only on the current backend",
+            });
+        } else {
+            self.notice(format!(
+                "Shared Pi side session {}",
+                self.conversation.as_str()
+            ));
+        }
+        Ok(attached.reader)
     }
 
     async fn install_reconnect(&mut self, attached: Attachment) -> anyhow::Result<Reader> {
@@ -1225,51 +1004,6 @@ impl Client {
                 }
             }
         }
-    }
-
-    fn draw(
-        &self,
-        terminal: &mut TerminalOwner,
-        presentation: &mut Presentation,
-    ) -> anyhow::Result<()> {
-        let mut candidate = None;
-        let queue = queue_projection(&self.queued);
-        terminal.draw(|frame| {
-            let mut state = self.state.lock().unwrap();
-            let mut interaction = std::mem::take(&mut state.interaction);
-            let output = e_tui::ui::render_with_cursor_and_selection(
-                frame,
-                &mut state,
-                &interaction.input,
-                &mut interaction.scroll,
-                &self.theme,
-                RenderOverlays {
-                    help_visible: interaction.help_visible,
-                    help_scroll: Some(&mut interaction.help_scroll),
-                    toast: interaction
-                        .notice
-                        .visible_text(self.config.copy_toast_secs, Instant::now()),
-                    input_page: interaction.input_page.as_mut(),
-                    settings: None,
-                    approval: interaction.approval.as_ref(),
-                    queue: &queue,
-                    pane_resize: interaction.pane_resize,
-                },
-                &interaction.mouse_selection,
-                presentation,
-            );
-            if interaction.mouse_selection.is_dragging() {
-                e_tui::ui::suppress_graphics(frame.area());
-            }
-            candidate = Some(output.presentation);
-            state.interaction = interaction;
-            output.cursor
-        })?;
-        if let Some(candidate) = candidate {
-            let mut state = self.state.lock().unwrap();
-            presentation.commit(candidate, &mut state.interaction.mouse_selection);
-        }
-        Ok(())
     }
 
     async fn terminal(
@@ -1387,19 +1121,16 @@ impl Client {
         }) {
             interaction.approval = approval;
         }
-        let (prompt, record, task, model, worktree, unsupported) = {
+        let (prompt, record, task, model, worktree) = {
             let mut state = self.state.lock().unwrap();
             state.pending_backend = self.binding.is_none().then_some(self.backend);
             state.interaction = interaction;
-            let unsupported = !state.side_commands.is_empty();
-            state.side_commands.clear();
             (
                 state.first_send.take(),
                 state.first_record.take(),
                 state.app_task_action.take(),
                 state.take_model_route_intent(),
                 state.worktree_command.take(),
-                unsupported,
             )
         };
         if answered_question {
@@ -1453,9 +1184,6 @@ impl Client {
                     .set_pending_model_route(Some(selection.clone()));
                 self.selection = Some(selection);
             }
-        }
-        if unsupported {
-            self.error("This command is unavailable in shared sessions");
         }
         if record.is_some() || prompt.is_some() {
             self.try_checkpoint_draft(drafts);
@@ -1572,6 +1300,40 @@ impl Client {
                     self.apply_mcp(event);
                 }
             }
+            ServerMessage::BranchChoices { id, choices } => {
+                anyhow::ensure!(
+                    self.choosing_branch
+                        && self
+                            .pending
+                            .as_ref()
+                            .is_some_and(|request| request.id == id),
+                    "Unexpected branch choices reply {id}"
+                );
+                self.pending = None;
+                self.choosing_branch = false;
+                self.branch_choices = Some(Ok(choices));
+            }
+            ServerMessage::Branched {
+                id,
+                conversation,
+                editor,
+                continuation,
+            } => {
+                anyhow::ensure!(
+                    self.pending
+                        .as_ref()
+                        .is_some_and(|request| request.id == id),
+                    "Unexpected side branch reply {id}"
+                );
+                self.pending = None;
+                if let Some(reply) = self.branch_reply.take() {
+                    let _ = reply.send(Ok(BranchResult {
+                        conversation,
+                        editor,
+                        continuation,
+                    }));
+                }
+            }
             ServerMessage::Reply { id, error } => {
                 if let Some(local_id) = self.mcp_replies.remove(&id) {
                     if let Some(error) = error {
@@ -1589,7 +1351,15 @@ impl Client {
                     "Unexpected shared session Reply {id}"
                 );
                 let mut pending = self.pending.take().unwrap();
-                if let Some(shell) = pending.shell.take() {
+                if std::mem::take(&mut self.choosing_branch) {
+                    self.branch_choices = Some(Err(anyhow::anyhow!(
+                        error.unwrap_or_else(|| "Missing branch choices".into())
+                    )));
+                } else if let Some(reply) = self.branch_reply.take() {
+                    let _ = reply.send(Err(anyhow::anyhow!(
+                        error.unwrap_or_else(|| "Missing side branch result".into())
+                    )));
+                } else if let Some(shell) = pending.shell.take() {
                     self.local_shell_reply(id, shell, error).await;
                 } else if let Some(error) = error {
                     let message = self.recover_draft(pending, error);
@@ -1796,7 +1566,11 @@ impl Client {
         }));
     }
 
-    fn project(&mut self, event: AgentEvent) -> Vec<UiAction> {
+    fn project(&mut self, mut event: AgentEvent) -> Vec<UiAction> {
+        if let AgentEvent::Catalog(e_runtime::agent::CatalogEvent::Commands(commands)) = &mut event
+        {
+            commands.retain(|command| command.name != "side");
+        }
         match &event {
             // The service owns history; a native snapshot is not an additional page.
             AgentEvent::Timeline(

@@ -453,6 +453,11 @@ impl Actor {
             RuntimeCommand::ExportHistory(request) => {
                 return self.export_history(wire, operation, request).await
             }
+            RuntimeCommand::PrepareBranch { .. } => {
+                return Err(unsupported(
+                    "Codex branches use a separate app-server exchange",
+                ))
+            }
             RuntimeCommand::HostToolResponse(_) => {
                 return Err(unsupported("Codex host tools are not registered"))
             }
@@ -1056,6 +1061,14 @@ impl Actor {
                 let reply: TurnReply = decode_value(value)?;
                 bind_turn(active, &reply.turn)?;
                 active.rpc = None;
+                if self.shared_steering {
+                    self.output
+                        .send(
+                            Some(operation),
+                            RuntimeEventKind::NativeInputAnchor(reply.turn.id.clone()),
+                        )
+                        .await?;
+                }
                 self.interaction(
                     Some(operation),
                     InteractionEvent::PromptAdmission {

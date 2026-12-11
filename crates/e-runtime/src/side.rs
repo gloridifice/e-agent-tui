@@ -28,6 +28,7 @@ pub struct SideSessionSeed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidePreparationResult {
     Ready(SideSessionSeed),
+    Unavailable,
     Cancelled,
     Failed(String),
 }

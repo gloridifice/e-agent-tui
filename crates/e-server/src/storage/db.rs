@@ -359,6 +359,134 @@ impl Database {
         Ok(bindings)
     }
 
+    pub(super) fn branch_choices(
+        &self,
+        id: &ConversationId,
+    ) -> Result<Vec<e_runtime::shared_session::BranchChoice>> {
+        let mut query = self.sql.prepare(
+            "SELECT seq, substr(json_extract(body, '$.text'), 1, 160) FROM records
+             WHERE conversation = ? AND json_extract(body, '$.kind') = 'user'
+             ORDER BY seq DESC LIMIT 128",
+        )?;
+        let rows = query.query_map([id], |row| {
+            let sequence = Watermark(row.get(0)?).sequence();
+            let text: String = row.get(1)?;
+            let label = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            Ok(e_runtime::shared_session::BranchChoice { sequence, label })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn branch_anchor(
+        &self,
+        source: &ConversationId,
+        point: e_runtime::shared_session::BranchPoint,
+        binding: &BindingId,
+    ) -> Result<Option<String>> {
+        let sequence = match point {
+            e_runtime::shared_session::BranchPoint::SettledHead => return Ok(None),
+            e_runtime::shared_session::BranchPoint::BeforeLatestUser => None,
+            e_runtime::shared_session::BranchPoint::BeforeUser { sequence } => Some(
+                Watermark::from_sequence(sequence)
+                    .ok_or(Error::Invalid("invalid branch record sequence"))?
+                    .0,
+            ),
+        };
+        Ok(self.sql.query_row(
+            "SELECT native_item FROM records WHERE conversation = ?1 AND binding = ?3 AND seq = (
+                SELECT max(seq) FROM records WHERE conversation = ?1 AND (?2 IS NULL OR seq = ?2)
+                AND json_extract(body, '$.kind') = 'user')",
+            params![source, sequence, binding], |row| row.get(0),
+        ).optional()?.flatten())
+    }
+
+    pub(super) fn branch_history(
+        &mut self,
+        source: &ConversationId,
+        target: &ConversationId,
+        point: e_runtime::shared_session::BranchPoint,
+        route: &str,
+        native: Option<Binding>,
+    ) -> Result<Option<String>> {
+        use e_runtime::shared_session::BranchPoint;
+        let tx = self.sql.transaction_with_behavior(Immediate)?;
+        let (before, editor) = match point {
+            BranchPoint::SettledHead => {
+                let before: Option<i64> = tx.query_row(
+                    "SELECT min(r.seq) FROM records r JOIN deliveries d
+                     ON d.conversation = r.conversation AND d.binding = r.binding AND d.run = r.run
+                     WHERE r.conversation = ? AND d.state < ?",
+                    params![source, DeliveryState::Settled as i64],
+                    |row| row.get(0),
+                )?;
+                (before, None)
+            }
+            BranchPoint::BeforeLatestUser | BranchPoint::BeforeUser { .. } => {
+                let sequence = match point {
+                    BranchPoint::BeforeUser { sequence } => Some(
+                        Watermark::from_sequence(sequence)
+                            .ok_or(Error::Invalid("invalid branch record sequence"))?
+                            .0,
+                    ),
+                    _ => None,
+                };
+                let (before, editor) = tx
+                    .query_row(
+                        "SELECT seq, json_extract(body, '$.text') FROM records
+                     WHERE conversation = ?1 AND (?2 IS NULL OR seq = ?2)
+                     AND json_extract(body, '$.kind') = 'user' ORDER BY seq DESC LIMIT 1",
+                        params![source, sequence],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?
+                    .ok_or(Error::Missing("no matching saved user message to fork"))?;
+                (Some(before), Some(editor))
+            }
+        };
+        let inserted = tx.execute(
+            "INSERT INTO conversations (id, workspace, title, project_root, git_common_dir, worktree_root, saved, shared_route)
+             SELECT ?2, workspace, title, project_root, git_common_dir, worktree_root, 1, ?3
+             FROM conversations WHERE id = ?1 AND deleted = 0",
+            params![source, target, route],
+        )?;
+        if inserted != 1 {
+            return Err(Error::Missing("branch source is no longer available"));
+        }
+        let through = before.map_or(i64::MAX, |seq| seq - 1);
+        // Bindings and runs are transcript grouping only; the target has no live or native ownership.
+        tx.execute(
+            "INSERT INTO bindings (conversation, id, agent_instance, compatibility)
+             SELECT ?2, b.id, b.agent_instance, 'branch-history' FROM bindings b
+             WHERE b.conversation = ?1 AND EXISTS (SELECT 1 FROM records r
+                 WHERE r.conversation = b.conversation AND r.binding = b.id AND r.seq <= ?3)",
+            params![source, target, through],
+        )?;
+        tx.execute(
+            "INSERT INTO runs (conversation, binding, id)
+             SELECT DISTINCT ?2, binding, run FROM records
+             WHERE conversation = ?1 AND seq <= ?3 AND run IS NOT NULL",
+            params![source, target, through],
+        )?;
+        tx.execute(
+            "INSERT INTO records (conversation, id, binding, run, body, centered_notice)
+             SELECT ?2, id, binding, run, body, centered_notice FROM records
+             WHERE conversation = ?1 AND seq <= ?3 ORDER BY seq",
+            params![source, target, through],
+        )?;
+        if let Some(binding) = native {
+            let native = binding
+                .native
+                .ok_or(Error::Invalid("missing branch continuation"))?;
+            tx.execute(
+                "INSERT INTO bindings (conversation, id, agent_instance, compatibility, resume_ref, source_id, covered_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT coalesce(max(seq), 0) FROM records WHERE conversation = ?1))",
+                params![target, binding.id, binding.agent_instance, binding.compatibility, native.resume_ref, native.source_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(editor)
+    }
+
     pub(super) fn append(&mut self, id: &ConversationId, record: Record) -> Result<Watermark> {
         let dir = self.artifact_dir(id)?;
         let tx = self.sql.transaction_with_behavior(Immediate)?;

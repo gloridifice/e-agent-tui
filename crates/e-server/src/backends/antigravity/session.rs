@@ -21,14 +21,12 @@ use e_runtime::{
 use serde_json::{json, Value};
 use tokio::time::{sleep_until, timeout, Instant};
 
+use crate::native_acp::{rpc_error, Frame, RpcError, Transport, MAX_FRAME};
+
 use super::{
     catalog::{Catalog, Field, PROVIDER},
-    error,
-    transport::{Transport, MAX_FRAME},
-    wire::{
-        self, bounded, Frame, NativeCapabilities, Permission, PermissionOption, RpcError,
-        SessionUpdate,
-    },
+    error, transport,
+    wire::{self, bounded, NativeCapabilities, Permission, PermissionOption, SessionUpdate},
 };
 
 const CONTROL_LIMIT: Duration = Duration::from_secs(12);
@@ -94,6 +92,7 @@ struct Session {
     native: NativeCapabilities,
     catalog: Catalog,
     permission_review: bool,
+    managed_mcp: bool,
     system_guidance: Vec<String>,
     guidance_delivered: bool,
     // ACP has no whole-session idle fence for observed detached work or loaded sessions.
@@ -157,6 +156,7 @@ pub(crate) async fn run(
     executable: Option<PathBuf>,
     launch: LaunchRequest,
     permission_review: bool,
+    managed: (bool, Option<Value>),
     mut endpoint: RuntimeEndpoint,
 ) -> Result<(), RuntimeError> {
     if *endpoint.shutdown.borrow() {
@@ -171,12 +171,12 @@ pub(crate) async fn run(
             )
         })?;
     let full_access = launch.policy == e_runtime::LaunchPolicy::FullAccess;
-    let mut transport = Transport::spawn(&executable, &launch.cwd, full_access)?;
+    let mut transport = transport::spawn(&executable, &launch.cwd, full_access)?;
     let mut shutdown = endpoint.shutdown.clone();
     let setup = tokio::select! {
         biased;
         _ = shutdown.wait_for(|stop| *stop) => Ok(None),
-        result = setup(&mut transport, launch, permission_review, &endpoint) => result.map(Some),
+        result = setup(&mut transport, launch, permission_review, managed, &endpoint) => result.map(Some),
     };
     let result = match setup {
         Ok(Some(mut session)) => {
@@ -225,21 +225,45 @@ pub(crate) async fn run(
         Ok(None) => Ok(()),
         Err(err) => Err(err),
     };
-    transport.close().await.and(result)
+    transport
+        .close()
+        .await
+        .map_err(transport::cleanup_error)
+        .and(result)
 }
 
 async fn setup(
     transport: &mut Transport,
     launch: LaunchRequest,
     permission_review: bool,
+    (authenticate, managed_mcp_stdio): (bool, Option<Value>),
     endpoint: &RuntimeEndpoint,
 ) -> Result<Session, RuntimeError> {
     let initialized = wire::Initialize::parse(
         exchange(transport, "initialize", wire::initialize(), None).await?,
     )?;
+    if authenticate {
+        if !initialized
+            .auth_methods
+            .iter()
+            .any(|method| method.id == "oauth-personal")
+        {
+            return Err(error(RuntimeErrorKind::Unsupported, "Experimental Antigravity delegation requires the native oauth-personal authentication method"));
+        }
+        exchange(
+            transport,
+            "authenticate",
+            json!({"methodId":"oauth-personal"}),
+            None,
+        )
+        .await?;
+    }
     let native = initialized.agent_capabilities.unwrap_or_default();
+    let managed_mcp = managed_mcp_stdio.is_some();
     let mut params = json!({"cwd":launch.cwd,"mcpServers":[]});
-    if let Some(mcp) = launch.host_mcp.as_ref().filter(|_| native.http_mcp()) {
+    if let Some(stdio) = managed_mcp_stdio.filter(|_| !native.advertises_http_mcp()) {
+        params["mcpServers"] = json!([stdio]);
+    } else if let Some(mcp) = launch.host_mcp.as_ref().filter(|_| native.http_mcp()) {
         params["mcpServers"] = json!([{
             "type":"http", "name":mcp.name, "url":mcp.url,
             "headers":[{"name":"Authorization", "value":format!("Bearer {}", mcp.bearer_token)}]
@@ -340,6 +364,7 @@ async fn setup(
         native,
         catalog: Catalog::from_setup(&setup),
         permission_review,
+        managed_mcp,
         system_guidance: launch.system_guidance,
         guidance_delivered: append_guidance,
         uncertain: method != "session/new",
@@ -507,23 +532,13 @@ async fn exchange(
     params: Value,
     mut replay: Option<(&str, &mut Replay)>,
 ) -> Result<Value, RuntimeError> {
-    timeout(CONTROL_LIMIT, async {
-        let expected = transport.request(method, params).await?;
-        loop {
-            match transport.recv().await? {
-                Frame::Reply { id, result } if id == expected => {
-                    return result.map_err(|e| e.report(method))
-                }
-                Frame::Reply { .. } => {
-                    return Err(error(
-                        RuntimeErrorKind::Transport,
-                        "Unexpected ACP reply ID",
-                    ))
-                }
-                Frame::Call { id, method, .. } => {
-                    refuse(transport, id, &method).await?;
-                }
-                Frame::Notification { method, params } if method == "session/update" => {
+    transport
+        .exchange(
+            method,
+            params,
+            CONTROL_LIMIT,
+            |method, params| {
+                if method == "session/update" {
                     if let Some((session, buffer)) = replay.as_mut() {
                         let update: SessionUpdate = wire::decode(params, "session update")?;
                         if update.session_id == *session {
@@ -531,30 +546,28 @@ async fn exchange(
                         }
                     }
                 }
-                Frame::Notification { .. } => {}
-            }
-        }
-    })
-    .await
-    .map_err(|_| {
-        error(
-            RuntimeErrorKind::Uncertain,
-            format!("ACP {method} deadline exceeded"),
+                Ok(())
+            },
+            |id, method, _| refusal(id, method),
         )
-    })?
+        .await?
+        .map_err(|err| wire::report_rpc_error(err, method))
 }
 
-async fn refuse(transport: &mut Transport, id: Value, method: &str) -> Result<(), RuntimeError> {
-    let response = if method == "session/request_permission" {
+fn refusal(id: Value, method: &str) -> Value {
+    if method == "session/request_permission" {
         wire::permission_response(&id, None)
     } else {
-        wire::rpc_error(
+        rpc_error(
             id,
             -32601,
             "This eagent client has no handler for the requested operation",
         )
-    };
-    transport.send(&response).await
+    }
+}
+
+async fn refuse(transport: &mut Transport, id: Value, method: &str) -> Result<(), RuntimeError> {
+    transport.send(&refusal(id, method)).await
 }
 
 impl Session {
@@ -572,7 +585,11 @@ impl Session {
             questions: Support::Unavailable("Antigravity ACP question mapping is not qualified".into()),
             native_child_observation: Support::Unavailable("Only tool-call/batch labels are projected; child identity and settlement are not qualified".into()),
             native_child_control: Support::Unsupported,
-            host_tools: Support::Unavailable("No qualified per-session MCP callback and authority binding".into()),
+            host_tools: if self.managed_mcp {
+                Support::Available { constraints: vec!["Experimental binding-scoped application MCP; managed calls require an admitted run".into()] }
+            } else {
+                Support::Unavailable("Experimental application MCP is disabled for this session".into())
+            },
             ..Capabilities::default()
         }
     }
@@ -658,6 +675,12 @@ impl Session {
         let op = Some(operation);
         let command = match envelope.command {
             RuntimeCommand::Agent(command) => command,
+            RuntimeCommand::PrepareBranch { .. } => {
+                return Err(error(
+                    RuntimeErrorKind::Unsupported,
+                    "Antigravity does not expose native branches",
+                ))
+            }
             RuntimeCommand::ExportHistory(_) => {
                 return Err(error(
                     RuntimeErrorKind::Unsupported,
@@ -787,7 +810,7 @@ impl Session {
             loop {
                 match transport.recv().await? {
                     Frame::Reply { id, result } if id == expected => {
-                        return result.map_err(|e| e.report(method))
+                        return result.map_err(|err| wire::report_rpc_error(err, method))
                     }
                     Frame::Reply { .. } => {
                         return Err(error(
@@ -1079,7 +1102,7 @@ impl Session {
             }
             Err(err) => {
                 let code = err.code;
-                let mut failure = err.report("session/prompt");
+                let mut failure = wire::report_rpc_error(err, "session/prompt");
                 failure.kind = if matches!(code, -32601 | -32602 | -32000) {
                     RuntimeErrorKind::Rejected
                 } else {
@@ -1486,11 +1509,7 @@ impl Session {
             Ok(request) => request,
             Err(_) => {
                 return transport
-                    .send(&wire::rpc_error(
-                        id,
-                        -32602,
-                        "Invalid ACP permission request",
-                    ))
+                    .send(&rpc_error(id, -32602, "Invalid ACP permission request"))
                     .await
             }
         };

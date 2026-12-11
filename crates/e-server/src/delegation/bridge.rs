@@ -1,4 +1,5 @@
 mod mcp;
+pub(crate) mod stdio;
 
 use std::{io, time::Duration};
 
@@ -100,7 +101,7 @@ pub struct Bridge {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
     DefaultRunner,
-    SharedCodex,
+    SharedMcp,
     SharedPi,
 }
 
@@ -109,8 +110,8 @@ impl Bridge {
         Self::open(Scope::DefaultRunner).await
     }
 
-    pub(crate) async fn shared_codex() -> io::Result<Self> {
-        Self::open(Scope::SharedCodex).await
+    pub(crate) async fn shared_mcp() -> io::Result<Self> {
+        Self::open(Scope::SharedMcp).await
     }
 
     pub(crate) async fn shared_pi() -> io::Result<Self> {
@@ -208,7 +209,7 @@ impl Drop for Bridge {
 
 async fn serve(mut socket: TcpStream, send: mpsc::Sender<Request>, auth: String, scope: Scope) {
     let response = match timeout(IO_LIMIT, parse(&mut socket, &auth)).await {
-        Ok(Ok((Route::Tasks, _))) if scope == Scope::SharedCodex => {
+        Ok(Ok((Route::Tasks, _))) if scope == Scope::SharedMcp => {
             Response::error(403, "The companion route is available only to Pi parents")
         }
         Ok(Ok((Route::Tasks, body))) => match serde_json::from_slice::<Call>(&body) {

@@ -36,9 +36,9 @@ User instructions take precedence; follow these defaults otherwise.
 - Assign work sharing the same context to one subagent; do not spawn separate subagents per file, command, or small fix.
 
 ## Entry Point & Capabilities
-- Use `e_delegate` as the sole delegation entry point (including for the same agent); never call native subagent tools directly or run an agent CLI via shell.
+- Prefer `e_delegate` for managed delegation (including for the same agent). Native subagent tools may still be available, but their results are not managed by `e`.
 - Call `e_capabilities` once per session before the first `e_delegate`, and again only after an error.
-- Choose an available `Pi`, `Codex`, or `Antigravity` target; if a requested agent or capability is unavailable, state the limitation. Capabilities do not grant file, network, or approval rights.
+- Choose an available target from `e_capabilities`; if a requested agent or capability is unavailable, state the limitation. Capabilities do not grant file, network, or approval rights.
 
 ## `e_delegate` Rules
 - Each call starts a fresh native session with no parent history and normal target permissions.

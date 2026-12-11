@@ -1211,7 +1211,9 @@ impl InputState {
                             self.suggest = None;
                             return;
                         }
-                        let matches: Vec<String> = crate::command_catalog::SIDE_ARGUMENTS
+                        let matches: Vec<String> = catalogs
+                            .side_arguments
+                            .unwrap_or(crate::command_catalog::SIDE_ARGUMENTS)
                             .iter()
                             .filter(|name| name.starts_with(query))
                             .map(|name| format!("/side {name}"))

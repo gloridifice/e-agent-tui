@@ -222,6 +222,10 @@ pub enum RuntimeCommand {
     Agent(AgentRequest),
     HostToolResponse(HostToolResponse),
     ExportHistory(crate::HistoryExportRequest),
+    PrepareBranch {
+        directory: PathBuf,
+        before_user: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -250,6 +254,9 @@ pub enum RuntimeEventKind {
     Retrying(bool),
     /// The current run demonstrated the native correlation required for steering.
     SteeringAvailable,
+    /// The adapter correlated the regular input with a native branch anchor.
+    NativeInputAnchor(String),
+    PreparedBranch(Option<NativeContinuation>),
     /// The backend confirmed that this operation did not enter its steering queue.
     SteerDeferred,
     /// The backend confirmed consumption of this operation in the enclosing run.

@@ -1065,7 +1065,23 @@ fn server_production_modules_are_acyclic_and_isolated() {
     let server_graph = production_graph(&server_root.join("src"));
     assert_no_cycles("e-server", &server_graph);
 
+    let belongs_to = |module: &str, root: &str| {
+        module == root
+            || module
+                .strip_prefix(root)
+                .is_some_and(|suffix| suffix.starts_with("::"))
+    };
     for (module, edges) in &server_graph {
+        if module == "backends" {
+            assert!(
+                edges.is_empty(),
+                "common backend helpers must not depend on other modules: {edges:?}"
+            );
+        }
+        if belongs_to(module, "native_acp") {
+            assert!(edges.iter().all(|target| belongs_to(target, "native_acp")),
+                "shared ACP transport must not depend on provider or application modules: {module} -> {edges:?}");
+        }
         let Some(backend) = module.strip_prefix("backends::") else {
             continue;
         };
@@ -1073,10 +1089,10 @@ fn server_production_modules_are_acyclic_and_isolated() {
         let prefix = format!("backends::{provider}");
         for target in edges {
             assert!(
-                target == &prefix
-                    || target
-                        .strip_prefix(&prefix)
-                        .is_some_and(|suffix| suffix.starts_with("::")),
+                belongs_to(target, &prefix)
+                    || target == "backends"
+                    || (matches!(provider, "antigravity" | "dsh")
+                        && belongs_to(target, "native_acp")),
                 "backend module {module} must not depend on {target}"
             );
         }

@@ -1,0 +1,861 @@
+use std::{
+    fs::{self, OpenOptions},
+    io::{BufRead, Write},
+    path::Path,
+    process::{ExitCode, Stdio},
+    time::Duration,
+};
+
+use e_runtime::{
+    agent::{AgentStatus, InteractionEvent, SessionEvent, TimelineEvent, TimelineFact},
+    local_ipc::{Connection, Endpoint},
+    prompt_queue::PromptDelivery,
+    shared_session::{Action, AttachTarget, ClientMessage, Route, ServerMessage, Update},
+    AgentEvent, ApprovalDecision, ApprovalKey, BackendId, Binding,
+};
+use e_server::storage::{ConversationId, Store, TaskChildState, TaskDeliveryState};
+use serde_json::{json, Value};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, Command},
+    time::{sleep, timeout},
+};
+
+pub fn main() -> ExitCode {
+    match std::env::args().nth(1).as_deref() {
+        Some("--state-dir") => e_server::cli::main(),
+        Some("--profile") => {
+            peer();
+            ExitCode::SUCCESS
+        }
+        Some("--native") => {
+            run(native(), 100);
+            ExitCode::SUCCESS
+        }
+        Some("--managed-live") => {
+            run(managed_live(), 85);
+            ExitCode::SUCCESS
+        }
+        _ => {
+            run(
+                async {
+                    fixture().await;
+                    unconfirmed("process-death").await;
+                    unconfirmed("unowned-cancel").await;
+                    incompatible().await;
+                },
+                45,
+            );
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn run(future: impl std::future::Future<Output = ()>, seconds: u64) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            timeout(Duration::from_secs(seconds), future)
+                .await
+                .expect("DSH ACP test timed out");
+        });
+}
+
+struct Client {
+    connection: Connection,
+    generation: u64,
+    binding: Option<Binding>,
+    next_id: u64,
+    inbox: Vec<ServerMessage>,
+    conversation: String,
+}
+
+impl Client {
+    async fn start(root: &Path, cwd: &Path, native: Option<&Value>) -> (Self, Child) {
+        let endpoint = Endpoint::new(root.join("state")).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = Command::new(&exe);
+        cmd.arg("--state-dir")
+            .arg(endpoint.state_dir())
+            .env("EAGENT_EXPERIMENTAL_DSH_ACP", "1")
+            .kill_on_drop(true);
+        if let Some(config) = native {
+            for (key, _) in std::env::vars_os() {
+                let upper = key.to_string_lossy().to_ascii_uppercase();
+                if upper.starts_with("DSH_")
+                    || upper.starts_with("DEEPSEEK_")
+                    || matches!(
+                        upper.as_str(),
+                        "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NODE_USE_ENV_PROXY"
+                    )
+                {
+                    cmd.env_remove(key);
+                }
+            }
+            cmd.env_remove("EAGENT_DSH_ACP_EXECUTABLE")
+                .env("DSH_HOME", cwd.join("home"))
+                .env("HOME", cwd)
+                .env("USERPROFILE", cwd)
+                .env("DEEPSEEK_BASE_URL", config["baseUrl"].as_str().unwrap())
+                .env("DEEPSEEK_API_KEY", if config["live"] == true {
+                    std::env::var_os("DEEPSEEK_API_KEY").filter(|key| !key.is_empty())
+                        .expect("set DEEPSEEK_API_KEY to a credential authorized for the live probe")
+                } else { "sk-local-acp-probe".into() })
+                .env("DSH_TELEMETRY_DISABLED", "1")
+                .env("NO_PROXY", "127.0.0.1,localhost")
+                .env("DSH_PERMISSION_MODE", "workspace-write");
+        } else {
+            cmd.env("EAGENT_DSH_ACP_EXECUTABLE", &exe);
+        }
+        let mut server = cmd.spawn().unwrap();
+        let mut connection = loop {
+            assert!(server.try_wait().unwrap().is_none());
+            if let Ok(connection) = endpoint.connect().await {
+                break connection;
+            }
+            sleep(Duration::from_millis(15)).await;
+        };
+        connection
+            .send(&ClientMessage::Attach {
+                target: AttachTarget::NewDsh {
+                    cwd: Some(cwd.to_owned()),
+                    url: "ws://127.0.0.1:9/no-bridge".into(),
+                    mode: "standard".into(),
+                },
+            })
+            .await
+            .unwrap();
+        let response = connection.recv::<ServerMessage>().await.unwrap().unwrap();
+        let ServerMessage::Attached {
+            binding: None,
+            control,
+            conversation,
+            backend: BackendId::Dsh,
+            ..
+        } = response
+        else {
+            panic!(
+                "expected detached DSH attachment: {}",
+                serde_json::to_string(&response).unwrap()
+            )
+        };
+        assert!(control.controller);
+        (
+            Self {
+                connection,
+                binding: None,
+                generation: control.generation,
+                next_id: 1,
+                inbox: Vec::new(),
+                conversation,
+            },
+            server,
+        )
+    }
+
+    async fn act(&mut self, action: Action) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.connection
+            .send(&ClientMessage::Act {
+                id,
+                generation: self.generation,
+                binding: self.binding,
+                action,
+            })
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn submit(&mut self, text: &str) -> u64 {
+        self.act(Action::Submit {
+            text: text.into(),
+            route: Route {
+                backend: BackendId::Dsh,
+                model: None,
+            },
+            delivery: PromptDelivery::Asap,
+        })
+        .await
+    }
+
+    async fn receive(&mut self) -> ServerMessage {
+        let msg = self.connection.recv().await.unwrap().unwrap();
+        if let ServerMessage::Update {
+            update: Update::Binding(binding),
+            ..
+        } = &msg
+        {
+            self.binding = *binding;
+        }
+        if let ServerMessage::Error { message } = &msg {
+            panic!("{message}");
+        }
+        msg
+    }
+
+    async fn receive_until(&mut self, predicate: impl Fn(&ServerMessage) -> bool) -> ServerMessage {
+        if let Some(i) = self.inbox.iter().position(&predicate) {
+            return self.inbox.remove(i);
+        }
+        loop {
+            let msg = self.receive().await;
+            if predicate(&msg) {
+                return msg;
+            }
+            self.inbox.push(msg);
+        }
+    }
+
+    async fn reply(&mut self, id: u64) -> Option<String> {
+        let ServerMessage::Reply { error, .. } = self
+            .receive_until(
+                |msg| matches!(msg, ServerMessage::Reply { id: actual, .. } if *actual == id),
+            )
+            .await
+        else {
+            unreachable!()
+        };
+        error
+    }
+
+    async fn ready_prompt(&mut self) {
+        self.receive_until(|msg| {
+            matches!(
+                msg,
+                ServerMessage::Update {
+                    update: Update::Agent(AgentEvent::Session(SessionEvent::Status(
+                        AgentStatus::Running
+                    ))),
+                    ..
+                }
+            )
+        })
+        .await;
+    }
+
+    async fn approval(&mut self, argument: &str) -> ApprovalKey {
+        let ServerMessage::Update {
+            update:
+                Update::Agent(AgentEvent::Interaction(InteractionEvent::Approval {
+                    review: Some(review),
+                    ..
+                })),
+            ..
+        } = self
+            .receive_until(|msg| {
+                matches!(
+                    msg,
+                    ServerMessage::Update {
+                        update: Update::Agent(AgentEvent::Interaction(
+                            InteractionEvent::Approval { .. }
+                        )),
+                        ..
+                    }
+                )
+            })
+            .await
+        else {
+            unreachable!()
+        };
+        assert!(
+            review.fields.iter().any(|field| field.value == argument),
+            "{review:?}"
+        );
+        assert_eq!(Some(review.key.binding), self.binding);
+        review.key
+    }
+
+    async fn finish(&mut self, reason: &str) {
+        self.receive_until(|msg| ended(msg, reason)).await;
+        self.receive_until(|msg| {
+            matches!(
+                msg,
+                ServerMessage::Update {
+                    update: Update::Agent(AgentEvent::Session(SessionEvent::Status(
+                        AgentStatus::Idle
+                    ))),
+                    ..
+                }
+            )
+        })
+        .await;
+    }
+
+    async fn answer(&mut self, expected: &str) {
+        self.receive_until(|msg| matches!(fact(msg), Some(TimelineFact::AssistantMessage { text, .. }) if text.contains(expected))).await;
+    }
+}
+
+fn fact(msg: &ServerMessage) -> Option<&TimelineFact> {
+    match msg {
+        ServerMessage::Update {
+            update: Update::Agent(AgentEvent::Timeline(TimelineEvent::Append(record))),
+            ..
+        } => Some(&record.fact),
+        _ => None,
+    }
+}
+
+fn ended(msg: &ServerMessage, reason: &str) -> bool {
+    matches!(fact(msg), Some(TimelineFact::TurnEnd { reason: Some(actual), .. }) if actual == reason)
+}
+
+async fn fixture() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path();
+    let (mut client, mut server) = Client::start(cwd, cwd, None).await;
+    let trace = cwd.join("acp-fixture.log");
+    assert!(
+        !trace.exists(),
+        "attaching without a send started a native worker"
+    );
+    let first = client.submit("first").await;
+    client.answer("answer-first").await;
+    assert_eq!(client.reply(first).await, None);
+    client.finish("end_turn").await;
+    let original = client.binding.expect("active DSH ACP binding");
+    let second = client.submit("approval").await;
+    assert_eq!(client.reply(second).await, None);
+    let key = client.approval("exact-request").await;
+    let wrong = ApprovalKey {
+        binding: Binding {
+            epoch: original.epoch + 1,
+            ..original
+        },
+        request_id: key.request_id.clone(),
+    };
+    let stale = client
+        .act(Action::DecideApproval {
+            key: wrong,
+            decision: ApprovalDecision::Approve,
+        })
+        .await;
+    assert!(client.reply(stale).await.is_some());
+    let decision = client
+        .act(Action::DecideApproval {
+            key: key.clone(),
+            decision: ApprovalDecision::Deny,
+        })
+        .await;
+    assert_eq!(client.reply(decision).await, None);
+    client.answer("rejected-once").await;
+    client.finish("end_turn").await;
+    let stale = client
+        .act(Action::DecideApproval {
+            key,
+            decision: ApprovalDecision::Approve,
+        })
+        .await;
+    assert!(client.reply(stale).await.is_some());
+    assert_eq!(client.binding, Some(original));
+
+    let cancelled = client.submit("cancel").await;
+    client.answer("before-cancel").await;
+    assert_eq!(client.reply(cancelled).await, None);
+    let interrupt = client.act(Action::Interrupt).await;
+    assert_eq!(client.reply(interrupt).await, None);
+    let held = client.submit("not-dispatched").await;
+    assert!(client.reply(held).await.unwrap().contains("teardown"));
+    fs::write(cwd.join("release-cancel"), "").unwrap();
+    client.finish("cancelled").await;
+    assert_eq!(client.binding, None);
+    assert!(!client.inbox.iter().any(|msg| matches!(fact(msg), Some(TimelineFact::AssistantMessage { text, .. }) if text.contains("stale-output"))));
+    let after = client.submit("replacement").await;
+    client.answer("answer-replacement").await;
+    assert_eq!(client.reply(after).await, None);
+    client.finish("end_turn").await;
+    assert_ne!(client.binding, Some(original));
+    let lines = fs::read_to_string(trace).unwrap();
+    assert_eq!(
+        lines.lines().collect::<Vec<_>>(),
+        [
+            "launch",
+            "first",
+            "approval",
+            "cancel",
+            "launch",
+            "replacement"
+        ]
+    );
+    server.kill().await.unwrap();
+}
+
+async fn unconfirmed(input: &str) {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path();
+    let (mut client, mut server) = Client::start(cwd, cwd, None).await;
+    let prompt = client.submit(input).await;
+    client.answer("before-failure").await;
+    assert_eq!(client.reply(prompt).await, None);
+    if input == "unowned-cancel" {
+        let cancel = client.act(Action::Interrupt).await;
+        assert_eq!(client.reply(cancel).await, None);
+    }
+    client
+        .receive_until(|msg| {
+            matches!(
+                msg,
+                ServerMessage::Update {
+                    update: Update::Binding(None),
+                    ..
+                }
+            )
+        })
+        .await;
+    assert!(!client
+        .inbox
+        .iter()
+        .any(|msg| ended(msg, "end_turn") || ended(msg, "cancelled")));
+    let retry = client.submit("must-not-dispatch").await;
+    assert!(client.reply(retry).await.is_some());
+    assert_eq!(
+        fs::read_to_string(cwd.join("acp-fixture.log")).unwrap(),
+        format!("launch\n{input}\n")
+    );
+    server.kill().await.unwrap();
+}
+
+async fn incompatible() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path();
+    fs::write(cwd.join("incompatible"), "").unwrap();
+    let (mut client, mut server) = Client::start(cwd, cwd, None).await;
+    let prompt = client.submit("do-not-send").await;
+    assert!(client
+        .reply(prompt)
+        .await
+        .unwrap()
+        .contains("did not negotiate ACP v1"));
+    assert_eq!(client.binding, None);
+    assert_eq!(
+        fs::read_to_string(cwd.join("acp-fixture.log")).unwrap(),
+        "launch\n"
+    );
+    server.kill().await.unwrap();
+}
+
+async fn native() {
+    let root = tempfile::tempdir().unwrap();
+    let launcher =
+        std::env::var_os("E_TEST_DSH_LAUNCHER").expect("set E_TEST_DSH_LAUNCHER to DSH lib/bin.js");
+    let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/probe-dsh-acp.py");
+    let mut fixture = Command::new("python")
+        .arg(probe)
+        .arg(launcher)
+        .arg("--serve-fixture")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut fixture_out = BufReader::new(fixture.stdout.take().unwrap()).lines();
+    let config: Value =
+        serde_json::from_str(&fixture_out.next_line().await.unwrap().unwrap()).unwrap();
+    let cwd = Path::new(config["cwd"].as_str().unwrap());
+    let (mut client, mut server) = Client::start(root.path(), cwd, Some(&config)).await;
+    for (input, reply) in [
+        ("probe-first", "reply probe-first"),
+        ("probe-second", "reply probe-second"),
+    ] {
+        let id = client.submit(input).await;
+        client.answer(reply).await;
+        assert_eq!(client.reply(id).await, None);
+        client.finish("end_turn").await;
+    }
+    let parent = client.submit("probe-parent").await;
+    fixture
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"wait-child\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture_out.next_line().await.unwrap().as_deref(),
+        Some("true")
+    );
+    assert!(
+        timeout(
+            Duration::from_millis(400),
+            client.receive_until(|msg| ended(msg, "end_turn"))
+        )
+        .await
+        .is_err(),
+        "DSH reported success while its native child was blocked"
+    );
+    fixture
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"release-child\n")
+        .await
+        .unwrap();
+    assert_eq!(client.reply(parent).await, None);
+    client.finish("end_turn").await;
+
+    let approve = client.submit("probe-approval").await;
+    let key = client.approval("Write-Output approval-fixture-only").await;
+    let decision = client
+        .act(Action::DecideApproval {
+            key,
+            decision: ApprovalDecision::Deny,
+        })
+        .await;
+    assert_eq!(client.reply(decision).await, None);
+    assert_eq!(client.reply(approve).await, None);
+    client.finish("end_turn").await;
+
+    let old = client.binding;
+    let cancel = client.submit("probe-cancel").await;
+    client.ready_prompt().await;
+    fixture
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"wait-slow\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture_out.next_line().await.unwrap().as_deref(),
+        Some("true")
+    );
+    let interrupt = client.act(Action::Interrupt).await;
+    assert_eq!(client.reply(interrupt).await, None);
+    client.finish("cancelled").await;
+    assert!(client
+        .reply(cancel)
+        .await
+        .unwrap()
+        .contains("without confirming input admission"));
+    assert!(client.binding.is_none());
+    let replacement = client.submit("probe-recovery").await;
+    client.answer("reply probe-recovery").await;
+    assert_eq!(client.reply(replacement).await, None);
+    client.finish("end_turn").await;
+    assert_ne!(client.binding, old);
+    timeout(
+        Duration::from_secs(20),
+        managed_roundtrip(
+            &mut client,
+            root.path(),
+            "probe-managed-parent",
+            "reply probe-managed-child",
+            "managed-result-consumed",
+        ),
+    )
+    .await
+    .expect("managed round-trip did not settle");
+    client.inbox.clear();
+    timeout(
+        Duration::from_secs(22),
+        retire_with_pending_result(
+            &mut client,
+            root.path(),
+            fixture.stdin.as_mut().unwrap(),
+            &mut fixture_out,
+        ),
+    )
+    .await
+    .expect("managed result was not retired on cancellation");
+    println!("Installed DSH ACP: natural settlement, one-time approval, managed round-trip and cancellation without delivering across bindings verified");
+    server.kill().await.unwrap();
+    drop(fixture.stdin.take());
+    assert!(fixture.wait().await.unwrap().success());
+}
+
+async fn retire_with_pending_result(
+    client: &mut Client,
+    state_root: &Path,
+    fixture_in: &mut tokio::process::ChildStdin,
+    fixture_out: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+) {
+    let input = client.submit("probe-managed-retire").await;
+    loop {
+        let msg = client.receive().await;
+        match msg {
+            ServerMessage::Update {
+                update:
+                    Update::ChildSettled {
+                        succeeded: true, ..
+                    },
+                ..
+            } => break,
+            ServerMessage::Update {
+                update: Update::Failure(message),
+                ..
+            } => panic!("{message}"),
+            ServerMessage::Update {
+                update:
+                    Update::Agent(AgentEvent::Interaction(InteractionEvent::Approval {
+                        label,
+                        review: Some(review),
+                        ..
+                    })),
+                ..
+            } => {
+                assert!(
+                    label.contains("e_delegate")
+                        && review
+                            .fields
+                            .iter()
+                            .any(|field| field.value.contains("probe-managed-child")),
+                    "unexpected approval: {label}"
+                );
+                client
+                    .act(Action::DecideApproval {
+                        key: review.key,
+                        decision: ApprovalDecision::Approve,
+                    })
+                    .await;
+            }
+            msg if ended(&msg, "end_turn") => panic!("parent completed before cancellation"),
+            msg => client.inbox.push(msg),
+        }
+    }
+    assert_eq!(client.reply(input).await, None);
+    fixture_in.write_all(b"wait-retiring\n").await.unwrap();
+    assert_eq!(
+        fixture_out.next_line().await.unwrap().as_deref(),
+        Some("true")
+    );
+    let interrupt = client.act(Action::Interrupt).await;
+    assert_eq!(client.reply(interrupt).await, None);
+    client.finish("cancelled").await;
+    assert!(client.binding.is_none());
+    let tasks = Store::read_task_list(
+        state_root.join("state"),
+        ConversationId::parse(&client.conversation).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tasks.len(), 2, "{tasks:?}");
+    assert!(
+        tasks
+            .iter()
+            .any(|task| task.child_state == TaskChildState::Completed
+                && task.delivery_state == TaskDeliveryState::Unreconciled),
+        "{tasks:?}"
+    );
+}
+
+async fn managed_live() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("workspace");
+    fs::create_dir(&cwd).unwrap();
+    let base = std::env::var("DEEPSEEK_BASE_URL")
+        .expect("set DEEPSEEK_BASE_URL to the authorized live Messages endpoint base");
+    assert!(
+        url::Url::parse(&base).is_ok_and(|url| url.scheme() == "https"),
+        "live probe requires HTTPS"
+    );
+    let config = json!({"baseUrl":base,"live":true});
+    let (mut client, mut server) = Client::start(root.path(), &cwd, Some(&config)).await;
+    managed_roundtrip(&mut client, root.path(),
+        "Compatibility check. Say you are starting, then call the MCP e_delegate tool exactly once with agent dsh, label Probe, and prompt 'Reply with only DSH_CHILD_TEST_OK. Do not use tools or touch files.'. End the turn. When the application sends the result, repeat the returned marker. Do not use other tools or touch files.",
+        "DSH_CHILD_TEST_OK", "DSH_CHILD_TEST_OK").await;
+    server.kill().await.unwrap();
+    println!("Live DSH parent and child through e-server: managed result confirmed");
+}
+
+async fn managed_roundtrip(
+    client: &mut Client,
+    state_root: &Path,
+    input: &str,
+    expected: &str,
+    acknowledgement: &str,
+) {
+    let managed_binding = client.binding;
+    let managed = client.submit(input).await;
+    let mut approved = false;
+    loop {
+        match client.receive().await {
+            ServerMessage::Update {
+                update:
+                    Update::Agent(AgentEvent::Interaction(InteractionEvent::Approval {
+                        label,
+                        review: Some(review),
+                        ..
+                    })),
+                ..
+            } => {
+                assert!(
+                    !approved
+                        && label.contains("e_delegate")
+                        && review.fields.iter().any(|field| field
+                            .value
+                            .contains(expected.trim_start_matches("reply "))),
+                    "unexpected approval: {label} {review:?}"
+                );
+                approved = true;
+                client
+                    .act(Action::DecideApproval {
+                        key: review.key,
+                        decision: ApprovalDecision::Approve,
+                    })
+                    .await;
+            }
+            ServerMessage::Update {
+                update: Update::Failure(message),
+                ..
+            } => panic!("{message}"),
+            ServerMessage::Update {
+                update: Update::Agent(AgentEvent::Timeline(TimelineEvent::Append(record))),
+                ..
+            } if matches!(&record.fact, TimelineFact::AssistantMessage { text, .. } if text.contains(acknowledgement)) => {
+                break
+            }
+            msg => client.inbox.push(msg),
+        }
+    }
+    assert_eq!(client.reply(managed).await, None);
+    client.finish("end_turn").await;
+    client.finish("end_turn").await;
+    if managed_binding.is_some() {
+        assert_eq!(client.binding, managed_binding);
+    }
+    let tasks = Store::read_task_list(
+        state_root.join("state"),
+        ConversationId::parse(&client.conversation).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(tasks.as_slice(), [task] if task.child_state == TaskChildState::Completed
+        && task.delivery_state == TaskDeliveryState::Consumed
+        && task.result_summary.as_deref().is_some_and(|text| text.trim() == expected)),
+        "{tasks:?}"
+    );
+}
+
+fn peer() {
+    assert_eq!(
+        std::env::args().skip(1).collect::<Vec<_>>(),
+        ["--profile", "acp"]
+    );
+    let cwd = std::env::current_dir().unwrap();
+    let mut trace = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("acp-fixture.log")
+        .unwrap();
+    writeln!(trace, "launch").unwrap();
+    let mut session = None;
+    let mut cancelled = None;
+    for line in std::io::stdin().lock().lines() {
+        let req: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let id = req["id"].clone();
+        let params = &req["params"];
+        let reply = |id: Value, result: Value| out(json!({"id":id,"result":result}));
+        let update = |update: Value| {
+            out(json!({"method":"session/update","params":{"sessionId":session,"update":update}}))
+        };
+        let message = |text: &str| {
+            update(
+                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
+            )
+        };
+        match req["method"].as_str() {
+            Some("initialize") => {
+                assert_eq!(params["protocolVersion"], 1);
+                let version = if cwd.join("incompatible").exists() {
+                    2
+                } else {
+                    1
+                };
+                reply(
+                    id,
+                    json!({"protocolVersion":version,"agentCapabilities":{"mcpCapabilities":{"http":true}}}),
+                );
+            }
+            Some("session/new") => {
+                assert_eq!(
+                    Path::new(params["cwd"].as_str().unwrap())
+                        .canonicalize()
+                        .unwrap(),
+                    cwd.canonicalize().unwrap()
+                );
+                let servers = params["mcpServers"].as_array().unwrap();
+                assert!(matches!(servers.as_slice(), [] | [_]));
+                session = Some(format!("fixture-{}", std::process::id()));
+                reply(id, json!({"sessionId":session}));
+            }
+            Some("session/prompt") => {
+                assert_eq!(params["sessionId"], json!(session));
+                let input = params["prompt"][0]["text"].as_str().unwrap();
+                let input = input
+                    .split_once("<user_request>\n")
+                    .and_then(|(_, text)| text.strip_suffix("\n</user_request>"))
+                    .unwrap_or(input);
+                writeln!(trace, "{input}").unwrap();
+                match input {
+                    "first" | "replacement" => message(&format!("answer-{input}")),
+                    "approval" => {
+                        update(
+                            json!({"sessionUpdate":"tool_call","title":"reviewed-tool","toolCallId":"one-tool","rawInput":{"argument":"exact-request"}}),
+                        );
+                        out(
+                            json!({"id":"ask-once","method":"session/request_permission","params":{"sessionId":session,"toolCall":{"toolCallId":"one-tool"},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}),
+                        );
+                        cancelled = Some((id, input.into()));
+                        continue;
+                    }
+                    "cancel" | "unowned-cancel" => {
+                        message(if input == "cancel" {
+                            "before-cancel"
+                        } else {
+                            "before-failure"
+                        });
+                        cancelled = Some((id, input.into()));
+                        continue;
+                    }
+                    "process-death" => {
+                        message("before-failure");
+                        return;
+                    }
+                    _ => panic!("unexpected or replayed DSH prompt: {input}"),
+                }
+                reply(id, json!({"stopReason":"end_turn"}));
+            }
+            Some("session/cancel") => {
+                assert_eq!(params["sessionId"], json!(session));
+                let (prompt, input): (Value, String) = cancelled.take().unwrap();
+                if input == "unowned-cancel" {
+                    reply(json!(999), json!({"stopReason":"cancelled"}));
+                } else {
+                    message("stale-output-before-reply");
+                    while !cwd.join("release-cancel").exists() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    reply(prompt, json!({"stopReason":"cancelled"}));
+                    message("stale-output-after-reply");
+                }
+            }
+            None if id == "ask-once" => {
+                assert_eq!(
+                    req["result"]["outcome"],
+                    json!({"outcome":"selected","optionId":"no"})
+                );
+                update(
+                    json!({"sessionUpdate":"tool_call_update","toolCallId":"one-tool","status":"failed"}),
+                );
+                message("rejected-once");
+                reply(
+                    cancelled.take().unwrap().0,
+                    json!({"stopReason":"end_turn"}),
+                );
+            }
+            _ => panic!("unexpected DSH request {req}"),
+        }
+    }
+}
+
+fn out(mut frame: Value) {
+    frame["jsonrpc"] = json!("2.0");
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{frame}").unwrap();
+    stdout.flush().unwrap();
+}

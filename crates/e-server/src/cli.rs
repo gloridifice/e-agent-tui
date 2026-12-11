@@ -25,6 +25,9 @@ async fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let option = args.next();
     let path = match (option.as_deref(), args.next(), args.next()) {
+        (Some(option), None, None) if option == crate::delegation::mcp_stdio::ARG => {
+            return crate::delegation::mcp_stdio::run().await;
+        }
         (Some(option), Some(path), None) if option == "--state-dir" => PathBuf::from(path),
         (Some(option), None, None) if option == "--help" || option == "-h" => {
             println!("{USAGE}");

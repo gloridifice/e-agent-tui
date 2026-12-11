@@ -110,6 +110,10 @@ pub enum Action {
         control: NativeControl,
     },
     AcquireLocalShell,
+    Branch {
+        point: BranchPoint,
+    },
+    BranchChoices,
     SwitchWorkspace {
         selector: String,
     },
@@ -157,6 +161,21 @@ pub enum Action {
         session_id: String,
         request_id: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BranchPoint {
+    SettledHead,
+    BeforeLatestUser,
+    BeforeUser { sequence: u64 },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchChoice {
+    pub sequence: u64,
+    pub label: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -314,6 +333,16 @@ pub enum ServerMessage {
         before: Option<u64>,
         entries: Vec<HistoryEntry>,
     },
+    BranchChoices {
+        id: u64,
+        choices: Vec<BranchChoice>,
+    },
+    Branched {
+        id: u64,
+        conversation: String,
+        editor: Option<String>,
+        continuation: BranchContinuation,
+    },
     Reply {
         id: u64,
         error: Option<String>,
@@ -321,6 +350,15 @@ pub enum ServerMessage {
     Error {
         message: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchContinuation {
+    Native,
+    HistoryHandoff,
+    FreshWithoutHistory,
+    HistoryOnly,
 }
 
 /// Per read-only connection; the application resume list fits in one request.

@@ -8,6 +8,7 @@ use e_runtime::{
 
 use crate::{
     backends::dsh::{
+        acp,
         protocol::{MAX_WIRE_FRAME_BYTES, WIRE_PROTOCOL_VERSION},
         runtime::DshFactory,
     },
@@ -24,13 +25,21 @@ pub(super) const SETTLING: &str =
     "Waiting for native DSH input settlement; it will not be retried.";
 
 #[derive(Clone)]
-pub(super) struct Options {
-    url: String,
-    mode: String,
+pub(super) enum Options {
+    Bridge { url: String, mode: String },
+    Acp { executable: Option<PathBuf> },
 }
 
 impl Options {
     pub fn new(url: String, mode: String) -> anyhow::Result<Self> {
+        if std::env::var("EAGENT_EXPERIMENTAL_DSH_ACP").as_deref() == Ok("1") {
+            let executable = std::env::var_os("EAGENT_DSH_ACP_EXECUTABLE").map(PathBuf::from);
+            ensure!(
+                executable.as_ref().is_none_or(|path| path.is_absolute()),
+                "EAGENT_DSH_ACP_EXECUTABLE must be an absolute path"
+            );
+            return Ok(Self::Acp { executable });
+        }
         ensure!(url.len() <= 4096, "DSH WebSocket URL is too long");
         let parsed = url::Url::parse(&url)?;
         ensure!(
@@ -38,13 +47,18 @@ impl Options {
             "DSH requires a valid WebSocket URL"
         );
         ensure!(mode.len() <= 256, "DSH preset name is too long");
-        Ok(Self { url, mode })
+        Ok(Self::Bridge { url, mode })
+    }
+
+    pub fn is_acp(&self) -> bool {
+        matches!(self, Self::Acp { .. })
     }
 }
 
 pub(super) struct Plan {
     cwd: PathBuf,
     watermark: Watermark,
+    acp: bool,
 }
 
 impl Plan {
@@ -53,30 +67,48 @@ impl Plan {
         cwd: &Path,
         options: Options,
         binding: Binding,
+        host_mcp: Option<e_runtime::HostMcpServer>,
     ) -> anyhow::Result<(Self, RuntimeHandle)> {
         let watermark = lease.watermark().await?;
-        let worker = DshFactory::new(options.url, options.mode, MAX_WIRE_FRAME_BYTES)
-            .shared()
-            .open(LaunchRequest {
-                binding,
-                cwd: cwd.to_owned(),
-                continuation: None,
-                initial_route: None,
-                policy: LaunchPolicy::FullAccess,
-                host_tools: Vec::new(),
-                host_mcp: None,
-                system_guidance: Vec::new(),
-            })?;
+        let acp = options.is_acp();
+        let worker = match options {
+            Options::Acp { executable } => {
+                ensure!(cwd.to_str().is_some(), "DSH ACP requires a UTF-8 workspace");
+                acp::open(binding, cwd.to_owned(), executable, host_mcp)
+            }
+            Options::Bridge { url, mode } => DshFactory::new(url, mode, MAX_WIRE_FRAME_BYTES)
+                .shared()
+                .open(LaunchRequest {
+                    binding,
+                    cwd: cwd.to_owned(),
+                    continuation: None,
+                    initial_route: None,
+                    policy: LaunchPolicy::FullAccess,
+                    host_tools: Vec::new(),
+                    host_mcp: None,
+                    system_guidance: Vec::new(),
+                })?,
+        };
         Ok((
             Self {
                 cwd: cwd.into(),
                 watermark,
+                acp,
             },
             worker,
         ))
     }
 
-    pub fn validate_snapshot(records: &[TimelineRecord], truncated: bool) -> anyhow::Result<()> {
+    pub fn requires_snapshot(&self) -> bool {
+        !self.acp
+    }
+
+    pub fn validate_snapshot(
+        &self,
+        records: &[TimelineRecord],
+        truncated: bool,
+    ) -> anyhow::Result<()> {
+        ensure!(!self.acp, "Fresh DSH ACP unexpectedly replayed history");
         ensure!(
             !truncated
                 && records.iter().all(|record| matches!(
@@ -100,12 +132,13 @@ impl Plan {
         ensure!(
             !attached.id.is_empty()
                 && attached.status == AgentStatus::Idle
-                && attached.protocol_version == Some(WIRE_PROTOCOL_VERSION)
+                && attached.protocol_version
+                    == Some(if self.acp { 1 } else { WIRE_PROTOCOL_VERSION })
                 && attached
                     .workspace
                     .as_deref()
                     .is_some_and(|cwd| crate::worktrees::same_path(Path::new(cwd), &self.cwd)),
-            "DSH did not confirm an idle bridge session in the requested workspace"
+            "DSH did not confirm an idle native session in the requested workspace"
         );
         ensure!(
             lease.watermark().await? == self.watermark
@@ -118,7 +151,12 @@ impl Plan {
             BackendId::Dsh,
             attached,
             None,
-            "dsh-shared-fresh-v1".into(),
+            if self.acp {
+                "dsh-acp-shared-fresh-v1"
+            } else {
+                "dsh-shared-fresh-v1"
+            }
+            .into(),
             None,
             None,
         )

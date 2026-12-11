@@ -82,6 +82,40 @@ impl SideSessionControl {
         kind: SideSessionKind,
         now: Instant,
     ) -> Result<RpcCommand, String> {
+        let kind = match kind {
+            SideSessionKind::Clone => "clone",
+            SideSessionKind::New => "new",
+            SideSessionKind::Fork => "fork",
+            SideSessionKind::ForkLatest => "fork-latest",
+        };
+        self.begin_control(source, kind, None, now)
+    }
+
+    pub(crate) fn begin_shared(
+        &mut self,
+        source: &str,
+        before: Option<u64>,
+        now: Instant,
+    ) -> Result<RpcCommand, String> {
+        self.begin_control(
+            source,
+            if before.is_some() {
+                "fork-anchor"
+            } else {
+                "clone-head"
+            },
+            before,
+            now,
+        )
+    }
+
+    fn begin_control(
+        &mut self,
+        source: &str,
+        kind: &str,
+        before: Option<u64>,
+        now: Instant,
+    ) -> Result<RpcCommand, String> {
         if self.pending.is_some() {
             return Err("A side session is already being prepared".into());
         }
@@ -93,15 +127,9 @@ impl SideSessionControl {
             .checked_add(1)
             .ok_or("Side operation identity exhausted")?;
         let id = format!("pie-side-{}", self.next_id);
-        let kind = match kind {
-            SideSessionKind::Clone => "clone",
-            SideSessionKind::New => "new",
-            SideSessionKind::Fork => "fork",
-            SideSessionKind::ForkLatest => "fork-latest",
-        };
         let message = format!(
             "/{COMMAND} {}",
-            serde_json::json!({ "id": id, "kind": kind })
+            serde_json::json!({ "id": id, "kind": kind, "before": before })
         );
         self.pending = Some(Pending {
             id: id.clone(),
@@ -248,6 +276,7 @@ impl SideSessionControl {
                 self.destination = control.directory.clone();
                 Some(match control.outcome.as_str() {
                     "cancelled" => SidePreparationResult::Cancelled,
+                    "unavailable" => SidePreparationResult::Unavailable,
                     "error" => SidePreparationResult::Failed(
                         control
                             .message

@@ -409,6 +409,7 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
                     | "theme"
                     | "econfig"
                     | "copy"
+                    | "side"
                     | "quit"
                     | "exit"
                     | "q"
@@ -452,10 +453,7 @@ pub fn handle_local_command(line: String, context: LocalCommandContext<'_>) -> C
         && (builtin_command(name).is_none_or(|command| {
             matches!(
                 command.action,
-                CommandAction::Skill
-                    | CommandAction::Forward
-                    | CommandAction::Btw
-                    | CommandAction::Side
+                CommandAction::Skill | CommandAction::Forward | CommandAction::Btw
             )
         }) || (name == "compact" && active_frontend != crate::FrontendKind::Pi))
     {

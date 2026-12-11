@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use anyhow::ensure;
 use e_runtime::{
     agent::{AgentStatus, AttachedSession, ModelSelection},
-    BackendId, Binding, LaunchPolicy, NativeContinuation, RuntimeHandle,
+    delegation_guidance::parent_orchestration_sections,
+    BackendId, Binding, HostMcpServer, LaunchPolicy, NativeContinuation, RuntimeHandle,
 };
 
 use crate::{
@@ -27,6 +28,7 @@ impl Plan {
         route: Option<ModelSelection>,
         binding: Binding,
         previous_workspace: bool,
+        host_mcp: Option<HostMcpServer>,
     ) -> anyhow::Result<(Self, RuntimeHandle)> {
         let cwd = cwd.canonicalize()?;
         let watermark = lease.watermark().await?;
@@ -34,7 +36,11 @@ impl Plan {
         if executable.is_some() {
             launch = launch.with_executable(executable);
         }
-        let mut guidance = vec!["In user-facing replies, prefer inline Markdown links for local files and web URLs. Use the exact filename as the label and the file path alone as its destination, without line or column suffixes. Put line/column descriptions outside the link.".into()];
+        let mut guidance = if host_mcp.is_some() {
+            parent_orchestration_sections(None)
+        } else {
+            vec!["In user-facing replies, prefer inline Markdown links for local files and web URLs. Use the exact filename as the label and the file path alone as its destination, without line or column suffixes. Put line/column descriptions outside the link.".into()]
+        };
         if previous_workspace {
             guidance.push("This conversation has switched worktrees. Its current working directory is authoritative. Verify historical file references against the current checkout before acting.".into());
         }
@@ -42,8 +48,12 @@ impl Plan {
             binding,
             None,
             route.clone(),
-            LaunchPolicy::FullAccess,
-            None,
+            if host_mcp.is_some() {
+                LaunchPolicy::NativeDefault
+            } else {
+                LaunchPolicy::FullAccess
+            },
+            host_mcp,
             guidance,
         )?;
         Ok((

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::bail;
 use e_runtime::{BackendId, Binding, LaunchPolicy, LaunchRequest, RuntimeHandle};
 
-use crate::backends::{antigravity::AntigravityFactory, codex::CodexFactory};
+use crate::backends::{antigravity::AntigravityFactory, codex::CodexFactory, dsh::acp};
 
 #[derive(Clone)]
 pub struct NativeLaunch {
@@ -20,6 +20,7 @@ impl NativeLaunch {
             executable: match backend {
                 BackendId::Codex => std::env::var_os("EAGENT_CODEX_EXECUTABLE"),
                 BackendId::Antigravity => std::env::var_os("EAGENT_ANTIGRAVITY_EXECUTABLE"),
+                BackendId::Dsh => std::env::var_os("EAGENT_DSH_ACP_EXECUTABLE"),
                 _ => None,
             }
             .map(PathBuf::from),
@@ -32,6 +33,9 @@ impl NativeLaunch {
     }
 
     pub fn locate_executable(&self) -> Option<PathBuf> {
+        if self.backend == BackendId::Dsh {
+            return acp::locate_executable(self.executable.clone());
+        }
         if self.backend == BackendId::Pi {
             return self.executable.clone().filter(|path| path.is_file());
         }
@@ -96,16 +100,31 @@ impl NativeLaunch {
                 self.backend.name()
             );
         }
+        if self.backend == BackendId::Dsh {
+            anyhow::ensure!(
+                continuation.is_none() && initial_route.is_none(),
+                "DSH managed children use the native default model in a fresh session"
+            );
+            return Ok(acp::open(binding, self.cwd, self.executable, host_mcp));
+        }
         let factory: Box<dyn e_runtime::RuntimeFactory> = match (self.backend, self.executable) {
             (BackendId::Codex, Some(path)) => {
                 Box::new(CodexFactory::new(path).with_approval_review())
             }
             (BackendId::Codex, None) => Box::new(CodexFactory::default().with_approval_review()),
-            (BackendId::Antigravity, Some(path)) => {
-                Box::new(AntigravityFactory::with_executable(path)?.with_permission_review())
-            }
-            (BackendId::Antigravity, None) => {
-                Box::new(AntigravityFactory::new().with_permission_review())
+            (BackendId::Antigravity, executable) => {
+                let mut factory = match executable {
+                    Some(path) => AntigravityFactory::with_executable(path)?,
+                    None => AntigravityFactory::new(),
+                }
+                .with_permission_review();
+                if let Some(mcp) = &host_mcp {
+                    factory = factory.with_managed_mcp_stdio(super::mcp_stdio::descriptor(mcp)?);
+                } else if std::env::var("EAGENT_EXPERIMENTAL_AGY_DELEGATION").as_deref() == Ok("1")
+                {
+                    factory = factory.with_managed_authentication();
+                }
+                Box::new(factory)
             }
             _ => bail!("use the backend's native application runner"),
         };

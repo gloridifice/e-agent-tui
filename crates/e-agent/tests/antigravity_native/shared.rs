@@ -22,7 +22,7 @@ const START: &str = "ACP fixture";
 const PROGRESS: &str = " live progress";
 const NATIVE: &str = "fixture-session";
 
-async fn next(client: &mut Connection) -> ServerMessage {
+pub(super) async fn next(client: &mut Connection) -> ServerMessage {
     let message = client
         .recv()
         .await
@@ -38,7 +38,7 @@ async fn next(client: &mut Connection) -> ServerMessage {
     }
 }
 
-fn submission(text: &str) -> Action {
+pub(super) fn submission(text: &str) -> Action {
     Action::Submit {
         text: text.into(),
         route: e_runtime::shared_session::Route {
@@ -49,7 +49,7 @@ fn submission(text: &str) -> Action {
     }
 }
 
-async fn act(
+pub(super) async fn act(
     client: &mut Connection,
     generation: u64,
     id: u64,
@@ -113,6 +113,7 @@ pub(super) async fn sharing() {
     let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_e-server"))
         .arg("--state-dir")
         .arg(endpoint.state_dir())
+        .env_remove("EAGENT_EXPERIMENTAL_AGY_DELEGATION")
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -224,6 +225,41 @@ pub(super) async fn sharing() {
             if matches!(&record.fact, TimelineFact::AssistantChunk { text, .. } if text == START));
     }
     assert!(mid_turn);
+    act(
+        &mut a,
+        control.generation,
+        2,
+        Some(binding),
+        Action::Branch {
+            point: e_runtime::shared_session::BranchPoint::BeforeLatestUser,
+        },
+    )
+    .await;
+    let ServerMessage::Branched {
+        id: 2,
+        conversation: branch,
+        editor: Some(text),
+        continuation: e_runtime::shared_session::BranchContinuation::HistoryHandoff,
+    } = next(&mut a).await
+    else {
+        panic!("missing private branch result");
+    };
+    assert_eq!(text, INPUT);
+    assert_ne!(branch, conversation);
+    let mut side = join(&endpoint, &branch, None).await;
+    assert!(matches!(
+        next(&mut side).await,
+        ServerMessage::Attached {
+            binding: None,
+            backend: BackendId::Antigravity,
+            ..
+        }
+    ));
+    assert!(
+        matches!(next(&mut side).await, ServerMessage::History { entries, .. }
+        if !entries.iter().any(|entry| matches!(&entry.fact, HistoryFact::User(_))))
+    );
+    side.send(&ClientMessage::Detach).await.unwrap();
     fs::write(cwd.join("joined"), []).unwrap();
     let sequence = progress(&mut b).await;
     assert_eq!(progress(&mut a).await, sequence);
@@ -456,7 +492,7 @@ pub(super) fn fixture(cwd: &str) {
     }
 }
 
-fn wait_for(path: &str) {
+pub(super) fn wait_for(path: &str) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while !Path::new(path).exists() {
         assert!(Instant::now() < deadline, "timed out waiting for {path}");

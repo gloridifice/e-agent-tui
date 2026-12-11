@@ -527,6 +527,35 @@ impl Conversation {
         self.request(move |db, id| db.append(id, record)).await
     }
 
+    pub(crate) async fn branch_choices(
+        &self,
+    ) -> Result<Vec<e_runtime::shared_session::BranchChoice>> {
+        self.request(|db, id| db.branch_choices(id)).await
+    }
+
+    pub(crate) async fn branch_anchor(
+        &self,
+        point: e_runtime::shared_session::BranchPoint,
+        binding: BindingId,
+    ) -> Result<Option<String>> {
+        self.request(move |db, source| db.branch_anchor(source, point, &binding))
+            .await
+    }
+
+    pub(crate) async fn branch_history(
+        &self,
+        target: ConversationId,
+        point: e_runtime::shared_session::BranchPoint,
+        route: String,
+        native: Option<Binding>,
+    ) -> Result<Option<String>> {
+        if let Some(native) = native.as_ref().and_then(|binding| binding.native.as_ref()) {
+            check_native(native)?;
+        }
+        self.request(move |db, source| db.branch_history(source, &target, point, &route, native))
+            .await
+    }
+
     pub async fn covered(&self, binding: BindingId) -> Result<Watermark> {
         self.request(move |db, id| {
             Ok(Watermark(db.sql.query_row(
@@ -578,10 +607,14 @@ impl Conversation {
     }
 
     pub async fn pi_session_dir(&self) -> Result<PathBuf> {
-        self.request(|db, id| {
+        self.pi_branch_dir(self.id.clone()).await
+    }
+
+    pub(crate) async fn pi_branch_dir(&self, target: ConversationId) -> Result<PathBuf> {
+        self.request(move |db, _| {
             let root = db.root.join("native-pi");
             root::ensure_directory(&root)?;
-            let dir = root.join(id.as_str());
+            let dir = root.join(target.as_str());
             root::ensure_directory(&dir)?;
             Ok(dir)
         })

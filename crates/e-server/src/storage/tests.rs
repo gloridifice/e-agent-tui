@@ -1,6 +1,134 @@
 use super::*;
 
 #[tokio::test]
+async fn application_branches_keep_the_selected_prefix_without_native_ownership() -> Result<()> {
+    use e_runtime::shared_session::BranchPoint;
+
+    let dir = tempfile::tempdir()?;
+    let workspace = dir.path().to_owned();
+    let store = Store::open(Some(workspace.join("state"))).await?;
+    let source_id = ConversationId::random()?;
+    let source = store
+        .create(source_id.clone(), workspace.clone(), "Source".into())
+        .await?;
+    let binding = BindingId::random()?;
+    source
+        .add_binding(Binding {
+            id: binding.clone(),
+            agent_instance: "antigravity".into(),
+            compatibility: "test".into(),
+            native: Some(NativeSession {
+                source_id: "source-session".into(),
+                resume_ref: "source-session".into(),
+            }),
+        })
+        .await?;
+    source
+        .activate(None, binding.clone(), RecordId::random()?)
+        .await?;
+    let record = |text: &str, run| -> Result<Record> {
+        Ok(Record {
+            id: RecordId::random()?,
+            binding: binding.clone(),
+            run,
+            native_item: Some("private-native-item".into()),
+            content: RecordContent::User { text: text.into() },
+            attachments: vec![],
+        })
+    };
+    let admit = async |text: &str, settled: bool| {
+        let run = RunId::random()?;
+        let operation = OperationId::random()?;
+        source
+            .prepare_delivery(Delivery {
+                operation: operation.clone(),
+                binding: binding.clone(),
+                kind: DeliveryKind::Input { run: run.clone() },
+                state: DeliveryState::Prepared,
+            })
+            .await?;
+        source
+            .transition_delivery(
+                operation.clone(),
+                DeliveryState::Prepared,
+                DeliveryState::Uncertain,
+            )
+            .await?;
+        let mark = source
+            .accept_input(operation.clone(), record(text, Some(run))?)
+            .await?;
+        if settled {
+            source
+                .transition_delivery(operation, DeliveryState::Accepted, DeliveryState::Settled)
+                .await?;
+        }
+        Ok::<_, Error>(mark)
+    };
+    let first = admit("first", true).await?;
+    let second = admit("second", true).await?;
+    admit("in flight", false).await?;
+
+    let route = r#"{"backend":"antigravity","model":null}"#;
+    for (point, expected, editor) in [
+        (
+            BranchPoint::BeforeUser {
+                sequence: second.sequence(),
+            },
+            &["first"][..],
+            Some("second"),
+        ),
+        (
+            BranchPoint::BeforeLatestUser,
+            &["first", "second"][..],
+            Some("in flight"),
+        ),
+        (BranchPoint::SettledHead, &["first", "second"][..], None),
+        (
+            BranchPoint::BeforeUser {
+                sequence: first.sequence(),
+            },
+            &[][..],
+            Some("first"),
+        ),
+    ] {
+        let id = ConversationId::random()?;
+        let prefill = source
+            .branch_history(id.clone(), point, route.into(), None)
+            .await?;
+        assert_ne!(id, source_id);
+        assert_eq!(prefill.as_deref(), editor);
+        let target = store.acquire(id).await?;
+        let info = target.info().await?;
+        assert_eq!(info.workspace, workspace);
+        assert_eq!(info.active_binding, None);
+        assert!(target
+            .bindings()
+            .await?
+            .iter()
+            .all(|binding| binding.native.is_none()));
+        assert!(target.unsettled(None).await?.is_empty());
+        let page = target
+            .records(target.watermark().await?, Watermark::default())
+            .await?;
+        let entries: Vec<_> = page
+            .records
+            .into_iter()
+            .filter_map(|(_, record)| {
+                assert!(record.native_item.is_none());
+                match record.content {
+                    RecordContent::User { text } => Some(text),
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(entries, expected);
+    }
+    assert_eq!(source.info().await?.active_binding, Some(binding));
+    assert_eq!(source.unsettled(None).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn delegated_history_survives_reopen_and_stays_out_of_resume_pages() -> Result<()> {
     let dir = tempfile::tempdir()?;
     #[cfg(unix)]

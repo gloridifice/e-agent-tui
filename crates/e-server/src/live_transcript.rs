@@ -57,6 +57,7 @@ struct Input {
     delivery: storage::OperationId,
     run: RunId,
     request_id: Option<String>,
+    native_anchor: Option<String>,
     text: String,
     state: DeliveryState,
     buffered: Vec<RecordContent>,
@@ -454,6 +455,7 @@ impl LiveTranscript {
             delivery: storage::OperationId::random()?,
             run: RunId::random()?,
             request_id: None,
+            native_anchor: None,
             text,
             state: DeliveryState::Uncertain,
             buffered: Vec::new(),
@@ -586,6 +588,33 @@ impl LiveTranscript {
         };
         let run = observation.run.clone();
         self.append(Some(run), content).await
+    }
+
+    pub(crate) async fn settle_unobserved_dsh_cancellation(
+        &mut self,
+        op: Option<OperationId>,
+        request_id: &str,
+        session_id: &str,
+    ) -> storage::Result<bool> {
+        if !self.matches(op, request_id, session_id) {
+            return Ok(false);
+        }
+        let Some(input) = self
+            .native_input
+            .as_ref()
+            .filter(|input| input.state == DeliveryState::Uncertain)
+        else {
+            return Ok(false);
+        };
+        self.conversation
+            .transition_delivery(
+                input.delivery.clone(),
+                DeliveryState::Uncertain,
+                DeliveryState::Settled,
+            )
+            .await?;
+        self.native_input = None;
+        Ok(true)
     }
 
     pub fn observe_enqueued_input(&mut self, text: String) {
@@ -792,6 +821,16 @@ impl LiveTranscript {
         }
     }
 
+    pub(crate) fn anchor_input(&mut self, operation: Option<OperationId>, anchor: String) {
+        if let Some(input) = self
+            .native_input
+            .as_mut()
+            .filter(|input| Some(input.op) == operation)
+        {
+            input.native_anchor = Some(anchor);
+        }
+    }
+
     async fn accept(&mut self, model: Option<storage::UsedModel>) -> storage::Result<()> {
         let mut input = self.native_input.take().expect("matched input");
         if input.state == DeliveryState::Uncertain {
@@ -801,6 +840,7 @@ impl LiveTranscript {
                     text: input.text.clone(),
                 },
             )?;
+            user.native_item = input.native_anchor.take();
             user.attachments = std::mem::take(&mut input.artifacts);
             self.conversation
                 .accept_input_with_model(input.delivery.clone(), user, model)

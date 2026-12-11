@@ -24,8 +24,8 @@ pub(super) struct New {
 pub(super) enum Plan {
     Codex(codex::Plan, Bridge),
     Pi(pi::Plan, Bridge, Snapshot),
-    Antigravity(antigravity::Plan),
-    Dsh(dsh::Plan),
+    Antigravity(antigravity::Plan, Option<Bridge>),
+    Dsh(dsh::Plan, Option<Bridge>),
 }
 
 impl Plan {
@@ -44,7 +44,7 @@ impl Plan {
     ) -> anyhow::Result<(Self, RuntimeHandle)> {
         match backend {
             BackendId::Codex => {
-                let bridge = Bridge::shared_codex().await?;
+                let bridge = Bridge::shared_mcp().await?;
                 let (plan, worker) = codex::Plan::open(
                     lease,
                     cwd,
@@ -77,6 +77,13 @@ impl Plan {
                 Ok((Self::Pi(plan, bridge, aliases), worker))
             }
             BackendId::Antigravity => {
+                let bridge = if std::env::var_os("EAGENT_EXPERIMENTAL_AGY_DELEGATION").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+                {
+                    Some(Bridge::shared_mcp().await?)
+                } else {
+                    None
+                };
                 let (plan, worker) = antigravity::Plan::open(
                     lease,
                     cwd,
@@ -84,16 +91,29 @@ impl Plan {
                     route,
                     binding,
                     previous_workspace,
+                    bridge.as_ref().map(Bridge::host_mcp),
                 )
                 .await?;
-                Ok((Self::Antigravity(plan), worker))
+                Ok((Self::Antigravity(plan, bridge), worker))
             }
             BackendId::Dsh => {
                 let options = dsh.ok_or_else(|| {
                     anyhow::anyhow!("Saved DSH history is read-only without a live shared binding")
                 })?;
-                let (plan, worker) = dsh::Plan::open(lease, cwd, options, binding).await?;
-                Ok((Self::Dsh(plan), worker))
+                let bridge = if options.is_acp() {
+                    Some(Bridge::shared_mcp().await?)
+                } else {
+                    None
+                };
+                let (plan, worker) = dsh::Plan::open(
+                    lease,
+                    cwd,
+                    options,
+                    binding,
+                    bridge.as_ref().map(Bridge::host_mcp),
+                )
+                .await?;
+                Ok((Self::Dsh(plan, bridge), worker))
             }
         }
     }
@@ -106,7 +126,11 @@ impl Plan {
     }
 
     pub fn requires_snapshot(&self) -> bool {
-        !matches!(self, Self::Antigravity(_))
+        match self {
+            Self::Antigravity(..) => false,
+            Self::Dsh(plan, _) => plan.requires_snapshot(),
+            _ => true,
+        }
     }
 
     pub fn validate_snapshot(
@@ -117,8 +141,8 @@ impl Plan {
         match self {
             Self::Codex(plan, _) => plan.validate_snapshot(records, truncated),
             Self::Pi(plan, _, _) => plan.validate_snapshot(records, truncated),
-            Self::Dsh(_) => dsh::Plan::validate_snapshot(records, truncated),
-            Self::Antigravity(_) => {
+            Self::Dsh(plan, _) => plan.validate_snapshot(records, truncated),
+            Self::Antigravity(..) => {
                 anyhow::bail!("Fresh ACP setup unexpectedly replayed native history")
             }
         }
@@ -149,16 +173,16 @@ impl Plan {
                 let (log, notice) = plan.commit(lease, attached, current, shared_route).await?;
                 Ok((log, notice, Some(bridge), Some(aliases)))
             }
-            Self::Antigravity(plan) => {
+            Self::Antigravity(plan, bridge) => {
                 let (log, notice) = plan
                     .commit(lease, attached, current, continuation, shared_route)
                     .await?;
-                Ok((log, notice, None, None))
+                Ok((log, notice, bridge, None))
             }
-            Self::Dsh(plan) => {
+            Self::Dsh(plan, bridge) => {
                 anyhow::ensure!(continuation.is_none(), "Unexpected DSH continuation event");
                 let (log, notice) = plan.commit(lease, attached).await?;
-                Ok((log, notice, None, None))
+                Ok((log, notice, bridge, None))
             }
         }
     }

@@ -79,7 +79,7 @@ impl NativeDelivery {
                         && matches!(
                             (backend, reason.as_deref()),
                             (BackendId::Codex, Some("completed"))
-                                | (BackendId::Antigravity, Some("end_turn"))
+                                | (BackendId::Antigravity | BackendId::Dsh, Some("end_turn"))
                         );
                 }
             }

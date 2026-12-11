@@ -72,7 +72,7 @@ export default function registerSideControls(pi) {
           await discard(request.target);
           return;
         }
-        if (typeof id !== "string" || id.length > 128 || !["new", "clone", "fork", "fork-latest"].includes(request.kind)) {
+        if (typeof id !== "string" || id.length > 128 || !["new", "clone", "fork", "fork-latest", "clone-head", "fork-anchor"].includes(request.kind)) {
           throw new Error("Invalid side session request");
         }
         if (pending) throw new Error("A side session is already being prepared");
@@ -92,16 +92,24 @@ export default function registerSideControls(pi) {
           if (request.kind !== "new") {
             const branch = manager.getBranch();
             if (branch.length > 100000) throw new Error("Session is too large to prepare a side snapshot");
-            if (request.kind === "clone") {
+            if (request.kind === "clone" || request.kind === "clone-head") {
               // Only a completed assistant response or compaction is a continuation checkpoint.
               for (const entry of branch) {
                 if (entry.type === "compaction" || (entry.type === "message" && entry.message.role === "assistant" &&
                     entry.message.stopReason === "stop" && !entry.message.content.some((part) => part.type === "toolCall"))) leaf = entry.id;
               }
+              if (request.kind === "clone-head") {
+                const head = branch.findLast((entry) => ["message", "custom_message", "compaction", "branch_summary"].includes(entry.type));
+                if (!source || !leaf || leaf !== head?.id) { publish({ outcome: "unavailable" }); return; }
+              }
             } else {
               const isUser = (entry) => entry.type === "message" && entry.message.role === "user";
               let entry;
-              if (request.kind === "fork-latest") {
+              if (request.kind === "fork-anchor") {
+                const matches = branch.filter((entry) => isUser(entry) && entry.message.timestamp === request.before);
+                if (!source || matches.length !== 1 || !matches[0].parentId) { publish({ outcome: "unavailable" }); return; }
+                entry = matches[0];
+              } else if (request.kind === "fork-latest") {
                 entry = branch.findLast(isUser);
                 if (!entry) throw new Error("No user messages are available to fork");
               } else {

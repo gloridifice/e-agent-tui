@@ -8,9 +8,9 @@ use std::{
 use e_runtime::{
     agent::{CatalogEvent, InteractionEvent, SessionEvent, TimelineEvent},
     side::{SessionEnvelope, SessionId, SideCreation, SidePreparationResult, SideSessionSeed},
-    spawn_runtime, AgentEvent, AgentRequest, Binding, Capabilities, CommandEnvelope,
-    RuntimeCommand, RuntimeError, RuntimeErrorKind, RuntimeEventKind, RuntimeEventSender,
-    RuntimeHandle, Support,
+    spawn_runtime, AgentEvent, AgentRequest, BackendId, Binding, Capabilities, CommandEnvelope,
+    NativeContinuation, RuntimeCommand, RuntimeError, RuntimeErrorKind, RuntimeEventKind,
+    RuntimeEventSender, RuntimeHandle, Support,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -440,6 +440,52 @@ fn error_event(code: &str, message: String) -> AgentEvent {
     })
 }
 
+async fn shared_branch_result(
+    result: SidePreparationResult,
+    directory: std::path::PathBuf,
+    assets: &Assets,
+) -> RuntimeEventKind {
+    let attach = async {
+        let mut seed = match result {
+            SidePreparationResult::Ready(seed) => seed,
+            SidePreparationResult::Unavailable => return Ok(None),
+            SidePreparationResult::Cancelled => return Err("Native Pi branch was cancelled".into()),
+            SidePreparationResult::Failed(message) => return Err(message),
+        };
+        let artifact = tokio::time::timeout(
+            Duration::from_secs(15),
+            PreparedSideFile::materialize(&mut seed, Some(directory.clone()), assets.directory()),
+        )
+        .await
+        .map_err(|_| "Native Pi branch materialization timed out".to_owned())??;
+        let Some(artifact) = artifact else {
+            return Ok(None);
+        };
+        let session = seed
+            .session_id
+            .as_deref()
+            .and_then(|path| {
+                super::session_index::verify_local_session(
+                    &directory,
+                    std::path::Path::new(&seed.workspace),
+                    path,
+                )
+            })
+            .ok_or("Native Pi branch did not verify its new session file")?;
+        artifact.commit();
+        Ok(Some(NativeContinuation {
+            backend: BackendId::Pi,
+            resume_ref: seed.session_id.unwrap(),
+            source_id: session.id,
+        }))
+    }
+    .await;
+    match attach {
+        Ok(native) => RuntimeEventKind::PreparedBranch(native),
+        Err(error) => RuntimeEventKind::Error(RuntimeError::new(RuntimeErrorKind::Rejected, error)),
+    }
+}
+
 struct WorkerInbox {
     switch_idle: watch::Sender<bool>,
     requests: mpsc::Receiver<CommandEnvelope>,
@@ -474,6 +520,8 @@ async fn run(
     let (mut attached, mut history, mut commands, mut models, mut initialized) =
         (false, false, false, false, false);
     let mut creation = None;
+    let mut shared_branch = None;
+    let mut input_anchor = None;
     let mut steering = Steering::default();
     let mut after_agent_events = None;
     let mut materializing = None;
@@ -487,6 +535,7 @@ async fn run(
             && runtime.adapter.switch_idle()
             && requests.is_empty()
             && creation.is_none()
+            && shared_branch.is_none()
             && materializing.is_none();
         switch_idle.send_if_modified(|previous| {
             let changed = *previous != idle;
@@ -578,7 +627,10 @@ async fn run(
                     after_agent_events = evidence;
                 }
                 if let Some(result) = runtime.side.record(&record, runtime.adapter.native_session_id(), Instant::now()) {
-                    if let Some(creation) = creation.take() {
+                    if let Some((operation, directory)) = shared_branch.take() {
+                        let event = shared_branch_result(result, directory, assets).await;
+                        io.runtime_events.send(Some(operation), event).await.map_err(|error| error.to_string())?;
+                    } else if let Some(creation) = creation.take() {
                         if let SidePreparationResult::Ready(mut seed) = result {
                             let directory = runtime.side.take_destination();
                             let staging_root = assets.directory().to_owned();
@@ -596,6 +648,17 @@ async fn run(
                         }
                     }
                 }
+                if let Some(operation) = input_anchor {
+                    if record.kind == "message_end" {
+                        if let Some(message) = record.fields.get("message").filter(|message| message["role"] == "user") {
+                            if let Some(timestamp) = message["timestamp"].as_u64() {
+                                io.runtime_events.send(Some(operation), RuntimeEventKind::NativeInputAnchor(format!("pi:{timestamp}"))).await.map_err(|error| error.to_string())?;
+                            }
+                        }
+                    } else if record.kind == "agent_end" {
+                        input_anchor = None;
+                    }
+                }
                 let source = runtime.adapter.native_session_id().to_owned();
                 if !super::side::is_control_record(&record) {
                     io.output(runtime.adapter.record(record), &rpc).await?;
@@ -608,6 +671,17 @@ async fn run(
             request = requests.recv(), if initialized => {
                 switch_idle.send_replace(false);
                 let Some(request) = request else { return Ok(()); };
+                if let RuntimeCommand::PrepareBranch { directory, before_user } = request.command {
+                    let before = before_user.as_deref().and_then(|anchor| anchor.strip_prefix("pi:")).and_then(|time| time.parse::<u64>().ok());
+                    if !runtime.adapter.side_sessions_available() || (before_user.is_some() && before.is_none()) {
+                        io.runtime_events.send(Some(request.operation), RuntimeEventKind::PreparedBranch(None)).await.map_err(|error| error.to_string())?;
+                    } else {
+                        let command = runtime.side.begin_shared(runtime.adapter.native_session_id(), before, Instant::now())?;
+                        shared_branch = Some((request.operation, directory));
+                        rpc.send(command).await.map_err(|_| "Pi RPC stdin channel closed".to_owned())?;
+                    }
+                    continue;
+                }
                 let RuntimeCommand::Agent(request_body) = request.command else {
                     io.runtime_events.send(Some(request.operation), RuntimeEventKind::Error(RuntimeError::new(RuntimeErrorKind::Unsupported, "Pi does not expose application host tools"))).await.map_err(|error| error.to_string())?;
                     continue;
@@ -629,6 +703,9 @@ async fn run(
                 {
                     io.runtime_events.send(Some(operation), RuntimeEventKind::Error(RuntimeError::new(RuntimeErrorKind::Rejected, "Pi is not verifiably idle"))).await.map_err(|error| error.to_string())?;
                     continue;
+                }
+                if runtime.adapter.shared_extension_ui && matches!(request.unwrapped(), AgentRequest::Input { .. }) {
+                    input_anchor = Some(operation);
                 }
                 io.output(runtime.adapter.request(request), &rpc).await?;
             }
@@ -672,6 +749,9 @@ async fn run(
                 io.output(runtime.adapter.tick_mcp(Instant::now()), &rpc).await?;
                 if runtime.side.deadline().is_some_and(|deadline| deadline <= Instant::now()) {
                     io.output(runtime.cancel_side(), &rpc).await?;
+                    if let Some((operation, _)) = shared_branch.take() {
+                        io.runtime_events.send(Some(operation), RuntimeEventKind::Error(RuntimeError::new(RuntimeErrorKind::Uncertain, "Native Pi branch timed out"))).await.map_err(|error| error.to_string())?;
+                    }
                     if let Some(creation) = creation.take() { io.publish(SessionWorkerEvent::SidePrepared { creation, result: SidePreparationResult::Failed("Side preparation timed out".into()), artifact: None }).await?; }
                 }
             }

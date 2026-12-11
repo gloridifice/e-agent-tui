@@ -388,6 +388,21 @@ async fn shared_dsh_scopes_evidence_and_dispatches_two_distinct_operations() {
                 _ = settle_rx => (),
             }
             evidence(&mut ws, "input-settled", session, 1, "native-one").await;
+            let mut branch = loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                if let Ok(ws) = tokio_tungstenite::accept_async(stream).await { break ws; }
+            };
+            let hello = recv(&mut branch).await;
+            let target = "branch-session";
+            for frame in [
+                json!({"type":"welcome","protocolVersion":WIRE_PROTOCOL_VERSION,"sessionId":target,"status":"idle","cwd":hello["cwd"],"inputAdmission":true,"inputSettlement":true}),
+                json!({"type":"snapshot","events":[]}),
+                json!({"type":"commands","commands":[]}),
+                json!({"type":"model","providers":[]}),
+            ] { send(&mut branch, frame).await; }
+            assert_eq!(recv(&mut branch).await, json!({"type":"shared-input","sessionId":target,"requestId":1,"text":"branch input"}));
+            evidence(&mut branch, "input-admitted", target, 1, "branch-one").await;
+            evidence(&mut branch, "input-settled", target, 1, "branch-one").await;
             let second = recv(&mut ws).await;
             assert_eq!(second, json!({"type":"shared-input","sessionId":session,"requestId":2,"text":"follow-up"}));
             evidence(&mut ws, "input-settled", session, 1, "native-one").await;
@@ -425,13 +440,31 @@ async fn shared_dsh_scopes_evidence_and_dispatches_two_distinct_operations() {
                 if key == "dsh-shared-delivery" { break; }
             }
         }
-        prompt(&mut client, control.generation, 3, Some(binding), "follow-up").await;
-        assert!(reply(&mut client, 3).await.is_none());
+        client.send(&ClientMessage::Act {
+            generation: control.generation, id: 3, binding: Some(binding),
+            action: Action::Branch { point: e_runtime::shared_session::BranchPoint::SettledHead },
+        }).await.unwrap();
+        let branch_id = loop {
+            match next(&mut client).await {
+                ServerMessage::Branched { id: 3, conversation, continuation: e_runtime::shared_session::BranchContinuation::FreshWithoutHistory, .. } => break conversation,
+                ServerMessage::Reply { id: 3, error } => panic!("branch failed: {error:?}"),
+                _ => {},
+            }
+        };
+        assert_ne!(branch_id, conversation);
+        let mut branch = join(&endpoint, &branch_id).await;
+        let ServerMessage::Attached { control: target, binding: None, .. } = next(&mut branch).await else { panic!("branch must start detached") };
+        assert!(matches!(next(&mut branch).await, ServerMessage::History { entries, .. }
+            if entries.iter().any(|entry| matches!(&entry.fact, HistoryFact::User(text) if text == INPUT))));
+        prompt(&mut branch, target.generation, 1, None, "branch input").await;
+        assert!(reply(&mut branch, 1).await.is_none());
+        prompt(&mut client, control.generation, 4, Some(binding), "follow-up").await;
+        assert!(reply(&mut client, 4).await.is_none());
         loop {
             if let Some(ServerMessage::Update { update: Update::Binding(None), .. }) = client.recv().await.unwrap() { break; }
         }
-        prompt(&mut client, control.generation, 4, None, "do not redial").await;
-        assert!(reply(&mut client, 4).await.unwrap().contains("read-only"));
+        prompt(&mut client, control.generation, 5, None, "do not redial").await;
+        assert!(reply(&mut client, 5).await.unwrap().contains("read-only"));
         peer.await.unwrap();
         server.kill().await.unwrap();
         let store = Store::open(Some(endpoint.state_dir().to_owned())).await.unwrap();

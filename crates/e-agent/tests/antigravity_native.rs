@@ -12,6 +12,8 @@ use e_runtime::{
 use e_server::composition::antigravity::AntigravityFactory;
 use serde_json::{json, Value};
 
+#[path = "antigravity_native/managed.rs"]
+mod managed;
 #[path = "antigravity_native/shared.rs"]
 mod shared;
 
@@ -27,13 +29,23 @@ const BINDING: Binding = Binding {
 async fn main() {
     if std::env::args().nth(1).as_deref() == Some("acp") {
         server();
+    } else if std::env::args().nth(1).as_deref() == Some("shared") {
+        tokio::time::timeout(Duration::from_secs(25), shared::sharing())
+            .await
+            .expect("shared Antigravity scenario timed out");
+    } else if std::env::args().nth(1).as_deref() == Some("managed") {
+        managed::check().await;
+    } else if std::env::args().nth(1).as_deref() == Some("managed-live") {
+        managed::check_live().await;
     } else {
         lifecycle().await;
+        disconnect_after_admission().await;
         continuation_and_absence().await;
         parent_guidance().await;
         tokio::time::timeout(Duration::from_secs(25), shared::sharing())
             .await
             .expect("shared Antigravity scenario timed out");
+        managed::check().await;
     }
 }
 
@@ -205,6 +217,43 @@ async fn lifecycle() {
     runtime.shutdown().await.unwrap();
 }
 
+async fn disconnect_after_admission() {
+    let mut runtime = factory().open(launch()).unwrap();
+    until(&mut runtime, |event| {
+        matches!(event.kind, RuntimeEventKind::Ready(_))
+    })
+    .await;
+    input(&runtime, 1, "fixture-disconnect").await;
+    until(&mut runtime, |event| {
+        event.operation == Some(OperationId(1))
+            && matches!(
+                event.kind,
+                RuntimeEventKind::Agent(AgentEvent::Interaction(
+                    InteractionEvent::PromptAdmission { .. }
+                ))
+            )
+    })
+    .await;
+    until(&mut runtime, |event| match &event.kind {
+        RuntimeEventKind::Agent(AgentEvent::Interaction(InteractionEvent::PromptSettlement {
+            confirmed,
+            ..
+        })) => {
+            assert_eq!(event.operation, Some(OperationId(1)));
+            assert!(!confirmed, "stdout EOF cannot confirm native settlement");
+            true
+        }
+        RuntimeEventKind::Agent(AgentEvent::Timeline(TimelineEvent::Append(record))) => {
+            assert!(!matches!(record.fact, TimelineFact::RunFinished));
+            false
+        }
+        _ => false,
+    })
+    .await;
+    until(&mut runtime, |event| matches!(&event.kind, RuntimeEventKind::Error(error) if error.kind == RuntimeErrorKind::Uncertain)).await;
+    assert!(runtime.shutdown().await.is_err());
+}
+
 async fn continuation_and_absence() {
     for source in ["saved", "wrong-workspace"] {
         let mut request = launch();
@@ -323,6 +372,9 @@ fn server() {
     if scenario == Some("shared-acp") {
         return shared::fixture(&cwd);
     }
+    if scenario == Some("managed-acp") {
+        return managed::fixture(&cwd);
+    }
     let parent = matches!(scenario, Some("append" | "fallback" | "http-disabled"));
     let mut parent_prompts = 0;
     let mut prompt_id = Value::Null;
@@ -405,6 +457,12 @@ fn server() {
                     parent_prompts += 1;
                     reply(id, json!({"stopReason":"end_turn"}));
                     continue;
+                }
+                if input == "fixture-disconnect" {
+                    update(
+                        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial response"}}),
+                    );
+                    return;
                 }
                 if input == "fixture-background" {
                     update(

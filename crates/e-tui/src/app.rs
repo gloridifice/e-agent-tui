@@ -409,6 +409,7 @@ struct ReadingLayoutAnchor {
 #[derive(Default)]
 pub struct TuiApp {
     pub viewport: Option<crate::viewport::ConversationViewport>,
+    pub parallel_preview_width: Option<crate::config::PaneWidthPercent>,
     pub side_session_opening: bool,
     pub side_session_failed: bool,
     pub frontend: FrontendKind,
@@ -870,7 +871,9 @@ impl TuiApp {
                 .expect("maximum pane percentage is valid")
             }
             Some(_) => self.config.reading_message_pane_percent,
-            None => self.config.message_pane_percent,
+            None => self
+                .parallel_preview_width
+                .unwrap_or(self.config.message_pane_percent),
         }
     }
 

@@ -18,6 +18,8 @@ use self::catalog::PROVIDER;
 pub struct AntigravityFactory {
     executable: Option<PathBuf>,
     permission_review: bool,
+    managed_mcp_stdio: Option<serde_json::Value>,
+    authenticate_managed: bool,
 }
 
 impl AntigravityFactory {
@@ -98,6 +100,16 @@ impl AntigravityFactory {
         self.permission_review = true;
         self
     }
+
+    pub(crate) fn with_managed_mcp_stdio(mut self, descriptor: serde_json::Value) -> Self {
+        self.managed_mcp_stdio = Some(descriptor);
+        self.with_managed_authentication()
+    }
+
+    pub(crate) fn with_managed_authentication(mut self) -> Self {
+        self.authenticate_managed = true;
+        self
+    }
 }
 
 impl RuntimeFactory for AntigravityFactory {
@@ -155,8 +167,9 @@ impl RuntimeFactory for AntigravityFactory {
         }
         let executable = self.executable.clone();
         let permission_review = self.permission_review;
+        let managed = (self.authenticate_managed, self.managed_mcp_stdio.clone());
         Ok(spawn_runtime(launch.binding, |endpoint| {
-            session::run(executable, launch, permission_review, endpoint)
+            session::run(executable, launch, permission_review, managed, endpoint)
         }))
     }
 }

@@ -1,0 +1,616 @@
+use std::{collections::HashMap, path::PathBuf, time::Duration};
+
+use e_runtime::{
+    agent::{
+        ActivityState, AgentStatus, AttachedSession, ContentBlock, InteractionEvent, MessageSource,
+        SessionEvent, TimelineEvent, TimelineFact, TimelineRecord, ToolActivity, ToolCapability,
+    },
+    spawn_runtime, AgentEvent, AgentRequest, ApprovalAction, ApprovalDecision, ApprovalField,
+    ApprovalKey, ApprovalReview, ApprovalScope, Binding, Capabilities, HostMcpServer, OperationId,
+    RuntimeCommand, RuntimeEndpoint, RuntimeError, RuntimeErrorKind, RuntimeEventKind,
+    RuntimeHandle, Support,
+};
+use serde_json::{json, Value};
+use tokio::{
+    process::Command,
+    time::{sleep_until, Instant},
+};
+
+use crate::native_acp::{rpc_error, Frame, ProcessError, Transport};
+
+const SETUP_LIMIT: Duration = Duration::from_secs(20);
+const CANCEL_LIMIT: Duration = Duration::from_secs(8);
+const MAX_TOOLS: usize = 128;
+const MAX_TEXT: usize = 256 * 1024;
+
+pub(crate) fn locate_executable(override_path: Option<PathBuf>) -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    if let Some(path) = override_path {
+        return (path.is_absolute()
+            && path.is_file()
+            && path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("cmd")
+            }))
+        .then_some(path);
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| [dir.join("dsh.exe"), dir.join("dsh.cmd")])
+        .find(|path| path.is_file())
+}
+
+pub(crate) fn open(
+    binding: Binding,
+    cwd: PathBuf,
+    executable: Option<PathBuf>,
+    host_mcp: Option<HostMcpServer>,
+) -> RuntimeHandle {
+    spawn_runtime(binding, |endpoint| run(cwd, executable, host_mcp, endpoint))
+}
+
+async fn run(
+    cwd: PathBuf,
+    executable: Option<PathBuf>,
+    host_mcp: Option<HostMcpServer>,
+    mut endpoint: RuntimeEndpoint,
+) -> Result<(), RuntimeError> {
+    if !cfg!(windows) {
+        return Err(error(
+            RuntimeErrorKind::Unsupported,
+            "DSH ACP process-tree settlement is only qualified on Windows",
+        ));
+    }
+    let executable = locate_executable(executable)
+        .ok_or_else(|| err("DSH CLI not found; install a compatible DSH with the ACP profile"))?;
+    let mut cmd = Command::new(&executable);
+    cmd.args(["--profile", "acp"]).current_dir(&cwd);
+    let mut io = Transport::spawn(cmd).map_err(|cause| {
+        let (stage, cause) = match cause {
+            ProcessError::Spawn(cause) => ("launch", cause),
+            ProcessError::Own(cause) => ("contain", cause),
+        };
+        err(format!(
+            "Cannot {stage} {} --profile acp: {cause}",
+            executable.display()
+        ))
+    })?;
+    let mut stop = endpoint.shutdown.clone();
+    let outcome = tokio::select! {
+        biased;
+        _ = stop.wait_for(|stop| *stop) => Ok(None),
+        result = drive(&mut io, &cwd, host_mcp, &mut endpoint) => result,
+    };
+    io.close().await.map_err(|cause| {
+        error(
+            RuntimeErrorKind::Uncertain,
+            format!("DSH ACP process-tree teardown could not be verified: {cause}"),
+        )
+    })?;
+    if let Some((session, prompt)) = outcome? {
+        // Only this settlement releases the actor's cancellation fence.
+        settle(&endpoint, &session, prompt, "cancelled", false).await?;
+    }
+    Ok(())
+}
+
+struct Prompt {
+    id: u64,
+    operation: OperationId,
+    text: Option<String>,
+    cancel: Option<Instant>,
+    tools: HashMap<String, Tool>,
+    approval: Option<Pending>,
+    decisions: u64,
+}
+
+struct Tool {
+    label: String,
+    input: Option<Value>,
+}
+
+struct Pending {
+    id: Value,
+    key: ApprovalKey,
+    allow: String,
+    deny: String,
+}
+
+async fn drive(
+    io: &mut Transport,
+    cwd: &std::path::Path,
+    host_mcp: Option<HostMcpServer>,
+    ep: &mut RuntimeEndpoint,
+) -> Result<Option<(String, Prompt)>, RuntimeError> {
+    let initialized = setup(
+        io,
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{}}),
+    )
+    .await?;
+    if initialized["protocolVersion"] != 1 || !initialized["agentCapabilities"].is_object() {
+        return Err(err(
+            "DSH --profile acp did not negotiate ACP v1 capabilities",
+        ));
+    }
+    let mcp = match &host_mcp {
+        Some(mcp) if initialized["agentCapabilities"]["mcpCapabilities"]["http"] == true => {
+            vec![json!({
+                "type":"http", "name":mcp.name, "url":mcp.url,
+                "headers":[{"name":"Authorization","value":format!("Bearer {}", mcp.bearer_token)}]
+            })]
+        }
+        Some(_) => return Err(err("DSH ACP did not advertise HTTP MCP support")),
+        None => Vec::new(),
+    };
+    let created = setup(io, "session/new", json!({"cwd":cwd,"mcpServers":mcp})).await?;
+    let instructions = if host_mcp.is_some() {
+        e_runtime::delegation_guidance::parent_orchestration_sections(None)
+    } else {
+        Vec::new()
+    };
+    let mut instructed = false;
+    let session = identifier(&created["sessionId"])
+        .ok_or_else(|| err("DSH ACP did not return a valid session ID"))?
+        .to_owned();
+    emit(
+        ep,
+        None,
+        AgentEvent::Session(SessionEvent::Attached(AttachedSession {
+            protocol_version: Some(1),
+            max_frame_bytes: None,
+            id: session.clone(),
+            status: AgentStatus::Idle,
+            provider: None,
+            model: None,
+            mode: None,
+            title: None,
+            workspace: cwd.to_str().map(str::to_owned),
+        })),
+    )
+    .await?;
+    let available = || Support::Available {
+        constraints: Vec::new(),
+    };
+    ep.events
+        .send(
+            None,
+            RuntimeEventKind::Ready(Capabilities {
+                approvals: available(),
+                prompt_admission: available(),
+                prompt_settlement: available(),
+                ..Capabilities::default()
+            }),
+        )
+        .await?;
+    let mut active: Option<Prompt> = None;
+    loop {
+        let cancel_at = active.as_ref().and_then(|prompt| prompt.cancel);
+        tokio::select! {
+            _ = async { match cancel_at { Some(at) => sleep_until(at).await, None => std::future::pending().await } } => {
+                return Err(err("DSH ACP did not return the matching cancelled prompt reply"));
+            }
+            command = ep.commands.recv() => {
+                let Some(command) = command else { return Ok(None) };
+                let op = command.operation;
+                match command.command {
+                    RuntimeCommand::Agent(AgentRequest::Input { prompt }) if active.is_none() && prompt.plain_text().is_some_and(|text| !text.trim().is_empty() && text.len() <= MAX_TEXT) => {
+                        let text = prompt.plain_text().unwrap().to_owned();
+                        let (native_text, delivered) = e_runtime::delegation_guidance::acp_prompt_with_instructions(&text, &instructions, instructed);
+                        let id = io.request("session/prompt", json!({"sessionId":session,"prompt":[{"type":"text","text":native_text}]})).await?;
+                        instructed = delivered;
+                        active = Some(Prompt { id, operation: op, text: Some(text), cancel: None, tools: HashMap::new(), approval: None, decisions: 0 });
+                        interaction(ep, op, InteractionEvent::PromptDispatched { record_id: None, request_id: id.to_string(), session_id: session.clone() }).await?;
+                        status(ep, op, AgentStatus::Running).await?;
+                    }
+                    RuntimeCommand::Agent(AgentRequest::Interrupt) if active.as_ref().is_some_and(|p| p.cancel.is_none()) => {
+                        let p = active.as_mut().unwrap();
+                        p.cancel = Some(Instant::now() + CANCEL_LIMIT);
+                        io.send(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}})).await?;
+                        if let Some(pending) = p.approval.take() {
+                            withdraw(ep, p.operation, &pending).await?;
+                            io.send(&permission(pending.id, None)).await?;
+                        }
+                    }
+                    RuntimeCommand::Agent(AgentRequest::DecideApproval { key, decision }) if active.as_ref().and_then(|p| p.approval.as_ref()).is_some_and(|p| p.key == key) => {
+                        let p = active.as_mut().unwrap();
+                        let pending = p.approval.take().unwrap();
+                        let selected = match decision { ApprovalDecision::Approve => &pending.allow, ApprovalDecision::Deny => &pending.deny };
+                        io.send(&permission(pending.id.clone(), Some(selected))).await?;
+                        withdraw(ep, p.operation, &pending).await?;
+                    }
+                    _ => ep.events.send(Some(op), RuntimeEventKind::Error(error(RuntimeErrorKind::Unsupported, "DSH ACP cannot perform this operation on the current binding"))).await?,
+                }
+            }
+            frame = io.recv() => match frame? {
+                Frame::Reply { id, result } => {
+                    let Some(p) = active.take().filter(|p| p.id == id) else { return Err(err("Unexpected DSH ACP reply ID")) };
+                    let result = result.map_err(|cause| err(format!("DSH ACP prompt settlement unconfirmed (RPC {})", cause.code)))?;
+                    let reason = result["stopReason"].as_str().unwrap_or_default();
+                    if let Some(pending) = &p.approval { withdraw(ep, p.operation, pending).await?; }
+                    if reason == "cancelled" {
+                        return Ok(Some((session, p)));
+                    }
+                    if p.cancel.is_some() || !matches!(reason, "end_turn" | "max_tokens" | "max_turn_requests" | "refusal") || !p.tools.is_empty() || p.approval.is_some() {
+                        return Err(err("DSH ACP did not confirm settlement of the owned prompt and its work"));
+                    }
+                    settle(ep, &session, p, reason, true).await?;
+                }
+                Frame::Notification { method, params } if method == "session/update" && params["sessionId"] == session => {
+                    if let Some(p) = active.as_mut().filter(|p| p.cancel.is_none()) {
+                        update(ep, &session, p, &params["update"]).await?;
+                    }
+                }
+                Frame::Notification { .. } => (),
+                Frame::Call { id, method, params } if method == "session/request_permission" => {
+                    let pending = if params["sessionId"] == session {
+                        match active.as_mut().filter(|p| p.cancel.is_none() && p.approval.is_none()) {
+                            Some(p) => review(ep, &session, p, id.clone(), &params).await?,
+                            None => false,
+                        }
+                    } else { false };
+                    if !pending {
+                        io.send(&permission(id, None)).await?;
+                    }
+                }
+                Frame::Call { id, .. } => io.send(&rpc_error(id, -32601, "Unsupported DSH ACP client method")).await?,
+            }
+        }
+    }
+}
+
+async fn setup(io: &mut Transport, method: &str, params: Value) -> Result<Value, RuntimeError> {
+    io.exchange(
+        method,
+        params,
+        SETUP_LIMIT,
+        |_, _| Ok(()),
+        |id, _, _| rpc_error(id, -32601, "Unsupported DSH ACP client method"),
+    )
+    .await
+    .map_err(|cause| err(format!("DSH --profile acp {method}: {cause}")))?
+    .map_err(|cause| {
+        err(format!(
+            "DSH --profile acp {method} failed (RPC {})",
+            cause.code
+        ))
+    })
+}
+
+async fn admitted(ep: &RuntimeEndpoint, session: &str, p: &mut Prompt) -> Result<(), RuntimeError> {
+    let Some(text) = p.text.take() else {
+        return Ok(());
+    };
+    let kind = Some("user".to_owned());
+    fact(
+        ep,
+        p.operation,
+        TimelineFact::UserMessage {
+            content: vec![ContentBlock::Text(text.clone())],
+            text,
+            source_kind: kind.clone(),
+            source: MessageSource {
+                kind,
+                ..MessageSource::default()
+            },
+        },
+    )
+    .await?;
+    interaction(
+        ep,
+        p.operation,
+        InteractionEvent::PromptAdmission {
+            request_id: p.id.to_string(),
+            session_id: session.into(),
+            expects_run: true,
+        },
+    )
+    .await
+}
+
+async fn settle(
+    ep: &RuntimeEndpoint,
+    session: &str,
+    mut p: Prompt,
+    reason: &str,
+    idle: bool,
+) -> Result<(), RuntimeError> {
+    // A cancelled reply is not admission evidence if no run was observed.
+    if idle {
+        admitted(ep, session, &mut p).await?;
+    }
+    fact(
+        ep,
+        p.operation,
+        TimelineFact::TurnEnd {
+            reason: Some(reason.into()),
+            error_message: None,
+            error_code: None,
+        },
+    )
+    .await?;
+    interaction(
+        ep,
+        p.operation,
+        InteractionEvent::PromptSettlement {
+            request_id: p.id.to_string(),
+            session_id: session.into(),
+            confirmed: true,
+        },
+    )
+    .await?;
+    if idle {
+        status(ep, p.operation, AgentStatus::Idle).await?;
+    }
+    Ok(())
+}
+
+async fn update(
+    ep: &RuntimeEndpoint,
+    session: &str,
+    p: &mut Prompt,
+    update: &Value,
+) -> Result<(), RuntimeError> {
+    let op = p.operation;
+    let projection = match update["sessionUpdate"].as_str() {
+        Some("agent_message_chunk" | "agent_thought_chunk")
+            if update["content"]["type"] == "text" =>
+        {
+            let text = update["content"]["text"]
+                .as_str()
+                .filter(|s| s.len() <= MAX_TEXT)
+                .ok_or_else(|| err("Invalid DSH ACP text update"))?;
+            let (text, reasoning, content) = if update["sessionUpdate"] == "agent_message_chunk" {
+                (
+                    text.to_owned(),
+                    String::new(),
+                    ContentBlock::Text(text.into()),
+                )
+            } else {
+                (
+                    String::new(),
+                    text.to_owned(),
+                    ContentBlock::Reasoning(text.into()),
+                )
+            };
+            // DSH projects these from committed assistant blocks, not live token deltas.
+            TimelineFact::AssistantMessage {
+                text,
+                reasoning,
+                content: vec![content],
+                turn: Some(op.0),
+                step: None,
+                usage: None,
+            }
+        }
+        Some("tool_call") => {
+            let id = identifier(&update["toolCallId"])
+                .ok_or_else(|| err("Invalid DSH ACP tool identity"))?;
+            let label =
+                identifier(&update["title"]).ok_or_else(|| err("Invalid DSH ACP tool title"))?;
+            if p.tools.len() >= MAX_TOOLS || p.tools.contains_key(id) {
+                return Err(err("Excess or duplicate DSH ACP tool calls"));
+            }
+            let input = update
+                .get("rawInput")
+                .filter(|value| value.to_string().len() <= 64 * 1024)
+                .cloned();
+            p.tools.insert(
+                id.into(),
+                Tool {
+                    label: label.into(),
+                    input,
+                },
+            );
+            TimelineFact::ToolCall(ToolActivity {
+                id: id.into(),
+                capability: ToolCapability::Generic,
+                label: label.into(),
+                summary: label.into(),
+                state: ActivityState::Running,
+                reference: None,
+                items: Vec::new(),
+                preview: None,
+            })
+        }
+        Some("tool_call_update")
+            if matches!(update["status"].as_str(), Some("completed" | "failed")) =>
+        {
+            let Some(id) = update["toolCallId"]
+                .as_str()
+                .filter(|id| p.tools.remove(*id).is_some())
+            else {
+                return Err(err("Unowned DSH ACP tool completion"));
+            };
+            TimelineFact::ToolResult {
+                activity_id: id.into(),
+                output: String::new(),
+                state: if update["status"] == "completed" {
+                    ActivityState::Success
+                } else {
+                    ActivityState::Failure
+                },
+                output_truncated: false,
+                execution_metrics: None,
+                starts_thinking: false,
+                mutation_diff: None,
+                mutation_hunks: Vec::new(),
+            }
+        }
+        _ => return Ok(()),
+    };
+    admitted(ep, session, p).await?;
+    fact(ep, op, projection).await
+}
+
+async fn review(
+    ep: &RuntimeEndpoint,
+    session: &str,
+    p: &mut Prompt,
+    id: Value,
+    params: &Value,
+) -> Result<bool, RuntimeError> {
+    let Some(tool) = params["toolCall"]["toolCallId"]
+        .as_str()
+        .and_then(|id| p.tools.get(id))
+    else {
+        return Ok(false);
+    };
+    let Some(input) = tool.input.as_ref().and_then(Value::as_object) else {
+        return Ok(false);
+    };
+    let Some(options) = params["options"]
+        .as_array()
+        .filter(|options| options.len() == 2)
+    else {
+        return Ok(false);
+    };
+    let option = |kind| {
+        options
+            .iter()
+            .find(|option| option["kind"] == kind)
+            .and_then(|option| identifier(&option["optionId"]))
+            .map(str::to_owned)
+    };
+    let Some((allow, deny)) = option("allow_once")
+        .zip(option("reject_once"))
+        .filter(|(allow, deny)| allow != deny)
+    else {
+        return Ok(false);
+    };
+    p.decisions += 1;
+    let key = ApprovalKey {
+        binding: ep.events.binding(),
+        request_id: format!("dsh-{}-{}", p.operation.0, p.decisions),
+    };
+    let label = tool.label.clone();
+    let review = ApprovalReview {
+        key: key.clone(),
+        action: ApprovalAction::Permission,
+        scope: ApprovalScope::Once,
+        child_task: None,
+        fields: input
+            .iter()
+            .map(|(name, value)| ApprovalField {
+                label: name.clone(),
+                value: value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string()),
+            })
+            .collect(),
+        reason: input
+            .get("justification")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    };
+    if !review.is_reviewable(&label) {
+        return Ok(false);
+    }
+    admitted(ep, session, p).await?;
+    p.approval = Some(Pending {
+        id,
+        key: key.clone(),
+        allow,
+        deny,
+    });
+    interaction(
+        ep,
+        p.operation,
+        InteractionEvent::Approval {
+            id: key.request_id,
+            capability: ToolCapability::Generic,
+            label,
+            reason: "Native DSH one-time permission".into(),
+            review: Some(review),
+        },
+    )
+    .await?;
+    Ok(true)
+}
+
+fn identifier(value: &Value) -> Option<&str> {
+    value.as_str().filter(|text| {
+        !text.trim().is_empty() && text.len() <= 256 && !text.chars().any(char::is_control)
+    })
+}
+
+fn permission(id: Value, selected: Option<&str>) -> Value {
+    let outcome = match selected {
+        Some(option) => json!({"outcome":"selected","optionId":option}),
+        None => json!({"outcome":"cancelled"}),
+    };
+    json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}})
+}
+
+async fn withdraw(
+    ep: &RuntimeEndpoint,
+    op: OperationId,
+    pending: &Pending,
+) -> Result<(), RuntimeError> {
+    interaction(
+        ep,
+        op,
+        InteractionEvent::ApprovalWithdrawn {
+            key: pending.key.clone(),
+        },
+    )
+    .await
+}
+
+async fn status(
+    ep: &RuntimeEndpoint,
+    op: OperationId,
+    status: AgentStatus,
+) -> Result<(), RuntimeError> {
+    emit(
+        ep,
+        Some(op),
+        AgentEvent::Session(SessionEvent::Status(status)),
+    )
+    .await
+}
+
+async fn interaction(
+    ep: &RuntimeEndpoint,
+    op: OperationId,
+    event: InteractionEvent,
+) -> Result<(), RuntimeError> {
+    emit(ep, Some(op), AgentEvent::Interaction(event)).await
+}
+
+async fn fact(
+    ep: &RuntimeEndpoint,
+    op: OperationId,
+    fact: TimelineFact,
+) -> Result<(), RuntimeError> {
+    emit(
+        ep,
+        Some(op),
+        AgentEvent::Timeline(TimelineEvent::Append(TimelineRecord {
+            fact,
+            sequence: None,
+            time_ms: None,
+            surface: None,
+            source_sequences: Vec::new(),
+        })),
+    )
+    .await
+}
+
+async fn emit(
+    ep: &RuntimeEndpoint,
+    op: Option<OperationId>,
+    event: AgentEvent,
+) -> Result<(), RuntimeError> {
+    ep.events.send(op, RuntimeEventKind::Agent(event)).await
+}
+
+fn err(text: impl Into<String>) -> RuntimeError {
+    error(RuntimeErrorKind::Transport, text)
+}
+
+fn error(kind: RuntimeErrorKind, text: impl Into<String>) -> RuntimeError {
+    RuntimeError::new(kind, text)
+}

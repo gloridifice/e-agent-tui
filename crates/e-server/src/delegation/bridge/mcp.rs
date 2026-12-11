@@ -145,7 +145,7 @@ fn tools() -> [Value; 4] {
     };
     let task = json!({"task_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}});
     let delegate_properties = json!({
-            "agent": {"type": "string", "enum": ["codex", "pi", "antigravity"]},
+            "agent": {"type": "string", "enum": ["codex", "pi", "antigravity", "dsh"]},
             "prompt": {"type": "string", "minLength": 1, "maxLength": MAX_SUMMARY_BYTES},
             "label": {"type": "string", "minLength": 1, "maxLength": 20, "description": "Choose a short task name for the status strip (letters or digits only)."},
             "worktree": {"type": "string", "description": "Existing worktree of the parent's Git project, by exact directory name or absolute path. Omit to inherit the parent's execution directory. Does not create a worktree."},

@@ -33,6 +33,11 @@ fn submit_prompt(
                 let language = app.config.language;
                 app.push_error_message(tr(language, "model_prefix.loading"));
                 outcome.restore_prompt = Some(prompt);
+            } else if app.application_conversation && prompt.plain_text().is_none() {
+                app.push_error_message(
+                    "Only ordinary text prompts are supported in shared sessions",
+                );
+                outcome.restore_prompt = Some(prompt);
             } else {
                 queue.push(prompt, PromptDelivery::AfterTurn);
             }

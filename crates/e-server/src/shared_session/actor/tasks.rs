@@ -127,6 +127,13 @@ impl Actor {
                 retry: false,
             });
         }
+        if backend == BackendId::Dsh {
+            ensure!(dsh_targets_enabled(), "{}", delegation::DSH_UNAVAILABLE);
+            ensure!(
+                route.is_none(),
+                "DSH managed children use the native default model"
+            );
+        }
         let mut native = NativeLaunch::defaults(backend, cwd);
         if executable.is_some() {
             native = native.with_executable(executable);
@@ -229,11 +236,13 @@ impl Actor {
         if reply.is_closed() {
             return;
         }
-        let caller_matches = match (&caller, self.backend) {
-            (Caller::Mcp, BackendId::Codex) => true,
-            (Caller::Pi { session_id }, BackendId::Pi) => self.matches_session(session_id),
-            _ => false,
-        };
+        let caller_matches = self.dsh_cancellation.is_none()
+            && match (&caller, self.backend) {
+                (Caller::Mcp, BackendId::Codex | BackendId::Antigravity) => true,
+                (Caller::Mcp, BackendId::Dsh) => self.uses_dsh_acp(),
+                (Caller::Pi { session_id }, BackendId::Pi) => self.matches_session(session_id),
+                _ => false,
+            };
         let parent = match self.task_parent() {
             Ok(parent) if caller_matches && self.binding() == Some(binding) => parent,
             _ => {
@@ -317,7 +326,7 @@ impl Actor {
             }
             Action::Capabilities => {
                 let lease = self.lease.as_ref().expect("committed lease");
-                let targets = [BackendId::Codex, BackendId::Pi, BackendId::Antigravity].map(|backend| {
+                let targets: Vec<_> = [BackendId::Codex, BackendId::Pi, BackendId::Antigravity, BackendId::Dsh].into_iter().filter(|backend| *backend != BackendId::Dsh || dsh_targets_enabled()).map(|backend| {
                     let reason = match self.child_launch(backend, self.cwd.clone(), None) {
                         Ok(launch) if launch.executable_available() => None,
                         Ok(_) => Some(delegation::missing_executable(backend).into()),
@@ -328,11 +337,18 @@ impl Actor {
                         target["reason"] = json!(reason);
                     }
                     target
-                });
+                }).collect();
+                let unavailable = if dsh_targets_enabled() {
+                    vec![]
+                } else {
+                    vec![
+                        json!({"agent":"dsh", "available":false,"reason":delegation::DSH_UNAVAILABLE}),
+                    ]
+                };
                 Ok(
                     json!({"parent_agent":self.backend.name(), "max_active_tasks":ACTIVE_TASK_LIMIT,
                     "active_tasks":lease.active_task_count().await?, "targets":targets,
-                    "unavailable_agents":[{"agent":"dsh", "available":false,"reason":delegation::DSH_UNAVAILABLE}]}),
+                    "unavailable_agents":unavailable}),
                 )
             }
             Action::Delegate {
@@ -444,7 +460,10 @@ impl Actor {
     }
 
     fn sync_child_decisions(&mut self) -> anyhow::Result<()> {
-        let parent = self.binding().and_then(|_| self.task_parent().ok());
+        let parent = self
+            .binding()
+            .filter(|_| self.dsh_cancellation.is_none())
+            .and_then(|_| self.task_parent().ok());
         let decisions: Vec<_> = parent
             .iter()
             .flat_map(|parent| self.tasks.coordinator.scoped_interactions(parent))
@@ -654,7 +673,7 @@ impl Actor {
             .tasks
             .delivery
             .as_mut()
-            .and_then(|delivery| delivery.observe(BackendId::Codex, operation, event, settled))
+            .and_then(|delivery| delivery.observe(self.backend, operation, event, settled))
         {
             self.finish_task_delivery(consumed).await?;
         }
@@ -667,10 +686,24 @@ impl Actor {
                 .finish(self.lease.as_ref().expect("committed lease"), consumed)
                 .await?;
             if !consumed {
-                self.broadcast(Update::Failure("Codex did not confirm a child result. Inspect history tasks; results are not replayed.".into()))?;
+                self.broadcast(Update::Failure(format!("{} did not confirm a child result. Inspect history tasks; results are not replayed.", self.backend.name())))?;
             }
         }
         Ok(())
+    }
+
+    pub(super) async fn retire_pending_task_results(&mut self) -> anyhow::Result<()> {
+        if let Ok(parent) = self.task_parent() {
+            let lease = self.lease.as_ref().expect("task lease");
+            while let Some(task) = lease
+                .pending_task_result(parent.binding.clone(), parent.epoch as i64)
+                .await?
+            {
+                lease.retire_task_result(task.id).await?;
+            }
+        }
+        self.tasks.pending_results = false;
+        self.sync_child_decisions()
     }
 
     pub(super) async fn stop_tasks(&mut self) -> anyhow::Result<()> {
@@ -706,8 +739,11 @@ fn valid_route_part(id: &str) -> bool {
 }
 
 fn child_backend(agent: &str) -> anyhow::Result<BackendId> {
-    let backend =
-        BackendId::from_name(agent).context("Unknown target; choose codex, pi or antigravity")?;
-    ensure!(backend != BackendId::Dsh, "{}", delegation::DSH_UNAVAILABLE);
+    let backend = BackendId::from_name(agent)
+        .context("Unknown target; choose codex, pi, antigravity or dsh")?;
     Ok(backend)
+}
+
+fn dsh_targets_enabled() -> bool {
+    cfg!(windows) && std::env::var("EAGENT_EXPERIMENTAL_DSH_ACP").as_deref() == Ok("1")
 }

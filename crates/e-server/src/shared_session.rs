@@ -49,6 +49,13 @@ struct Sessions {
     entries: HashMap<ConversationId, Session>,
 }
 
+#[derive(Default)]
+struct BranchLaunch {
+    pi_approval: Option<(std::path::PathBuf, bool)>,
+    executable: Option<(e_runtime::BackendId, std::path::PathBuf)>,
+    dsh: Option<dsh::Options>,
+}
+
 struct Session {
     tx: mpsc::Sender<Command>,
     task: JoinHandle<()>,
@@ -72,6 +79,66 @@ enum Command {
         client: u64,
         attachment: lifecycle::Attachment,
     },
+}
+
+impl Registry {
+    fn start_actor(
+        self: &Arc<Self>,
+        sessions: &mut Sessions,
+        id: ConversationId,
+        new: Option<activation::New>,
+        branch: BranchLaunch,
+    ) -> anyhow::Result<mpsc::Sender<Command>> {
+        anyhow::ensure!(
+            sessions.entries.len() < SESSION_LIMIT,
+            "Session service conversation capacity reached"
+        );
+        sessions.next_actor = sessions
+            .next_actor
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("Conversation instances exhausted"))?;
+        let instance = sessions.next_actor;
+        let (tx, rx) = mpsc::channel(QUEUE);
+        let (publisher, presence) = presence::channel(self.presence_changed.clone());
+        let task = tokio::spawn(actor::run(
+            self.store.clone(),
+            id.clone(),
+            instance,
+            new,
+            branch,
+            Arc::downgrade(self),
+            rx,
+            publisher,
+            self.lifecycle.actor(instance),
+        ));
+        sessions.entries.insert(
+            id,
+            Session {
+                tx: tx.clone(),
+                task,
+                presence,
+            },
+        );
+        Ok(tx)
+    }
+
+    fn start_branch(
+        self: &Arc<Self>,
+        id: ConversationId,
+        options: BranchLaunch,
+    ) -> anyhow::Result<()> {
+        let mut sessions = self.sessions.lock().unwrap();
+        anyhow::ensure!(!self.lifecycle.stopping(), "Session service is stopping");
+        sessions
+            .entries
+            .retain(|_, session| !session.task.is_finished());
+        anyhow::ensure!(
+            !sessions.entries.contains_key(&id),
+            "Branch conversation already opened"
+        );
+        self.start_actor(&mut sessions, id, None, options)?;
+        Ok(())
+    }
 }
 
 impl Service {
@@ -161,34 +228,9 @@ impl Service {
             anyhow::ensure!(new.is_none(), "Conversation ID collision");
             return Ok((client, session.tx.clone()));
         }
-        anyhow::ensure!(
-            sessions.entries.len() < SESSION_LIMIT,
-            "Session service conversation capacity reached"
-        );
-        sessions.next_actor = sessions
-            .next_actor
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("Conversation instances exhausted"))?;
-        let instance = sessions.next_actor;
-        let (tx, rx) = mpsc::channel(QUEUE);
-        let (publisher, presence) = presence::channel(self.0.presence_changed.clone());
-        let task = tokio::spawn(actor::run(
-            self.0.store.clone(),
-            id.clone(),
-            instance,
-            new,
-            rx,
-            publisher,
-            self.0.lifecycle.actor(instance),
-        ));
-        sessions.entries.insert(
-            id,
-            Session {
-                tx: tx.clone(),
-                task,
-                presence,
-            },
-        );
+        let tx = self
+            .0
+            .start_actor(&mut sessions, id, new, BranchLaunch::default())?;
         Ok((client, tx))
     }
 

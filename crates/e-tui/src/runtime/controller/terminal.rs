@@ -361,6 +361,8 @@ pub(super) fn apply_terminal_route(
                                     app.config.reading_message_pane_percent = drag.pending_percent;
                                     effects.push(UiAction::PersistConfig(ui.config.clone()));
                                 }
+                            } else if let Some(width) = &mut app.parallel_preview_width {
+                                *width = drag.pending_percent;
                             } else {
                                 ui.config.message_pane_percent = drag.pending_percent;
                                 app.config.message_pane_percent = drag.pending_percent;
@@ -896,9 +898,10 @@ pub(super) fn apply_ordinary_key(
     }
     let defer_send = {
         let app = state.lock().unwrap();
-        app.application_conversation
-            || app.pending_backend.is_some()
-            || app.awaiting_first_admission
+        !(app.side_session_opening || app.side_session_failed)
+            && (app.application_conversation
+                || app.pending_backend.is_some()
+                || app.awaiting_first_admission)
     };
     let saved = (matches!(
         ui.config

@@ -21,6 +21,7 @@ pub struct CatalogModel {
     pub sessions: Vec<SessionSummary>,
     pub new_modes: Vec<NewMode>,
     pub integrated_commands: Vec<CommandDescriptor>,
+    pub side_arguments: Option<&'static [&'static str]>,
     pub skills: Vec<Skill>,
     pub model_providers: Vec<ModelProvider>,
     pub current_model: Option<ModelSelection>,

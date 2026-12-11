@@ -272,6 +272,7 @@ async fn run(
                     RuntimeCommand::Agent(request) => transport_port.send_request(request).await.map_err(|error| RuntimeError::new(RuntimeErrorKind::Rejected, error)),
                     RuntimeCommand::HostToolResponse(_) => Err(RuntimeError::new(RuntimeErrorKind::Unsupported, "DSH does not expose application host tools")),
                     RuntimeCommand::ExportHistory(_) => Err(RuntimeError::new(RuntimeErrorKind::Unsupported, "DSH does not expose native history export")),
+                    RuntimeCommand::PrepareBranch { .. } => Err(RuntimeError::new(RuntimeErrorKind::Unsupported, "DSH does not expose native branches")),
                 };
                 if let Err(error) = result {
                     endpoint.events.send(Some(request.operation), RuntimeEventKind::Error(error)).await?;

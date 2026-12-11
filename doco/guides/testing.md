@@ -76,6 +76,18 @@ npm run verify-dsh-upgrade
 
 Set `EAGENT_DSH_SMOKE_PROFILE` to another deployed profile, such as `web`, when appropriate. The gate verifies public exports, helper compatibility, `/new`, cold resume, and `/model` routing; it must not be replaced by testing only the source checkout.
 
+### Experimental DSH ACP probe
+
+The ACP probe is independent of the production WebSocket bridge and its deployed-copy gate. Install the candidate CLI into a temporary prefix and pass its launcher to the probe. For example, in PowerShell:
+
+```powershell
+$prefix = Join-Path ([System.IO.Path]::GetTempPath()) ('e-dsh-acp-' + [guid]::NewGuid())
+npm install --prefix $prefix --ignore-scripts @deepseek-ai/dsh@0.2.2-rc.5
+python tools/probe-dsh-acp.py (Join-Path $prefix 'node_modules/@deepseek-ai/dsh/lib/bin.js')
+```
+
+The probe creates a temporary DSH home and uses a loopback model fixture. It exercises consecutive prompts, output before the correlated response, overlap rejection, ordinary cancellation, completion and cancellation with native child work, and process loss without a terminal response. It does not validate access to a live model or app-managed MCP calls and does not enable an ACP route in `e`.
+
 ## Terminal compatibility gate
 
 Binding defaults live in [`default_key_mapping.toml`](../../crates/e-tui/assets/default_key_mapping.toml), not in this checklist. Use the [key mapping guide](key-mapping.md) to configure and reload overrides. Automated routing success does not establish physical shortcut delivery by every terminal.
